@@ -25,6 +25,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from rubato import __version__
 from rubato.schema import (
@@ -301,6 +302,138 @@ def create_app(
             media_type="application/zip",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    @app.get(
+        "/api/projects/{project_id}/audio/{take_id}",
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    def stream_project_take_audio(project_id: str, take_id: str) -> FileResponse:
+        """Stream a project's Layer 0 FLAC audio take (supports HTTP Range & ?token=)."""
+        try:
+            bundle = library.get_project(project_id)
+            project_dir = library.get_project_dir(project_id).resolve()
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        take = next((t for t in bundle.audio_meta.takes if t.take_id == take_id), None)
+        if take is not None:
+            raw_path = Path(take.file_path)
+            cand = raw_path if raw_path.is_absolute() else (project_dir / raw_path)
+        else:
+            cand = project_dir / "audio" / "takes" / f"{take_id}.flac"
+
+        resolved = cand.resolve()
+        try:
+            resolved.relative_to(project_dir)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsafe audio take path.",
+            ) from exc
+
+        if not resolved.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Audio file not found for take '{take_id}'.",
+            )
+        return FileResponse(
+            path=resolved,
+            media_type="audio/flac",
+            filename=f"{take_id}.flac",
+        )
+
+    @app.get(
+        "/api/projects/{project_id}/peaks/{take_id}",
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    def get_project_take_peaks(
+        project_id: str,
+        take_id: str,
+        start_ms: float = Query(default=0.0, ge=0.0),
+        end_ms: float | None = Query(default=None, ge=0.0),
+        target_bins: int = Query(default=800, ge=16, le=16384),
+    ) -> dict[str, Any]:
+        """Return viewport-resolution waveform peaks JSON for a project's Layer 0 take."""
+        from rubato.audio.peaks import (
+            generate_peaks_for_audio_file,
+            query_peaks_for_viewport,
+            read_peak_pyramid,
+        )
+
+        try:
+            bundle = library.get_project(project_id)
+            project_dir = library.get_project_dir(project_id).resolve()
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        take = next((t for t in bundle.audio_meta.takes if t.take_id == take_id), None)
+        if take is not None and take.peaks_path:
+            raw_peaks = Path(take.peaks_path)
+            peaks_cand = raw_peaks if raw_peaks.is_absolute() else (project_dir / raw_peaks)
+        else:
+            peaks_cand = project_dir / "audio" / "peaks" / f"{take_id}.peaks.bin"
+
+        peaks_resolved = peaks_cand.resolve()
+        try:
+            peaks_resolved.relative_to(project_dir)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsafe peaks path.",
+            ) from exc
+
+        if not peaks_resolved.is_file():
+            # Generate peaks on demand if the FLAC exists
+            flac_rel = (
+                Path(take.file_path)
+                if take is not None
+                else Path("audio") / "takes" / f"{take_id}.flac"
+            )
+            flac_cand = (
+                flac_rel if flac_rel.is_absolute() else (project_dir / flac_rel)
+            ).resolve()
+            try:
+                flac_cand.relative_to(project_dir)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Unsafe audio take path.",
+                ) from exc
+            if not flac_cand.is_file():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Peaks and audio file not found for take '{take_id}'.",
+                )
+            generate_peaks_for_audio_file(flac_cand, peaks_resolved)
+
+        pyramid = read_peak_pyramid(peaks_resolved)
+        vp = query_peaks_for_viewport(
+            pyramid,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            target_bins=target_bins,
+        )
+        out = vp.to_dict()
+        out.update(
+            {
+                "takeId": take_id,
+                "startMs": vp.start_ms,
+                "endMs": vp.end_ms,
+                "durationMs": round(pyramid.duration_ms, 2),
+                "sampleRateHz": vp.sample_rate_hz,
+                "samplesPerBin": vp.block_size,
+                "binCount": len(vp.maxs),
+                "min": vp.mins,
+                "max": vp.maxs,
+            }
+        )
+        return out
 
     @app.get(
         "/api/projects/{project_id}/commands",

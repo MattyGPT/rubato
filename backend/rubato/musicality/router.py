@@ -115,17 +115,38 @@ async def requantize_project(
     return updated
 
 
+def _select_best_provider_id(reg: Any, requested: str | None) -> str:
+    """Resolve explicit provider ID or auto-pick the best locally available AMT model."""
+    if requested and requested.strip().lower() not in ("", "auto", "default"):
+        return requested.strip()
+    for candidate in ("local_transkun_v2", "local_basic_pitch", "local_spectral_baseline"):
+        try:
+            prov = reg.get(candidate)
+            if prov is not None and prov.is_available():
+                return candidate
+        except Exception:
+            continue
+    return "local_transkun_v2"
+
+
 @router.post("/projects/{project_id}/transcribe-and-engrave")
 async def transcribe_and_engrave_project(
     project_id: str,
     request: Request,
     file: UploadFile | None = File(default=None),
     take_id: str | None = Form(default=None),
-    provider_id: str = Form(default="local_transkun_v2"),
+    audio_path_param: str | None = Form(default=None, alias="audio_path"),
+    provider_id: str | None = Form(default=None),
     allow_fallback: bool = Form(default=True),
     a4_hz_override: float | None = Form(default=None),
 ) -> dict[str, Any]:
-    """Chain Stage 0 (audio take) -> Stage 1 (AMT) -> Stage 2 (Musicality) -> Layer 3 Score."""
+    """Chain Stage 0 (audio take) -> Stage 1 (AMT) -> Stage 2 (Musicality) -> Layer 3 Score.
+
+    Accepts:
+      - Multipart upload (`file`), OR
+      - Form / JSON body with `take_id` / `takeId` or `audio_path` / `audioPath`, OR
+      - Empty body (automatically transcribes the project's latest active Layer 0 take).
+    """
     library = _get_library(request)
     try:
         bundle = library.get_project(project_id)
@@ -135,9 +156,31 @@ async def transcribe_and_engrave_project(
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    # Also support JSON body calls (e.g. POST with {"takeId": "...", "providerId": "auto"})
+    content_type = request.headers.get("content-type", "").lower()
+    if file is None and "application/json" in content_type:
+        try:
+            body_json = await request.json()
+        except Exception:
+            body_json = {}
+        if isinstance(body_json, dict):
+            take_id = take_id or body_json.get("takeId") or body_json.get("take_id")
+            audio_path_param = (
+                audio_path_param or body_json.get("audioPath") or body_json.get("audio_path")
+            )
+            provider_id = provider_id or body_json.get("providerId") or body_json.get("provider_id")
+            if "allowFallback" in body_json:
+                allow_fallback = bool(body_json["allowFallback"])
+            elif "allow_fallback" in body_json:
+                allow_fallback = bool(body_json["allow_fallback"])
+            if a4_hz_override is None:
+                raw_a4 = body_json.get("a4HzOverride") or body_json.get("a4_hz_override")
+                a4_hz_override = float(raw_a4) if raw_a4 is not None else None
+
     t0 = time.perf_counter()
     audio_meta = bundle.audio_meta
     audio_path: Path | None = None
+    resolved_take_id: str | None = None
 
     if file is not None:
         # Import uploaded audio file directly into the project's Layer 0 audio/takes/
@@ -171,8 +214,17 @@ async def transcribe_and_engrave_project(
             active_take_id=tid,
         )
         audio_path = out_flac
+        resolved_take_id = tid
+    elif audio_path_param:
+        cand = Path(audio_path_param)
+        audio_path = cand if cand.is_absolute() else (project_dir / cand)
+        if not audio_path.is_file():
+            raise HTTPException(
+                status_code=404, detail=f"Audio file not found on disk: {audio_path_param}"
+            )
+        resolved_take_id = take_id or audio_meta.active_take_id
     else:
-        # Resolve existing project audio take
+        # Resolve existing project audio take (explicit take_id -> active -> latest)
         target_tid = take_id or audio_meta.active_take_id
         selected = next((t for t in audio_meta.takes if t.take_id == target_tid), None)
         if selected is None and audio_meta.takes:
@@ -188,14 +240,33 @@ async def transcribe_and_engrave_project(
             raise HTTPException(
                 status_code=404, detail=f"Audio take file not found on disk: {selected.file_path}"
             )
+        resolved_take_id = selected.take_id
 
-    # Stage 1: Polyphonic Piano AMT
+    # Stage 1: Polyphonic Piano AMT (auto-selecting best available provider when omitted)
     reg = get_provider_registry()
+    chosen_provider_id = _select_best_provider_id(reg, provider_id)
     opts = TranscriptionOptions(
         a4_hz_override=a4_hz_override,
         allow_fallback=allow_fallback,
     )
-    run_result = await asyncio.to_thread(reg.transcribe, audio_path, provider_id, opts)
+    try:
+        run_result = await asyncio.to_thread(reg.transcribe, audio_path, chosen_provider_id, opts)
+    except Exception:
+        if not allow_fallback or chosen_provider_id == "local_spectral_baseline":
+            raise
+        run_result = None
+        last_exc: Exception | None = None
+        for fb_id in ("local_basic_pitch", "local_spectral_baseline"):
+            if fb_id == chosen_provider_id:
+                continue
+            try:
+                run_result = await asyncio.to_thread(reg.transcribe, audio_path, fb_id, opts)
+                break
+            except Exception as fb_exc:
+                last_exc = fb_exc
+        if run_result is None:
+            assert last_exc is not None
+            raise last_exc from None
 
     # Stage 2: Offline Musicality & Quantization -> Layer 2 + Layer 3
     params = bundle.musicality.params if bundle.musicality is not None else MusicalityParams()
@@ -232,12 +303,19 @@ async def transcribe_and_engrave_project(
         {
             "reason": "transcribed_and_engraved",
             "providerId": run_result.actual_provider_id,
+            "takeId": resolved_take_id,
             "updatedAtIso": updated.manifest.updated_at_iso,
         },
     )
 
+    audio_url = f"/api/projects/{project_id}/audio/{resolved_take_id}" if resolved_take_id else None
+    peaks_url = f"/api/projects/{project_id}/peaks/{resolved_take_id}" if resolved_take_id else None
+
     return {
         "project": updated.model_dump(by_alias=True, exclude_none=True),
+        "takeId": resolved_take_id,
+        "audioUrl": audio_url,
+        "peaksUrl": peaks_url,
         "metrics": {
             "stage1ElapsedSec": round(run_result.elapsed_sec, 4),
             "stage1Rtf": round(run_result.real_time_factor, 4),

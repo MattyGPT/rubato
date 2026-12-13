@@ -148,15 +148,25 @@ def list_input_devices(include_fallback: bool = False) -> DeviceEnumerationResul
         )
 
     if default_in_idx is None or not any(d.device_id == default_in_idx for d in devices_out):
-        default_in_idx = devices_out[0].device_id
-        devices_out[0] = AudioDeviceInfo(
-            device_id=devices_out[0].device_id,
-            name=devices_out[0].name,
-            host_api=devices_out[0].host_api,
-            max_input_channels=devices_out[0].max_input_channels,
-            max_output_channels=devices_out[0].max_output_channels,
-            default_sample_rate=devices_out[0].default_sample_rate,
-            default_low_input_latency_ms=devices_out[0].default_low_input_latency_ms,
+        preferred_names = ("pipewire", "default", "pulse")
+        preferred = next(
+            (
+                i
+                for i, d in enumerate(devices_out)
+                if d.name.strip().lower() in preferred_names
+            ),
+            0,
+        )
+        default_in_idx = devices_out[preferred].device_id
+        d0 = devices_out[preferred]
+        devices_out[preferred] = AudioDeviceInfo(
+            device_id=d0.device_id,
+            name=d0.name,
+            host_api=d0.host_api,
+            max_input_channels=d0.max_input_channels,
+            max_output_channels=d0.max_output_channels,
+            default_sample_rate=d0.default_sample_rate,
+            default_low_input_latency_ms=d0.default_low_input_latency_ms,
             is_default_input=True,
             is_virtual=False,
         )
@@ -183,6 +193,51 @@ def get_input_device(device_id: int | None = None) -> AudioDeviceInfo | None:
         if dev.device_id == device_id:
             return dev
     return None
+
+
+def negotiate_input_stream_params(
+    device_id: int | None,
+    target_sample_rate_hz: int = 48000,
+    target_channels: int = 1,
+) -> tuple[int, int]:
+    """Find a supported ``(sample_rate_hz, channels)`` pair for a PortAudio input device.
+
+    Many Linux ALSA ``hw:`` devices (e.g. webcams at 32 kHz stereo or HDA analog at
+    44.1 kHz stereo) strictly reject 48 kHz mono. This negotiates the closest hardware-
+    supported stream parameters so the recorder can resample/downmix smoothly in DSP.
+    """
+    sd = _import_sounddevice()
+    dev = get_input_device(device_id)
+    max_ch = max(1, min(2, dev.max_input_channels)) if dev is not None else max(1, target_channels)
+    dev_sr = int(round(dev.default_sample_rate)) if dev is not None else target_sample_rate_hz
+
+    candidates: list[tuple[int, int]] = []
+    for sr in (target_sample_rate_hz, dev_sr, 48000, 44100, 32000, 16000):
+        if sr <= 0:
+            continue
+        for ch in (min(target_channels, max_ch), max_ch, 1, 2):
+            if ch <= 0 or (dev is not None and ch > dev.max_input_channels):
+                continue
+            pair = (sr, ch)
+            if pair not in candidates:
+                candidates.append(pair)
+
+    if sd is None:
+        return candidates[0] if candidates else (target_sample_rate_hz, target_channels)
+
+    for sr, ch in candidates:
+        try:
+            sd.check_input_settings(
+                device=device_id,
+                channels=ch,
+                dtype="float32",
+                samplerate=float(sr),
+            )
+            return (sr, ch)
+        except Exception:
+            continue
+
+    return (dev_sr, min(target_channels, max_ch))
 
 
 def estimate_round_trip_latency_ms(

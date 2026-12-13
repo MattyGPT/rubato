@@ -31,8 +31,13 @@ from typing import Any
 
 import numpy as np
 import soundfile as sf
+import soxr
 
-from .devices import estimate_round_trip_latency_ms, get_input_device
+from .devices import (
+    estimate_round_trip_latency_ms,
+    get_input_device,
+    negotiate_input_stream_params,
+)
 from .live_dsp import (
     LiveDSPEngine,
     LiveTelemetryFrame,
@@ -62,6 +67,9 @@ class RecorderStatus:
     dropped_frames: int
     clipping_sample_count: int
     output_path: str | None
+    is_monitoring: bool = False
+    hardware_sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ
+    hardware_channels: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -162,9 +170,13 @@ class RingBufferedFlacRecorder:
         ] = []
 
         self._is_recording: bool = False
+        self._is_monitoring: bool = False
         self._take_id: str | None = None
         self._device_id: int | None = None
         self._device_name: str = "Unassigned"
+        self._hardware_sample_rate_hz: int = self.sample_rate_hz
+        self._hardware_channels: int = self.channels
+        self._resampler: soxr.ResampleStream | None = None
         self._round_trip_latency_ms: float = 0.0
         self._total_frames: int = 0
         self._dropped_frames: int = 0
@@ -176,6 +188,14 @@ class RingBufferedFlacRecorder:
     @property
     def is_recording(self) -> bool:
         return self._is_recording
+
+    @property
+    def is_monitoring(self) -> bool:
+        return self._is_monitoring
+
+    @property
+    def elapsed_sec(self) -> float:
+        return self._total_frames / float(self.sample_rate_hz) if self.sample_rate_hz > 0 else 0.0
 
     @property
     def last_telemetry(self) -> LiveTelemetryFrame | None:
@@ -235,7 +255,167 @@ class RingBufferedFlacRecorder:
             dropped_frames=self._dropped_frames,
             clipping_sample_count=self._clipping_sample_count,
             output_path=str(self._final_flac_path) if self._final_flac_path else None,
+            is_monitoring=self._is_monitoring,
+            hardware_sample_rate_hz=self._hardware_sample_rate_hz,
+            hardware_channels=self._hardware_channels,
         )
+
+    def _open_hardware_stream(
+        self,
+        device_id: int | None,
+    ) -> tuple[Any, str, int, int]:
+        """Open a PortAudio ``InputStream`` with graceful SR/channel negotiation."""
+        import sounddevice as sd  # type: ignore[import-untyped]
+
+        dev = get_input_device(device_id)
+        dev_name = dev.name if dev is not None else f"Input Device {device_id}"
+        hw_sr, hw_ch = negotiate_input_stream_params(
+            device_id=device_id,
+            target_sample_rate_hz=self.sample_rate_hz,
+            target_channels=self.channels,
+        )
+
+        def _audio_callback(
+            indata: np.ndarray,
+            frames: int,
+            _time_info: Any,
+            status_flags: Any,
+        ) -> None:
+            if status_flags and getattr(status_flags, "input_overflow", False):
+                self._dropped_frames += int(frames)
+            self._enqueue_audio_block(indata.copy())
+
+        # Try negotiated settings first, then fallback candidates if driver still objects
+        attempts: list[tuple[int, int]] = [(hw_sr, hw_ch)]
+        if dev is not None:
+            dev_sr = int(round(dev.default_sample_rate))
+            for pair in (
+                (dev_sr, min(2, max(1, dev.max_input_channels))),
+                (dev_sr, 1),
+                (44100, min(2, max(1, dev.max_input_channels))),
+                (48000, min(2, max(1, dev.max_input_channels))),
+            ):
+                if pair not in attempts and pair[1] <= dev.max_input_channels:
+                    attempts.append(pair)
+
+        last_exc: Exception | None = None
+        for sr_try, ch_try in attempts:
+            try:
+                stream = sd.InputStream(
+                    samplerate=sr_try,
+                    blocksize=self.blocksize,
+                    device=device_id,
+                    channels=ch_try,
+                    dtype="float32",
+                    callback=_audio_callback,
+                )
+                return stream, dev_name, sr_try, ch_try
+            except Exception as exc:
+                last_exc = exc
+
+        raise RuntimeError(f"Could not open input device '{dev_name}': {last_exc}")
+
+    def _configure_resampler(self, hw_sr: int, hw_ch: int) -> None:
+        self._hardware_sample_rate_hz = hw_sr
+        self._hardware_channels = hw_ch
+        if hw_sr != self.sample_rate_hz:
+            self._resampler = soxr.ResampleStream(
+                in_rate=float(hw_sr),
+                out_rate=float(self.sample_rate_hz),
+                num_channels=self.channels,
+                dtype="float32",
+                quality="HQ",
+            )
+        else:
+            self._resampler = None
+
+    def start_monitoring(
+        self,
+        device_id: int | None = None,
+        simulated: bool = False,
+    ) -> RecorderStatus:
+        """Open the mic in Live Input Monitor mode (telemetry only, no FLAC file written)."""
+        with self._lock:
+            if self._is_recording:
+                return self.status()
+            if self._is_monitoring and self._device_id == device_id and not simulated:
+                return self.status()
+
+        if self._is_monitoring:
+            self.stop_monitoring()
+
+        with self._lock:
+            self._take_id = None
+            self._final_flac_path = None
+            self._tmp_flac_path = None
+            self._peaks_output_path = None
+            self._sf = None
+            self._device_id = device_id
+            self._total_frames = 0
+            self._dropped_frames = 0
+            self._clipping_sample_count = 0
+            self._samples_since_telemetry = 0
+            self._telemetry_accum.clear()
+            self._last_telemetry = None
+            self._dsp.reset()
+            self._ring = queue.Queue(maxsize=self.ring_capacity_blocks)
+
+            if simulated:
+                self._device_name = "Simulated Studio Monitor"
+                self._round_trip_latency_ms = 0.0
+                self._configure_resampler(self.sample_rate_hz, self.channels)
+            else:
+                stream, dev_name, hw_sr, hw_ch = self._open_hardware_stream(device_id)
+                self._stream = stream
+                self._device_name = dev_name
+                self._configure_resampler(hw_sr, hw_ch)
+                self._round_trip_latency_ms = estimate_round_trip_latency_ms(
+                    device_id=device_id,
+                    sample_rate=hw_sr,
+                    blocksize=self.blocksize,
+                )
+
+            self._is_monitoring = True
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop, name="rubato-monitor", daemon=True
+            )
+            self._writer_thread.start()
+
+            if self._stream is not None:
+                try:
+                    self._stream.start()
+                except Exception:
+                    self._is_monitoring = False
+                    self._ring.put(None)
+                    self._writer_thread.join(timeout=2.0)
+                    self._stream = None
+                    raise
+
+        return self.status()
+
+    def stop_monitoring(self) -> RecorderStatus:
+        """Stop Live Input Monitor mode cleanly without writing any files."""
+        with self._lock:
+            if not self._is_monitoring:
+                return self.status()
+            self._is_monitoring = False
+            stream = self._stream
+            self._stream = None
+            writer = self._writer_thread
+            self._writer_thread = None
+
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+        self._ring.put(None)
+        if writer is not None:
+            writer.join(timeout=5.0)
+        self._resampler = None
+        return self.status()
 
     def start(
         self,
@@ -247,10 +427,14 @@ class RingBufferedFlacRecorder:
     ) -> RecorderStatus:
         """Start recording to an atomic 48 kHz / 24-bit lossless FLAC file.
 
-        Set ``simulated=True`` to bypass opening a hardware PortAudio stream
-        and drive the exact same ring buffer + FLAC writer + live DSP pipeline
-        via ``feed_frames()`` (for headless tests or mock capture).
+        Cleanly transitions out of Live Input Monitor mode if active. Set
+        ``simulated=True`` to bypass opening a hardware PortAudio stream and
+        drive the exact same ring buffer + FLAC writer + live DSP pipeline
+        via ``feed_frames()``.
         """
+        if self._is_monitoring:
+            self.stop_monitoring()
+
         with self._lock:
             if self._is_recording:
                 raise RuntimeError("Recorder is already active; stop the current take first.")
@@ -288,34 +472,24 @@ class RingBufferedFlacRecorder:
             if simulated:
                 self._device_name = "Simulated Studio Input"
                 self._round_trip_latency_ms = 0.0
+                self._configure_resampler(self.sample_rate_hz, self.channels)
             else:
-                import sounddevice as sd  # type: ignore[import-untyped]
-
-                dev = get_input_device(device_id)
-                self._device_name = dev.name if dev is not None else f"Input Device {device_id}"
+                try:
+                    stream, dev_name, hw_sr, hw_ch = self._open_hardware_stream(device_id)
+                except Exception:
+                    if self._sf is not None:
+                        self._sf.close()
+                        self._sf = None
+                    if self._tmp_flac_path and self._tmp_flac_path.exists():
+                        self._tmp_flac_path.unlink()
+                    raise
+                self._stream = stream
+                self._device_name = dev_name
+                self._configure_resampler(hw_sr, hw_ch)
                 self._round_trip_latency_ms = estimate_round_trip_latency_ms(
                     device_id=device_id,
-                    sample_rate=self.sample_rate_hz,
+                    sample_rate=hw_sr,
                     blocksize=self.blocksize,
-                )
-
-                def _audio_callback(
-                    indata: np.ndarray,
-                    frames: int,
-                    _time_info: Any,
-                    status_flags: Any,
-                ) -> None:
-                    if status_flags and getattr(status_flags, "input_overflow", False):
-                        self._dropped_frames += int(frames)
-                    self._enqueue_audio_block(indata.copy())
-
-                self._stream = sd.InputStream(
-                    samplerate=self.sample_rate_hz,
-                    blocksize=self.blocksize,
-                    device=device_id,
-                    channels=self.channels,
-                    dtype="float32",
-                    callback=_audio_callback,
                 )
 
             self._is_recording = True
@@ -349,12 +523,8 @@ class RingBufferedFlacRecorder:
             self._dropped_frames += int(block.shape[0])
 
     def feed_frames(self, frames: np.ndarray) -> None:
-        """Push float32 audio frames into the active recorder's ring buffer.
-
-        Primarily used with ``start(..., simulated=True)`` for deterministic
-        testing and offline streaming benchmarks.
-        """
-        if not self._is_recording:
+        """Push float32 audio frames into the active recorder or monitor ring buffer."""
+        if not (self._is_recording or self._is_monitoring):
             raise RuntimeError("Recorder is not currently active.")
         arr = np.asarray(frames, dtype=np.float32)
         if arr.ndim == 1:
@@ -371,23 +541,44 @@ class RingBufferedFlacRecorder:
             chunk = arr[start : start + self.blocksize].copy()
             self._enqueue_audio_block(chunk)
 
+    def _normalize_block(self, item: np.ndarray) -> np.ndarray:
+        """Adapt hardware channel count and sample rate to target 48 kHz / target channels."""
+        arr = np.asarray(item, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[:, np.newaxis]
+        if arr.shape[1] != self.channels:
+            if self.channels == 1:
+                arr = np.mean(arr, axis=1, keepdims=True, dtype=np.float32)
+            else:
+                arr = np.repeat(arr[:, :1], self.channels, axis=1)
+
+        if self._resampler is not None:
+            if self.channels == 1:
+                resampled = self._resampler.resample_chunk(arr[:, 0], last=False)
+                arr = resampled[:, np.newaxis]
+            else:
+                arr = self._resampler.resample_chunk(arr, last=False)
+        return np.clip(arr, -1.0, 1.0).astype(np.float32)
+
     def _writer_loop(self) -> None:
-        """Drain ring buffer to 24-bit FLAC file and emit ~30 fps HUD telemetry."""
-        assert self._sf is not None
+        """Drain ring buffer to optional 24-bit FLAC file and emit ~30 fps HUD telemetry."""
         while True:
             item = self._ring.get()
             if item is None:
                 break
 
-            clipped = np.clip(item, -1.0, 1.0).astype(np.float32)
             self._clipping_sample_count += int(np.sum(np.abs(item) >= 0.999))
+            clipped = self._normalize_block(item)
+            if clipped.shape[0] == 0:
+                continue
             self._total_frames += int(clipped.shape[0])
 
-            # Write lossless 24-bit PCM samples into FLAC container
-            if self.channels == 1 and clipped.ndim == 2:
-                self._sf.write(clipped[:, 0])
-            else:
-                self._sf.write(clipped)
+            # Write lossless 24-bit PCM samples when recording (None in Monitor-only mode)
+            if self._sf is not None:
+                if self.channels == 1 and clipped.ndim == 2:
+                    self._sf.write(clipped[:, 0])
+                else:
+                    self._sf.write(clipped)
 
             # Accumulate frames until telemetry hop (~33.3 ms for 30 fps)
             self._telemetry_accum.append(clipped)
@@ -402,6 +593,20 @@ class RingBufferedFlacRecorder:
                 self._samples_since_telemetry = 0
                 frame = self._dsp.process_chunk(merged)
                 self._publish_telemetry(frame)
+
+        # Flush trailing resampler samples if recording
+        if self._resampler is not None and self._sf is not None:
+            empty = (
+                np.empty((0,), dtype=np.float32)
+                if self.channels == 1
+                else np.empty((0, self.channels), dtype=np.float32)
+            )
+            tail = self._resampler.resample_chunk(empty, last=True)
+            if tail.shape[0] > 0:
+                clipped_tail = np.clip(tail, -1.0, 1.0).astype(np.float32)
+                self._total_frames += int(clipped_tail.shape[0])
+                self._sf.write(clipped_tail)
+            self._resampler = None
 
         # Flush any trailing audio into DSP so short clips still emit telemetry
         if self._telemetry_accum:
