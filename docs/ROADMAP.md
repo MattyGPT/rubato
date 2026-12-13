@@ -1,4 +1,6 @@
-# Piano Scribe — Master Implementation Roadmap (`M0` → `M6`)
+# Rubato — Master Implementation Roadmap (`M0` → `M6`)
+
+> *"Play freely. Engrave faithfully."*  
 
 > **Architecture Reference:** [docs/DESIGN.md](DESIGN.md) · [03-architecture-notation-and-roadmap.md](research/03-architecture-notation-and-roadmap.md)  
 > **ML & Eval Reference:** [02-audio-ml-and-musicality-pipeline.md](research/02-audio-ml-and-musicality-pipeline.md)  
@@ -21,16 +23,18 @@ Per the host hardware/toolchain audit in [`02-audio-ml-and-musicality-pipeline.m
 ## Parallel Module Ownership Map
 
 ```text
-piano-scribe/
-├── shared/schema/           # Single-source JSON Schema + generated TypeScript & Pydantic v2 models (Layers 0–3, Commands)
+rubato/
+├── shared/schema/           # Single-source JSON Schema + generated TypeScript (`ts/index.ts`) & Pydantic v2 models
 ├── backend/
-│   ├── api/                 # FastAPI routes, WebSocket hub, ephemeral token auth, async job queue
-│   ├── audio/               # sounddevice capture (PipeWire/CoreAudio/WASAPI), audio file import, FLAC writer, live CQT/tuner DSP
-│   ├── ml/                  # Pluggable TranscriptionProvider (Transkun V2 ONNX / Kong / Basic Pitch), model weight manager
-│   ├── musicality/          # Layer 1→2→3 engine (beat_this + PM2S + Playability DP + PS13 + dynamics/pedal + offline chords)
-│   ├── copilot/             # Optional pluggable MusicalityCopilotProvider (Gemini/Claude/OpenAI/Ollama) → ScorePatch validator
-│   ├── storage/             # Atomic .pscribe unpacked workspace ↔ portable ZIP bundle + history/pinning
-│   └── export/              # MusicXML 4.0 emitter/importer, SMF Type 1 MIDI import/export, offline WAV/FLAC/MP3 mixdown
+│   └── rubato/
+│       ├── schema/          # Canonical Pydantic v2 models (Layers 0–3, Commands, Copilot/Provider settings)
+│       ├── api/             # FastAPI routes, WebSocket hub, ephemeral token auth, router mount points
+│       ├── audio/           # sounddevice capture (PipeWire/CoreAudio/WASAPI), audio file import, FLAC writer, live CQT/tuner DSP
+│       ├── ml/              # Pluggable TranscriptionProvider (Transkun V2 ONNX / Basic Pitch / remote HTTP-Tailscale), weight cache
+│       ├── musicality/      # Layer 1→2→3 engine (beat_this + PM2S + Playability DP + PS13 + dynamics/pedal + offline chords)
+│       ├── copilot/         # Optional pluggable MusicalityCopilotProvider (LAN/Tailscale Ollama & OpenAI-compat, Gemini, Claude, OpenAI)
+│       ├── storage/         # Atomic .pscribe unpacked workspace ↔ portable ZIP bundle + history/pinning + library manager
+│       └── export/          # MusicXML 4.0 emitter/importer, SMF Type 1 MIDI import/export, offline WAV/FLAC/MP3 mixdown
 ├── frontend/
 │   ├── src/store/           # Canonical Zustand+Immer state, LinkageIndex, Undo/Redo Command Stack
 │   ├── src/score-engine/    # Score DOM → MEI 5.1 compiler, Verovio 6.x Web Worker, 60fps SVG Overlay, Vector PDF Worker
@@ -70,7 +74,7 @@ piano-scribe/
 - **Deliverables:**
   - `backend/audio`: Native `sounddevice` 48 kHz / 24-bit lossless FLAC recording, device/channel selection, **Audio File Import** (`WAV/FLAC/MP3/M4A/OGG` via `soundfile`/`ffmpeg`), ambient noise/RT60 & round-trip latency calibration, analytic `soxr` micro-tuning estimator/resampler (`A4 ≠ 440 Hz`), and live ~30 fps WebSocket stream (RMS/peak meters, clipping LED, A4 tuner, 88-key CQT/onset pitch activity).
   - `frontend/studio-ui` + `waveform` + `piano-roll`: **Studio Mode** with mic selector, ambient/A4 calibration wizard, **acoustic-safe visual flash count-in** (plus optional headphone click), drag-and-drop audio import, live scrolling waveform + 88-key live pitch HUD, and basic Waveform + Piano Roll review (with toggleable CQT spectrogram underlay & confidence highlights).
-  - `backend/ml`: Pluggable `TranscriptionProvider` with **Transkun V2 ONNX** (AVX-512/AVX2/NEON CPU + CUDA/CoreML/DirectML GPU tiers) + **Basic Pitch (Apache-2.0)** fallback, outputting immutable Layer 1 `performance.json` (onsets, offsets, velocity, ~50 Hz CC64 pedal curve, per-note confidence) with progress streaming.
+  - `backend/ml`: Pluggable `TranscriptionProvider` with **Transkun V2 ONNX** (user-downloaded on first run into `~/.cache/rubato/models/`; AVX-512/AVX2/NEON CPU + CUDA/CoreML/DirectML GPU tiers), **Basic Pitch (Apache-2.0)** fallback, and `remote_http` provider skeleton ready for future Tailscale/LAN GPU offload, outputting immutable Layer 1 `performance.json` (onsets, offsets, velocity, ~50 Hz CC64 pedal curve, per-note confidence) with progress streaming.
   - `tests/`: Tier A synthetic Salamander + RIR + detuned (`A4 = 432/444 Hz`) audio benchmark fixtures.
 - **Parallel Workstreams:** (A) `backend/audio` capture, import & live DSP; (B) `backend/ml` AMT providers & model downloader; (C) `frontend` Studio HUD, Waveform & Piano Roll Canvas.
 - **Demoable Slice:** Click Record (or drop an acoustic piano recording), watch < 25 ms live 88-key pitch & A4 tuning HUD, stop, run local offline transcription, and inspect raw notes + pedal + spectrogram over the recorded waveform.
@@ -135,7 +139,7 @@ piano-scribe/
 *De-risks: Safe, non-destructive AI musicality refinement while preserving 100% offline privacy and reliability.*
 
 - **Deliverables:**
-  - `backend/copilot`: Pluggable `MusicalityCopilotProvider` supporting Gemini (multimodal audio + symbolic), Claude, OpenAI, and local Ollama/Qwen providers (disabled by default; zero network calls unless explicitly configured & triggered).
+  - `backend/copilot`: Pluggable `MusicalityCopilotProvider` supporting **remote LAN / Tailscale Ollama & OpenAI-compatible endpoints** (e.g., a dedicated GPU host like `proartp16` over Tailscale), **Gemini API** (multimodal audio + symbolic), Anthropic Claude, and OpenAI (disabled by default; zero network calls unless explicitly configured & triggered).
   - **Copilot Drawer & Diff Overlay:** One-click *"Polish Musicality"* (tempo/character text, extended jazz/Roman chord symbols, phrasing slurs, articulation & ambiguous hand-split tie-breaking) + natural-language command bar. Every suggestion is A/B previewable and Accept/Rejectable via the Command Stack.
   - **Library Mode:** Visual project dashboard with thumbnails, tags, search/filter (title/composer/key), quick audio preview, duplicate/archive.
   - **Dual Capture (Acoustic + Hardware USB/Bluetooth MIDI):** Simultaneous `python-rtmidi` + `sounddevice` capture for digital/hybrid pianos.

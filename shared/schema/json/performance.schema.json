@@ -1,0 +1,291 @@
+{
+  "$defs": {
+    "PedalControlEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "eventId": {
+          "minLength": 1,
+          "title": "Eventid",
+          "type": "string"
+        },
+        "pedalType": {
+          "default": "sustain",
+          "enum": [
+            "sustain",
+            "soft",
+            "sostenuto"
+          ],
+          "title": "Pedaltype",
+          "type": "string"
+        },
+        "timeMs": {
+          "minimum": 0.0,
+          "title": "Timems",
+          "type": "number"
+        },
+        "value": {
+          "maximum": 127,
+          "minimum": 0,
+          "title": "Value",
+          "type": "integer"
+        },
+        "confidence": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        }
+      },
+      "required": [
+        "eventId",
+        "timeMs",
+        "value"
+      ],
+      "title": "PedalControlEvent",
+      "type": "object"
+    },
+    "PerformanceNote": {
+      "additionalProperties": false,
+      "properties": {
+        "perfNoteId": {
+          "minLength": 1,
+          "title": "Perfnoteid",
+          "type": "string"
+        },
+        "onsetMs": {
+          "minimum": 0.0,
+          "title": "Onsetms",
+          "type": "number"
+        },
+        "offsetMs": {
+          "minimum": 0.0,
+          "title": "Offsetms",
+          "type": "number"
+        },
+        "effectiveOffsetMs": {
+          "minimum": 0.0,
+          "title": "Effectiveoffsetms",
+          "type": "number"
+        },
+        "pitchMidi": {
+          "maximum": 127,
+          "minimum": 0,
+          "title": "Pitchmidi",
+          "type": "integer"
+        },
+        "velocity": {
+          "maximum": 127,
+          "minimum": 1,
+          "title": "Velocity",
+          "type": "integer"
+        },
+        "onsetConfidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Onsetconfidence",
+          "type": "number"
+        },
+        "frameConfidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Frameconfidence",
+          "type": "number"
+        },
+        "pitchDeviationCents": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pitchdeviationcents"
+        },
+        "source": {
+          "default": "ml_amt",
+          "enum": [
+            "ml_amt",
+            "hardware_midi",
+            "user_piano_roll"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "perfNoteId",
+        "onsetMs",
+        "offsetMs",
+        "effectiveOffsetMs",
+        "pitchMidi",
+        "velocity",
+        "onsetConfidence",
+        "frameConfidence"
+      ],
+      "title": "PerformanceNote",
+      "type": "object"
+    },
+    "RawBeatDetection": {
+      "additionalProperties": false,
+      "properties": {
+        "timeMs": {
+          "minimum": 0.0,
+          "title": "Timems",
+          "type": "number"
+        },
+        "beatProbability": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Beatprobability",
+          "type": "number"
+        },
+        "downbeatProbability": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Downbeatprobability",
+          "type": "number"
+        },
+        "estimatedLocalBpm": {
+          "exclusiveMinimum": 0.0,
+          "title": "Estimatedlocalbpm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "timeMs",
+        "beatProbability",
+        "downbeatProbability",
+        "estimatedLocalBpm"
+      ],
+      "title": "RawBeatDetection",
+      "type": "object"
+    },
+    "TimeRangeMs": {
+      "additionalProperties": false,
+      "properties": {
+        "startMs": {
+          "minimum": 0.0,
+          "title": "Startms",
+          "type": "number"
+        },
+        "endMs": {
+          "minimum": 0.0,
+          "title": "Endms",
+          "type": "number"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "meanConfidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Meanconfidence"
+        }
+      },
+      "required": [
+        "startMs",
+        "endMs"
+      ],
+      "title": "TimeRangeMs",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schemaversion",
+      "type": "string"
+    },
+    "runId": {
+      "minLength": 1,
+      "title": "Runid",
+      "type": "string"
+    },
+    "providerId": {
+      "minLength": 1,
+      "title": "Providerid",
+      "type": "string"
+    },
+    "providerVersion": {
+      "default": "1.0.0",
+      "title": "Providerversion",
+      "type": "string"
+    },
+    "createdAtIso": {
+      "title": "Createdatiso",
+      "type": "string"
+    },
+    "audioTimelineHash": {
+      "title": "Audiotimelinehash",
+      "type": "string"
+    },
+    "a4HzUsed": {
+      "default": 440.0,
+      "exclusiveMaximum": 500.0,
+      "exclusiveMinimum": 380.0,
+      "title": "A4Hzused",
+      "type": "number"
+    },
+    "notes": {
+      "items": {
+        "$ref": "#/$defs/PerformanceNote"
+      },
+      "title": "Notes",
+      "type": "array"
+    },
+    "pedalEvents": {
+      "items": {
+        "$ref": "#/$defs/PedalControlEvent"
+      },
+      "title": "Pedalevents",
+      "type": "array"
+    },
+    "rawBeats": {
+      "items": {
+        "$ref": "#/$defs/RawBeatDetection"
+      },
+      "title": "Rawbeats",
+      "type": "array"
+    },
+    "lowConfidenceRegions": {
+      "items": {
+        "$ref": "#/$defs/TimeRangeMs"
+      },
+      "title": "Lowconfidenceregions",
+      "type": "array"
+    }
+  },
+  "required": [
+    "runId",
+    "providerId",
+    "createdAtIso",
+    "audioTimelineHash"
+  ],
+  "title": "PerformanceTranscription",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/performance.schema.json"
+}

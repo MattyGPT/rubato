@@ -29,6 +29,9 @@ htmlcov/
 node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/test-results/
+test-results/
+playwright-report/
 *.tsbuildinfo
 .eslintcache
 npm-debug.log*
@@ -53,10 +56,12 @@ models/weights/
 *.mp3
 *.pscribe
 *.pscribe.zip
+!tests/fixtures/nocturne_sample.pscribe/
 !tests/fixtures/**/*.mid
 !tests/fixtures/**/*.musicxml
 !tests/fixtures/**/*.mei
 !tests/fixtures/**/*.json
+!tests/fixtures/**/*.jsonl
 
 # Secrets & Environment
 .env

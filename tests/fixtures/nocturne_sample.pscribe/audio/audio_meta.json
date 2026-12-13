@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "1.0.0",
+  "takes": [
+    {
+      "takeId": "take_01",
+      "filePath": "audio/takes/take_01.flac",
+      "recordedAtIso": "2026-12-13T18:00:00Z",
+      "durationMs": 154527.81,
+      "sampleRateHz": 48000,
+      "bitDepth": 24,
+      "channels": 2,
+      "deviceName": "PipeWire — Yamaha C5 Stereo Pair (48 kHz)",
+      "roundTripLatencyMs": 11.4,
+      "tuningAnalysis": {
+        "detectedA4Hz": 439.2,
+        "centsOffsetFrom440": -3.15,
+        "confidence": 0.97,
+        "userOverrideA4Hz": null
+      },
+      "acousticProfile": {
+        "noiseFloorDbfs": -64.2,
+        "estimatedRt60Sec": 0.68,
+        "clippingSampleCount": 0
+      },
+      "pairedMidiTakePath": null,
+      "peaksPath": "audio/peaks/take_01.peaks.bin"
+    }
+  ],
+  "compRegions": [
+    {
+      "regionId": "reg_01",
+      "takeId": "take_01",
+      "sourceStartMs": 0.0,
+      "sourceEndMs": 154527.81,
+      "timelineStartMs": 0.0,
+      "crossfadeMs": 15.0
+    }
+  ],
+  "activeTakeId": "take_01"
+}

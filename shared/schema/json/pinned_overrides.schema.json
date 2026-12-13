@@ -1,0 +1,36 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schemaversion",
+      "type": "string"
+    },
+    "pinnedMeasureNumbers": {
+      "items": {
+        "type": "integer"
+      },
+      "title": "Pinnedmeasurenumbers",
+      "type": "array"
+    },
+    "pinnedNoteIds": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Pinnednoteids",
+      "type": "array"
+    },
+    "lockedBeatAnchorIds": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Lockedbeatanchorids",
+      "type": "array"
+    }
+  },
+  "title": "PinnedOverrides",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/pinned_overrides.schema.json"
+}

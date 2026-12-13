@@ -1,0 +1,71 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "commandId": {
+      "minLength": 1,
+      "title": "Commandid",
+      "type": "string"
+    },
+    "commandType": {
+      "enum": [
+        "modify_note_pitch",
+        "modify_note_timing",
+        "insert_note",
+        "delete_note",
+        "move_note_staff",
+        "toggle_pin_measure",
+        "toggle_pin_note",
+        "update_spanner",
+        "add_spanner",
+        "delete_spanner",
+        "update_metadata",
+        "update_page_setup",
+        "update_musicality_params",
+        "move_beat_anchor",
+        "apply_copilot_patch",
+        "snapshot"
+      ],
+      "title": "Commandtype",
+      "type": "string"
+    },
+    "timestampIso": {
+      "title": "Timestampiso",
+      "type": "string"
+    },
+    "description": {
+      "title": "Description",
+      "type": "string"
+    },
+    "payload": {
+      "additionalProperties": true,
+      "title": "Payload",
+      "type": "object"
+    },
+    "inversePayload": {
+      "additionalProperties": true,
+      "title": "Inversepayload",
+      "type": "object"
+    },
+    "source": {
+      "default": "user",
+      "enum": [
+        "user",
+        "requantize",
+        "copilot",
+        "system"
+      ],
+      "title": "Source",
+      "type": "string"
+    }
+  },
+  "required": [
+    "commandId",
+    "commandType",
+    "timestampIso",
+    "description"
+  ],
+  "title": "ProjectCommand",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/project_command.schema.json"
+}

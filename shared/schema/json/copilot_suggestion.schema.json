@@ -1,0 +1,140 @@
+{
+  "$defs": {
+    "ProjectCommand": {
+      "additionalProperties": false,
+      "properties": {
+        "commandId": {
+          "minLength": 1,
+          "title": "Commandid",
+          "type": "string"
+        },
+        "commandType": {
+          "enum": [
+            "modify_note_pitch",
+            "modify_note_timing",
+            "insert_note",
+            "delete_note",
+            "move_note_staff",
+            "toggle_pin_measure",
+            "toggle_pin_note",
+            "update_spanner",
+            "add_spanner",
+            "delete_spanner",
+            "update_metadata",
+            "update_page_setup",
+            "update_musicality_params",
+            "move_beat_anchor",
+            "apply_copilot_patch",
+            "snapshot"
+          ],
+          "title": "Commandtype",
+          "type": "string"
+        },
+        "timestampIso": {
+          "title": "Timestampiso",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "payload": {
+          "additionalProperties": true,
+          "title": "Payload",
+          "type": "object"
+        },
+        "inversePayload": {
+          "additionalProperties": true,
+          "title": "Inversepayload",
+          "type": "object"
+        },
+        "source": {
+          "default": "user",
+          "enum": [
+            "user",
+            "requantize",
+            "copilot",
+            "system"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commandId",
+        "commandType",
+        "timestampIso",
+        "description"
+      ],
+      "title": "ProjectCommand",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "suggestionId": {
+      "minLength": 1,
+      "title": "Suggestionid",
+      "type": "string"
+    },
+    "scope": {
+      "enum": [
+        "expression",
+        "chords",
+        "slurs",
+        "hand_split",
+        "cleanup",
+        "tempo_text"
+      ],
+      "title": "Scope",
+      "type": "string"
+    },
+    "title": {
+      "title": "Title",
+      "type": "string"
+    },
+    "rationale": {
+      "title": "Rationale",
+      "type": "string"
+    },
+    "startMeasure": {
+      "minimum": 0,
+      "title": "Startmeasure",
+      "type": "integer"
+    },
+    "endMeasure": {
+      "minimum": 0,
+      "title": "Endmeasure",
+      "type": "integer"
+    },
+    "commands": {
+      "items": {
+        "$ref": "#/$defs/ProjectCommand"
+      },
+      "title": "Commands",
+      "type": "array"
+    },
+    "status": {
+      "default": "pending",
+      "enum": [
+        "pending",
+        "accepted",
+        "rejected"
+      ],
+      "title": "Status",
+      "type": "string"
+    }
+  },
+  "required": [
+    "suggestionId",
+    "scope",
+    "title",
+    "rationale",
+    "startMeasure",
+    "endMeasure"
+  ],
+  "title": "CopilotSuggestion",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/copilot_suggestion.schema.json"
+}

@@ -1,0 +1,75 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schemaversion",
+      "type": "string"
+    },
+    "projectId": {
+      "minLength": 1,
+      "title": "Projectid",
+      "type": "string"
+    },
+    "name": {
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "createdAtIso": {
+      "title": "Createdatiso",
+      "type": "string"
+    },
+    "updatedAtIso": {
+      "title": "Updatedatiso",
+      "type": "string"
+    },
+    "activeTakeId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Activetakeid"
+    },
+    "activeRunId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Activerunid"
+    },
+    "appVersion": {
+      "default": "0.1.0",
+      "title": "Appversion",
+      "type": "string"
+    },
+    "checksums": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Checksums",
+      "type": "object"
+    }
+  },
+  "required": [
+    "projectId",
+    "name",
+    "createdAtIso",
+    "updatedAtIso"
+  ],
+  "title": "ProjectManifest",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/manifest.schema.json"
+}

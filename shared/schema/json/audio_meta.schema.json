@@ -1,0 +1,256 @@
+{
+  "$defs": {
+    "AcousticProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "noiseFloorDbfs": {
+          "default": -70.0,
+          "title": "Noisefloordbfs",
+          "type": "number"
+        },
+        "estimatedRt60Sec": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Estimatedrt60Sec"
+        },
+        "clippingSampleCount": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Clippingsamplecount",
+          "type": "integer"
+        }
+      },
+      "title": "AcousticProfile",
+      "type": "object"
+    },
+    "AudioTake": {
+      "additionalProperties": false,
+      "properties": {
+        "takeId": {
+          "minLength": 1,
+          "title": "Takeid",
+          "type": "string"
+        },
+        "filePath": {
+          "title": "Filepath",
+          "type": "string"
+        },
+        "recordedAtIso": {
+          "title": "Recordedatiso",
+          "type": "string"
+        },
+        "durationMs": {
+          "minimum": 0.0,
+          "title": "Durationms",
+          "type": "number"
+        },
+        "sampleRateHz": {
+          "default": 48000,
+          "exclusiveMinimum": 0,
+          "title": "Sampleratehz",
+          "type": "integer"
+        },
+        "bitDepth": {
+          "default": 24,
+          "enum": [
+            16,
+            24,
+            32
+          ],
+          "title": "Bitdepth",
+          "type": "integer"
+        },
+        "channels": {
+          "default": 1,
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Channels",
+          "type": "integer"
+        },
+        "deviceName": {
+          "default": "Unknown",
+          "title": "Devicename",
+          "type": "string"
+        },
+        "roundTripLatencyMs": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Roundtriplatencyms",
+          "type": "number"
+        },
+        "tuningAnalysis": {
+          "$ref": "#/$defs/TuningAnalysis"
+        },
+        "acousticProfile": {
+          "$ref": "#/$defs/AcousticProfile"
+        },
+        "pairedMidiTakePath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pairedmiditakepath"
+        },
+        "peaksPath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Peakspath"
+        }
+      },
+      "required": [
+        "takeId",
+        "filePath",
+        "recordedAtIso",
+        "durationMs"
+      ],
+      "title": "AudioTake",
+      "type": "object"
+    },
+    "CompRegion": {
+      "additionalProperties": false,
+      "properties": {
+        "regionId": {
+          "minLength": 1,
+          "title": "Regionid",
+          "type": "string"
+        },
+        "takeId": {
+          "minLength": 1,
+          "title": "Takeid",
+          "type": "string"
+        },
+        "sourceStartMs": {
+          "minimum": 0.0,
+          "title": "Sourcestartms",
+          "type": "number"
+        },
+        "sourceEndMs": {
+          "minimum": 0.0,
+          "title": "Sourceendms",
+          "type": "number"
+        },
+        "timelineStartMs": {
+          "minimum": 0.0,
+          "title": "Timelinestartms",
+          "type": "number"
+        },
+        "crossfadeMs": {
+          "default": 15.0,
+          "minimum": 0.0,
+          "title": "Crossfadems",
+          "type": "number"
+        }
+      },
+      "required": [
+        "regionId",
+        "takeId",
+        "sourceStartMs",
+        "sourceEndMs",
+        "timelineStartMs"
+      ],
+      "title": "CompRegion",
+      "type": "object"
+    },
+    "TuningAnalysis": {
+      "additionalProperties": false,
+      "properties": {
+        "detectedA4Hz": {
+          "default": 440.0,
+          "exclusiveMaximum": 500.0,
+          "exclusiveMinimum": 380.0,
+          "title": "Detecteda4Hz",
+          "type": "number"
+        },
+        "centsOffsetFrom440": {
+          "default": 0.0,
+          "title": "Centsoffsetfrom440",
+          "type": "number"
+        },
+        "confidence": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "userOverrideA4Hz": {
+          "anyOf": [
+            {
+              "exclusiveMaximum": 500.0,
+              "exclusiveMinimum": 380.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Useroverridea4Hz"
+        }
+      },
+      "title": "TuningAnalysis",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schemaversion",
+      "type": "string"
+    },
+    "takes": {
+      "items": {
+        "$ref": "#/$defs/AudioTake"
+      },
+      "title": "Takes",
+      "type": "array"
+    },
+    "compRegions": {
+      "items": {
+        "$ref": "#/$defs/CompRegion"
+      },
+      "title": "Compregions",
+      "type": "array"
+    },
+    "activeTakeId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Activetakeid"
+    }
+  },
+  "title": "AudioMetadata",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/audio_meta.schema.json"
+}

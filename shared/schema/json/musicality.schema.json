@@ -1,0 +1,1070 @@
+{
+  "$defs": {
+    "BeatAnchor": {
+      "additionalProperties": false,
+      "properties": {
+        "anchorId": {
+          "minLength": 1,
+          "title": "Anchorid",
+          "type": "string"
+        },
+        "musicalBeat": {
+          "minimum": 0.0,
+          "title": "Musicalbeat",
+          "type": "number"
+        },
+        "audioMs": {
+          "minimum": 0.0,
+          "title": "Audioms",
+          "type": "number"
+        },
+        "measureNumber": {
+          "minimum": 0,
+          "title": "Measurenumber",
+          "type": "integer"
+        },
+        "beatInMeasure": {
+          "minimum": 1.0,
+          "title": "Beatinmeasure",
+          "type": "number"
+        },
+        "isDownbeat": {
+          "default": false,
+          "title": "Isdownbeat",
+          "type": "boolean"
+        },
+        "lockedByUser": {
+          "default": false,
+          "title": "Lockedbyuser",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "anchorId",
+        "musicalBeat",
+        "audioMs",
+        "measureNumber",
+        "beatInMeasure"
+      ],
+      "title": "BeatAnchor",
+      "type": "object"
+    },
+    "ChordSymbolEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "measureNumber": {
+          "minimum": 0,
+          "title": "Measurenumber",
+          "type": "integer"
+        },
+        "beat": {
+          "minimum": 1.0,
+          "title": "Beat",
+          "type": "number"
+        },
+        "symbol": {
+          "minLength": 1,
+          "title": "Symbol",
+          "type": "string"
+        },
+        "root": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Root"
+        },
+        "quality": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quality"
+        },
+        "bass": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bass"
+        },
+        "confidence": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "measureNumber",
+        "beat",
+        "symbol"
+      ],
+      "title": "ChordSymbolEvent",
+      "type": "object"
+    },
+    "DynamicSpan": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "point",
+            "crescendo",
+            "decrescendo"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "marking": {
+          "anyOf": [
+            {
+              "enum": [
+                "ppp",
+                "pp",
+                "p",
+                "mp",
+                "mf",
+                "f",
+                "ff",
+                "fff",
+                "sfz",
+                "fp",
+                "rfz"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Marking"
+        },
+        "startMeasure": {
+          "minimum": 0,
+          "title": "Startmeasure",
+          "type": "integer"
+        },
+        "startBeat": {
+          "minimum": 1.0,
+          "title": "Startbeat",
+          "type": "number"
+        },
+        "endMeasure": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endmeasure"
+        },
+        "endBeat": {
+          "anyOf": [
+            {
+              "minimum": 1.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endbeat"
+        },
+        "staff": {
+          "default": 1,
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "placement": {
+          "default": "between",
+          "enum": [
+            "between",
+            "above",
+            "below"
+          ],
+          "title": "Placement",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "startMeasure",
+        "startBeat"
+      ],
+      "title": "DynamicSpan",
+      "type": "object"
+    },
+    "KeySignature": {
+      "additionalProperties": false,
+      "properties": {
+        "fifths": {
+          "maximum": 7,
+          "minimum": -7,
+          "title": "Fifths",
+          "type": "integer"
+        },
+        "mode": {
+          "default": "major",
+          "enum": [
+            "major",
+            "minor"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fifths"
+      ],
+      "title": "KeySignature",
+      "type": "object"
+    },
+    "KeySignatureChange": {
+      "additionalProperties": false,
+      "properties": {
+        "measureNumber": {
+          "minimum": 0,
+          "title": "Measurenumber",
+          "type": "integer"
+        },
+        "fifths": {
+          "maximum": 7,
+          "minimum": -7,
+          "title": "Fifths",
+          "type": "integer"
+        },
+        "mode": {
+          "default": "major",
+          "enum": [
+            "major",
+            "minor"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "measureNumber",
+        "fifths"
+      ],
+      "title": "KeySignatureChange",
+      "type": "object"
+    },
+    "MeasureBeatPos": {
+      "additionalProperties": false,
+      "properties": {
+        "measureNumber": {
+          "minimum": 0,
+          "title": "Measurenumber",
+          "type": "integer"
+        },
+        "beat": {
+          "minimum": 1.0,
+          "title": "Beat",
+          "type": "number"
+        }
+      },
+      "required": [
+        "measureNumber",
+        "beat"
+      ],
+      "title": "MeasureBeatPos",
+      "type": "object"
+    },
+    "MusicalityParams": {
+      "additionalProperties": false,
+      "properties": {
+        "confidenceThreshold": {
+          "default": 0.45,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidencethreshold",
+          "type": "number"
+        },
+        "minGridDivision": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            4,
+            8,
+            16,
+            32
+          ],
+          "title": "Mingriddivision"
+        },
+        "allowTriplets": {
+          "default": true,
+          "title": "Allowtriplets",
+          "type": "boolean"
+        },
+        "allowQuintuplets": {
+          "default": false,
+          "title": "Allowquintuplets",
+          "type": "boolean"
+        },
+        "swingFeel": {
+          "anyOf": [
+            {
+              "const": "auto",
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": "auto",
+          "title": "Swingfeel"
+        },
+        "graceNoteMaxMs": {
+          "default": 75.0,
+          "minimum": 0.0,
+          "title": "Gracenotemaxms",
+          "type": "number"
+        },
+        "chordClusterMaxMs": {
+          "default": 35.0,
+          "minimum": 0.0,
+          "title": "Chordclustermaxms",
+          "type": "number"
+        },
+        "arpeggioMaxSpreadMs": {
+          "default": 160.0,
+          "minimum": 0.0,
+          "title": "Arpeggiomaxspreadms",
+          "type": "number"
+        },
+        "legatoOverlapCleanupMs": {
+          "default": 60.0,
+          "minimum": 0.0,
+          "title": "Legatooverlapcleanupms",
+          "type": "number"
+        },
+        "rubatoTrackingStrength": {
+          "default": 0.7,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Rubatotrackingstrength",
+          "type": "number"
+        },
+        "tempoScaleMultiplier": {
+          "default": 1,
+          "enum": [
+            0.5,
+            1,
+            2
+          ],
+          "title": "Temposcalemultiplier"
+        },
+        "autoTempoTextThresholdPct": {
+          "default": 12.0,
+          "minimum": 0.0,
+          "title": "Autotempotextthresholdpct",
+          "type": "number"
+        },
+        "handSplitStrategy": {
+          "default": "auto_smart",
+          "enum": [
+            "auto_smart",
+            "fixed_split",
+            "manual"
+          ],
+          "title": "Handsplitstrategy",
+          "type": "string"
+        },
+        "handSplitCenterMidi": {
+          "default": 60,
+          "maximum": 108,
+          "minimum": 21,
+          "title": "Handsplitcentermidi",
+          "type": "integer"
+        },
+        "handSplitBias": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Handsplitbias",
+          "type": "number"
+        },
+        "crossStaffBeaming": {
+          "default": true,
+          "title": "Crossstaffbeaming",
+          "type": "boolean"
+        },
+        "maxVoicesPerStaff": {
+          "default": 2,
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "title": "Maxvoicesperstaff",
+          "type": "integer"
+        },
+        "dynamicDensity": {
+          "default": "standard",
+          "enum": [
+            "off",
+            "minimal",
+            "standard",
+            "detailed"
+          ],
+          "title": "Dynamicdensity",
+          "type": "string"
+        },
+        "dynamicsSensitivity": {
+          "default": 0.65,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Dynamicssensitivity",
+          "type": "number"
+        },
+        "pedalNotationStyle": {
+          "default": "bracket",
+          "enum": [
+            "bracket",
+            "ped_star",
+            "hidden"
+          ],
+          "title": "Pedalnotationstyle",
+          "type": "string"
+        },
+        "showChordSymbols": {
+          "default": true,
+          "title": "Showchordsymbols",
+          "type": "boolean"
+        },
+        "chordSymbolStyle": {
+          "default": "standard",
+          "enum": [
+            "standard",
+            "jazz",
+            "roman"
+          ],
+          "title": "Chordsymbolstyle",
+          "type": "string"
+        },
+        "keySigOverride": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeySignature"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "timeSigOverride": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeSignature"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pickupBeatDuration": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pickupbeatduration"
+        }
+      },
+      "title": "MusicalityParams",
+      "type": "object"
+    },
+    "NoteMusicalAssignment": {
+      "additionalProperties": false,
+      "properties": {
+        "perfNoteId": {
+          "minLength": 1,
+          "title": "Perfnoteid",
+          "type": "string"
+        },
+        "staff": {
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "hand": {
+          "enum": [
+            "RH",
+            "LH"
+          ],
+          "title": "Hand",
+          "type": "string"
+        },
+        "voice": {
+          "default": 1,
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "title": "Voice",
+          "type": "integer"
+        },
+        "quantizedOnsetBeat": {
+          "minimum": 0.0,
+          "title": "Quantizedonsetbeat",
+          "type": "number"
+        },
+        "quantizedDurationBeats": {
+          "exclusiveMinimum": 0.0,
+          "title": "Quantizeddurationbeats",
+          "type": "number"
+        },
+        "spelledPitch": {
+          "$ref": "#/$defs/SpelledPitch"
+        },
+        "isGraceNote": {
+          "default": false,
+          "title": "Isgracenote",
+          "type": "boolean"
+        },
+        "tupletRatio": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TupletRatio"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "articulations": {
+          "items": {
+            "enum": [
+              "staccato",
+              "tenuto",
+              "accent",
+              "marcato",
+              "fermata",
+              "arpeggiate",
+              "staccatissimo",
+              "trill",
+              "mordent",
+              "turn"
+            ],
+            "type": "string"
+          },
+          "title": "Articulations",
+          "type": "array"
+        },
+        "flags": {
+          "items": {
+            "enum": [
+              "low_confidence",
+              "hand_split_ambiguous",
+              "rubato_stretched"
+            ],
+            "type": "string"
+          },
+          "title": "Flags",
+          "type": "array"
+        }
+      },
+      "required": [
+        "perfNoteId",
+        "staff",
+        "hand",
+        "quantizedOnsetBeat",
+        "quantizedDurationBeats",
+        "spelledPitch"
+      ],
+      "title": "NoteMusicalAssignment",
+      "type": "object"
+    },
+    "PedalNotationSpan": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "pedalType": {
+          "default": "sustain",
+          "enum": [
+            "sustain",
+            "soft",
+            "sostenuto"
+          ],
+          "title": "Pedaltype",
+          "type": "string"
+        },
+        "startMeasure": {
+          "minimum": 0,
+          "title": "Startmeasure",
+          "type": "integer"
+        },
+        "startBeat": {
+          "minimum": 1.0,
+          "title": "Startbeat",
+          "type": "number"
+        },
+        "endMeasure": {
+          "minimum": 0,
+          "title": "Endmeasure",
+          "type": "integer"
+        },
+        "endBeat": {
+          "minimum": 1.0,
+          "title": "Endbeat",
+          "type": "number"
+        },
+        "retakePositions": {
+          "items": {
+            "$ref": "#/$defs/MeasureBeatPos"
+          },
+          "title": "Retakepositions",
+          "type": "array"
+        },
+        "style": {
+          "default": "bracket",
+          "enum": [
+            "bracket",
+            "ped_star"
+          ],
+          "title": "Style",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "startMeasure",
+        "startBeat",
+        "endMeasure",
+        "endBeat"
+      ],
+      "title": "PedalNotationSpan",
+      "type": "object"
+    },
+    "PhraseSlurSpan": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "startPerfNoteId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Startperfnoteid"
+        },
+        "endPerfNoteId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endperfnoteid"
+        },
+        "startMeasure": {
+          "minimum": 0,
+          "title": "Startmeasure",
+          "type": "integer"
+        },
+        "startBeat": {
+          "minimum": 1.0,
+          "title": "Startbeat",
+          "type": "number"
+        },
+        "endMeasure": {
+          "minimum": 0,
+          "title": "Endmeasure",
+          "type": "integer"
+        },
+        "endBeat": {
+          "minimum": 1.0,
+          "title": "Endbeat",
+          "type": "number"
+        },
+        "staff": {
+          "default": 1,
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "voice": {
+          "default": 1,
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "title": "Voice",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "startMeasure",
+        "startBeat",
+        "endMeasure",
+        "endBeat"
+      ],
+      "title": "PhraseSlurSpan",
+      "type": "object"
+    },
+    "SpelledPitch": {
+      "additionalProperties": false,
+      "properties": {
+        "step": {
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D",
+            "E",
+            "F",
+            "G"
+          ],
+          "title": "Step",
+          "type": "string"
+        },
+        "alter": {
+          "default": 0,
+          "enum": [
+            -2,
+            -1,
+            0,
+            1,
+            2
+          ],
+          "title": "Alter",
+          "type": "integer"
+        },
+        "octave": {
+          "maximum": 9,
+          "minimum": 0,
+          "title": "Octave",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "step",
+        "octave"
+      ],
+      "title": "SpelledPitch",
+      "type": "object"
+    },
+    "TempoExpressionEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "measureNumber": {
+          "minimum": 0,
+          "title": "Measurenumber",
+          "type": "integer"
+        },
+        "beat": {
+          "minimum": 1.0,
+          "title": "Beat",
+          "type": "number"
+        },
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "bpm": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bpm"
+        },
+        "kind": {
+          "default": "tempo",
+          "enum": [
+            "tempo",
+            "character",
+            "ritardando",
+            "accelerando",
+            "a_tempo"
+          ],
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "measureNumber",
+        "beat",
+        "text"
+      ],
+      "title": "TempoExpressionEvent",
+      "type": "object"
+    },
+    "TempoMap": {
+      "additionalProperties": false,
+      "properties": {
+        "anchors": {
+          "items": {
+            "$ref": "#/$defs/BeatAnchor"
+          },
+          "title": "Anchors",
+          "type": "array"
+        },
+        "nominalBpm": {
+          "default": 92.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Nominalbpm",
+          "type": "number"
+        }
+      },
+      "title": "TempoMap",
+      "type": "object"
+    },
+    "TimeSignature": {
+      "additionalProperties": false,
+      "properties": {
+        "numerator": {
+          "maximum": 32,
+          "minimum": 1,
+          "title": "Numerator",
+          "type": "integer"
+        },
+        "denominator": {
+          "default": 4,
+          "enum": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32
+          ],
+          "title": "Denominator",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "numerator"
+      ],
+      "title": "TimeSignature",
+      "type": "object"
+    },
+    "TimeSignatureChange": {
+      "additionalProperties": false,
+      "properties": {
+        "measureNumber": {
+          "minimum": 0,
+          "title": "Measurenumber",
+          "type": "integer"
+        },
+        "numerator": {
+          "maximum": 32,
+          "minimum": 1,
+          "title": "Numerator",
+          "type": "integer"
+        },
+        "denominator": {
+          "default": 4,
+          "enum": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32
+          ],
+          "title": "Denominator",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "measureNumber",
+        "numerator"
+      ],
+      "title": "TimeSignatureChange",
+      "type": "object"
+    },
+    "TupletRatio": {
+      "additionalProperties": false,
+      "properties": {
+        "actual": {
+          "maximum": 16,
+          "minimum": 2,
+          "title": "Actual",
+          "type": "integer"
+        },
+        "normal": {
+          "maximum": 16,
+          "minimum": 2,
+          "title": "Normal",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "actual",
+        "normal"
+      ],
+      "title": "TupletRatio",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schemaversion",
+      "type": "string"
+    },
+    "sourceRunId": {
+      "minLength": 1,
+      "title": "Sourcerunid",
+      "type": "string"
+    },
+    "params": {
+      "$ref": "#/$defs/MusicalityParams"
+    },
+    "tempoMap": {
+      "$ref": "#/$defs/TempoMap"
+    },
+    "timeSignatures": {
+      "items": {
+        "$ref": "#/$defs/TimeSignatureChange"
+      },
+      "title": "Timesignatures",
+      "type": "array"
+    },
+    "keySignatures": {
+      "items": {
+        "$ref": "#/$defs/KeySignatureChange"
+      },
+      "title": "Keysignatures",
+      "type": "array"
+    },
+    "noteAssignments": {
+      "additionalProperties": {
+        "$ref": "#/$defs/NoteMusicalAssignment"
+      },
+      "title": "Noteassignments",
+      "type": "object"
+    },
+    "dynamics": {
+      "items": {
+        "$ref": "#/$defs/DynamicSpan"
+      },
+      "title": "Dynamics",
+      "type": "array"
+    },
+    "pedalSpans": {
+      "items": {
+        "$ref": "#/$defs/PedalNotationSpan"
+      },
+      "title": "Pedalspans",
+      "type": "array"
+    },
+    "chordSymbols": {
+      "items": {
+        "$ref": "#/$defs/ChordSymbolEvent"
+      },
+      "title": "Chordsymbols",
+      "type": "array"
+    },
+    "phraseSlurs": {
+      "items": {
+        "$ref": "#/$defs/PhraseSlurSpan"
+      },
+      "title": "Phraseslurs",
+      "type": "array"
+    },
+    "tempoTexts": {
+      "items": {
+        "$ref": "#/$defs/TempoExpressionEvent"
+      },
+      "title": "Tempotexts",
+      "type": "array"
+    }
+  },
+  "required": [
+    "sourceRunId"
+  ],
+  "title": "MusicalityInterpretation",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/musicality.schema.json"
+}

@@ -1,0 +1,372 @@
+"""Rubato FastAPI application factory, REST endpoints, WebSocket hub, and router mounts."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import platform
+import secrets
+import sys
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+
+from rubato import __version__
+from rubato.schema import (
+    HealthResponse,
+    ProjectBundle,
+    ProjectCommand,
+    ProjectCreateRequest,
+    ProjectSummary,
+    ProjectUpdateRequest,
+    SystemInfoResponse,
+)
+from rubato.storage import (
+    InvalidProjectIdError,
+    ProjectLibrary,
+    ProjectNotFoundError,
+    PscribeFormatError,
+)
+
+from .config import RubatoSettings
+from .ws import ProjectEventHub
+
+
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
+def _mount_optional_router(
+    app: FastAPI,
+    module_path: str,
+    fallback_prefix: str,
+    auth_dependency: list[Depends],
+    mounted: list[str],
+) -> None:
+    """Optionally mount sibling sub-routers (`rubato.audio.router`, `rubato.ml.router`)."""
+    try:
+        mod = importlib.import_module(module_path)
+    except ImportError:
+        return
+
+    router = getattr(mod, "router", None)
+    if not isinstance(router, APIRouter):
+        return
+
+    if router.prefix.startswith("/api"):
+        app.include_router(router, dependencies=auth_dependency)
+    else:
+        app.include_router(router, prefix=fallback_prefix, dependencies=auth_dependency)
+    mounted.append(module_path)
+
+
+def create_app(
+    *,
+    settings: RubatoSettings | None = None,
+    data_dir: Path | None = None,
+    auth_enabled: bool | None = None,
+    auth_token: str | None = None,
+    seed_sample: bool | None = None,
+    sample_fixture_dir: Path | None = None,
+    mount_extensions: bool = True,
+) -> FastAPI:
+    """Create a configured Rubato FastAPI application."""
+    cfg = settings or RubatoSettings.from_env()
+    if data_dir is not None:
+        cfg.data_dir = data_dir.resolve()
+    if auth_enabled is not None:
+        cfg.auth_enabled = auth_enabled
+    if auth_token is not None:
+        cfg.auth_token = auth_token
+    if seed_sample is not None:
+        cfg.seed_sample = seed_sample
+
+    library = ProjectLibrary(
+        data_dir=cfg.data_dir,
+        seed_sample=cfg.seed_sample,
+        sample_fixture_dir=sample_fixture_dir,
+    )
+    ws_hub = ProjectEventHub()
+
+    app = FastAPI(
+        title="Rubato Studio API",
+        description="Local-first acoustic-to-engraved-score piano studio backend.",
+        version=__version__,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["Content-Disposition"],
+    )
+
+    def require_auth(
+        authorization: Annotated[str | None, Header()] = None,
+        token: Annotated[str | None, Query()] = None,
+    ) -> None:
+        if not cfg.auth_enabled:
+            return
+        candidate = _extract_bearer_token(authorization) or token
+        if not candidate or not secrets.compare_digest(candidate, cfg.auth_token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid Rubato bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    auth_deps = [Depends(require_auth)]
+    mounted_routers: list[str] = ["projects"]
+
+    app.state.settings = cfg
+    app.state.library = library
+    app.state.ws_hub = ws_hub
+    app.state.auth_token = cfg.auth_token
+    app.state.mounted_routers = mounted_routers
+
+    # ------------------------------------------------------------------
+    # Health & System Info
+    # ------------------------------------------------------------------
+
+    @app.get("/api/health", response_model=HealthResponse, tags=["system"])
+    def health() -> HealthResponse:
+        return HealthResponse(version=__version__)
+
+    @app.get(
+        "/api/system/info",
+        response_model=SystemInfoResponse,
+        dependencies=auth_deps,
+        tags=["system"],
+    )
+    def system_info() -> SystemInfoResponse:
+        return SystemInfoResponse(
+            version=__version__,
+            python_version=sys.version.split()[0],
+            platform=f"{platform.system()} {platform.release()} ({platform.machine()})",
+            cpu_count=os.cpu_count() or 1,
+            data_dir=str(library.data_dir),
+            auth_enabled=cfg.auth_enabled,
+            copilot=cfg.copilot,
+            transcription=cfg.transcription,
+            mounted_routers=list(mounted_routers),
+        )
+
+    # ------------------------------------------------------------------
+    # Projects CRUD, Commands & `.pscribe` Portable ZIP Import/Export
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/projects",
+        response_model=list[ProjectSummary],
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    def list_projects() -> list[ProjectSummary]:
+        return library.list_projects()
+
+    @app.post(
+        "/api/projects",
+        response_model=ProjectBundle,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    def create_project(req: ProjectCreateRequest) -> ProjectBundle:
+        try:
+            return library.create_project(req)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/projects/import/pscribe",
+        response_model=ProjectBundle,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    async def import_project_pscribe(file: UploadFile = File(...)) -> ProjectBundle:
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded .pscribe archive is empty.",
+            )
+        try:
+            return library.import_project_zip(raw_bytes)
+        except (PscribeFormatError, InvalidProjectIdError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/projects/{project_id}",
+        response_model=ProjectBundle,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    def get_project(project_id: str) -> ProjectBundle:
+        try:
+            return library.get_project(project_id)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.put(
+        "/api/projects/{project_id}",
+        response_model=ProjectBundle,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    async def update_project(project_id: str, req: ProjectUpdateRequest) -> ProjectBundle:
+        try:
+            updated = library.update_project(project_id, req)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(
+            project_id,
+            "project_updated",
+            {"updatedAtIso": updated.manifest.updated_at_iso},
+        )
+        return updated
+
+    @app.delete(
+        "/api/projects/{project_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    async def delete_project(project_id: str) -> Response:
+        try:
+            library.delete_project(project_id)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(project_id, "project_deleted", {})
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @app.get(
+        "/api/projects/{project_id}/export/pscribe",
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    def export_project_pscribe(project_id: str) -> Response:
+        try:
+            filename, zip_bytes = library.export_project_zip(project_id)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get(
+        "/api/projects/{project_id}/commands",
+        response_model=list[ProjectCommand],
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    def list_commands(project_id: str) -> list[ProjectCommand]:
+        try:
+            return library.list_commands(project_id)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/projects/{project_id}/commands",
+        response_model=ProjectCommand,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    async def append_command(project_id: str, command: ProjectCommand) -> ProjectCommand:
+        try:
+            saved = library.append_command(project_id, command)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(
+            project_id,
+            "command_appended",
+            {"commandId": saved.command_id, "commandType": saved.command_type},
+        )
+        return saved
+
+    # ------------------------------------------------------------------
+    # WebSocket Project Event Hub (/ws/{project_id})
+    # ------------------------------------------------------------------
+
+    @app.websocket("/ws/{project_id}")
+    async def project_ws(
+        websocket: WebSocket,
+        project_id: str,
+        token: Annotated[str | None, Query()] = None,
+    ) -> None:
+        if cfg.auth_enabled:
+            header_tok = _extract_bearer_token(websocket.headers.get("authorization"))
+            candidate = header_tok or token
+            if not candidate or not secrets.compare_digest(candidate, cfg.auth_token):
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
+        await ws_hub.connect(project_id, websocket)
+        await ws_hub.broadcast(project_id, "connected", {"projectId": project_id})
+        try:
+            while True:
+                msg = await websocket.receive_json()
+                msg_type = msg.get("type") if isinstance(msg, dict) else None
+                if msg_type == "ping":
+                    await websocket.send_json({"event": "pong", "projectId": project_id})
+                else:
+                    await ws_hub.broadcast(
+                        project_id,
+                        str(msg_type or "client_event"),
+                        msg if isinstance(msg, dict) else {"value": msg},
+                    )
+        except WebSocketDisconnect:
+            await ws_hub.disconnect(project_id, websocket)
+        except Exception:
+            await ws_hub.disconnect(project_id, websocket)
+
+    # ------------------------------------------------------------------
+    # Clean Router Extension Points for Audio & ML Sub-Modules
+    # ------------------------------------------------------------------
+
+    if mount_extensions:
+        _mount_optional_router(app, "rubato.audio.router", "/api/audio", auth_deps, mounted_routers)
+        _mount_optional_router(app, "rubato.ml.router", "/api/ml", auth_deps, mounted_routers)
+
+    return app

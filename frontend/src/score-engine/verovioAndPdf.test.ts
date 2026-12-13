@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest';
+import { getBundledNocturneBundle } from '@/data/nocturneFixture';
+import { compileScoreToMei } from './meiCompiler';
+import { buildVerovioOptions, PAPER_PRESETS } from './presets';
+import { engraveMei, getVerovioToolkit } from './verovioCore';
+import { exportSvgsToVectorPdf } from './vectorPdfExport';
+
+describe('Verovio 6.x WASM Engraving & Single-Engine Vector PDF Pipeline', () => {
+  it('engraves the multi-page Nocturne fixture in < 100 ms warm and switches SMuFL fonts cleanly', async () => {
+    // One-time WASM warmup (excluded from per-edit engraving benchmark)
+    await getVerovioToolkit();
+
+    const bundle = getBundledNocturneBundle();
+    const compiled = compileScoreToMei(bundle.score);
+    const letterOpts = buildVerovioOptions(bundle.score.pageSetup, compiled.hasManualBreaks);
+
+    // Prime caches, then take median of 3 warm re-engravings for stable benchmark reporting
+    await engraveMei(compiled.meiXml, letterOpts);
+    const runs = [
+      await engraveMei(compiled.meiXml, letterOpts),
+      await engraveMei(compiled.meiXml, letterOpts),
+      await engraveMei(compiled.meiXml, letterOpts),
+    ];
+    runs.sort((a, b) => a.renderTimeMs - b.renderTimeMs);
+    const result = runs[1];
+
+    console.info(
+      `[Verovio Benchmark] v${result.verovioVersion} | ${result.pageCount} pages | ` +
+        `median=${result.renderTimeMs}ms (load=${result.loadTimeMs}ms, svg=${result.svgRenderTimeMs}ms)`,
+    );
+
+    expect(result.verovioVersion.startsWith('6.')).toBe(true);
+    expect(result.pageCount).toBeGreaterThanOrEqual(2);
+    expect(result.renderTimeMs).toBeLessThan(100);
+
+    // Confirm real SMuFL vector glyphs and canonical note IDs exist across engraved SVG pages
+    const combinedSvg = result.pages.join('\n');
+    expect(combinedSvg).toContain('<defs>');
+    expect(combinedSvg).toContain('<path ');
+    expect(combinedSvg).toContain('class="note"');
+    expect(combinedSvg).toContain('id="n_0001"');
+    expect(combinedSvg).toContain('Nocturne in C Minor');
+
+    // Verify SMuFL font switching (Bravura & Petaluma) produces valid distinct SVG glyphs
+    const bravuraResult = await engraveMei(compiled.meiXml, {
+      ...letterOpts,
+      font: 'Bravura',
+    });
+    const petalumaResult = await engraveMei(compiled.meiXml, {
+      ...letterOpts,
+      font: 'Petaluma',
+    });
+
+    expect(bravuraResult.pageCount).toBeGreaterThanOrEqual(2);
+    expect(petalumaResult.pageCount).toBeGreaterThanOrEqual(2);
+    expect(bravuraResult.pages[0]).not.toBe(result.pages[0]);
+    expect(petalumaResult.pages[0]).not.toBe(result.pages[0]);
+  });
+
+  it('exports crisp multi-page Vector PDFs with exact Letter and A4 physical dimensions and embedded fonts', async () => {
+    const bundle = getBundledNocturneBundle();
+    const compiled = compileScoreToMei(bundle.score);
+
+    // 1. US Letter Vector PDF (215.9 x 279.4 mm -> 612 x 792 pt)
+    const letterOpts = buildVerovioOptions(bundle.score.pageSetup, compiled.hasManualBreaks);
+    const letterEngraving = await engraveMei(compiled.meiXml, letterOpts);
+    const letterPdf = await exportSvgsToVectorPdf({
+      svgPages: letterEngraving.pages,
+      pageSetup: bundle.score.pageSetup,
+      metadata: bundle.score.metadata,
+    });
+
+    const headerAscii = new TextDecoder('latin1').decode(letterPdf.bytes.subarray(0, 8));
+    expect(headerAscii).toMatch(/^%PDF-1\./);
+    expect(letterPdf.pageCount).toBe(letterEngraving.pageCount);
+    expect(letterPdf.pageCount).toBeGreaterThanOrEqual(2);
+    expect(letterPdf.bytes.byteLength).toBeGreaterThan(25_000);
+    expect(letterPdf.widthPt).toBeCloseTo(612, 0);
+    expect(letterPdf.heightPt).toBeCloseTo(792, 0);
+
+    // Confirm embedded TrueType font descriptors & MediaBox exist inside PDF binary
+    const pdfLatin = new TextDecoder('latin1').decode(letterPdf.bytes);
+    expect(pdfLatin).toContain('/Type /Page');
+    expect(pdfLatin).toContain('/FontDescriptor');
+    expect(pdfLatin).toContain('/MediaBox [0 0 612 792]');
+
+    console.info(
+      `[Vector PDF Letter] ${letterPdf.pageCount} pages | ` +
+        `${Math.round(letterPdf.bytes.byteLength / 1024)} KB | ` +
+        `${letterPdf.widthPt}x${letterPdf.heightPt} pt | ${letterPdf.exportTimeMs}ms`,
+    );
+
+    // 2. ISO A4 Vector PDF (210 x 297 mm -> 595.28 x 841.89 pt)
+    const a4Setup = {
+      ...bundle.score.pageSetup,
+      paperSize: 'a4' as const,
+      widthMm: PAPER_PRESETS.a4.widthMm,
+      heightMm: PAPER_PRESETS.a4.heightMm,
+    };
+    const a4Opts = buildVerovioOptions(a4Setup, compiled.hasManualBreaks);
+    const a4Engraving = await engraveMei(compiled.meiXml, a4Opts);
+    const a4Pdf = await exportSvgsToVectorPdf({
+      svgPages: a4Engraving.pages,
+      pageSetup: a4Setup,
+      metadata: bundle.score.metadata,
+    });
+
+    expect(a4Pdf.pageCount).toBe(a4Engraving.pageCount);
+    expect(a4Pdf.widthPt).toBeCloseTo(595.28, 1);
+    expect(a4Pdf.heightPt).toBeCloseTo(841.89, 1);
+    expect(a4Pdf.bytes.byteLength).toBeGreaterThan(25_000);
+  });
+});

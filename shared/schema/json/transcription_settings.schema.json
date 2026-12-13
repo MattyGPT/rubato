@@ -1,0 +1,65 @@
+{
+  "additionalProperties": false,
+  "description": "Pluggable Stage 1 AMT provider configuration (local CPU/GPU or remote Tailscale/HTTP).",
+  "properties": {
+    "activeProvider": {
+      "default": "local_transkun_v2",
+      "enum": [
+        "local_transkun_v2",
+        "local_basic_pitch",
+        "remote_http"
+      ],
+      "title": "Activeprovider",
+      "type": "string"
+    },
+    "fallbackProvider": {
+      "default": "local_basic_pitch",
+      "enum": [
+        "local_basic_pitch",
+        "spectral_baseline"
+      ],
+      "title": "Fallbackprovider",
+      "type": "string"
+    },
+    "remoteEndpointUrl": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Remoteendpointurl"
+    },
+    "remoteAuthTokenEnvVar": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Remoteauthtokenenvvar"
+    },
+    "executionDevice": {
+      "default": "auto",
+      "enum": [
+        "auto",
+        "cpu",
+        "cuda",
+        "coreml",
+        "directml"
+      ],
+      "title": "Executiondevice",
+      "type": "string"
+    }
+  },
+  "title": "TranscriptionProviderSettings",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/transcription_settings.schema.json"
+}

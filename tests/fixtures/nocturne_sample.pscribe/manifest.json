@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "1.0.0",
+  "projectId": "nocturne-c-minor-sample",
+  "name": "Nocturne in C Minor",
+  "createdAtIso": "2026-12-13T18:00:00Z",
+  "updatedAtIso": "2026-12-13T18:00:00Z",
+  "activeTakeId": "take_01",
+  "activeRunId": "run_01_transkun",
+  "appVersion": "0.1.0",
+  "checksums": {
+    "audio/audio_meta.json": "4a515ac30a352d176f2893b4e6a04322155c0b8de4126643daaf0b72f1dfeec5",
+    "transcriptions/run_01_transkun.json": "ff301c3cba9e4d5af0be1c57eef9f4f1130cc5b42455368329ed57610c39dc3f",
+    "musicality.json": "8bcea5e6b8d5d322a0a91df0357d7c487334c5cb46e1094a9bea57232b38ee7f",
+    "score.json": "368244472c86595023a371427c518826f2c53773e5bf6f62ff9a726db0ccfecd",
+    "history/pinned_overrides.json": "20cb205ba187d7a9214551e11d8bc7ba9f921392ed8fd50231483819c6273621",
+    "history/commands.jsonl": "35499def1eb40fae528b9c2983aedd6c24d6918e88d430335044f31369d75d01"
+  }
+}

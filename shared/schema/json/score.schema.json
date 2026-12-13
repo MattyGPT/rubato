@@ -1,0 +1,1282 @@
+{
+  "$defs": {
+    "ClefChange": {
+      "additionalProperties": false,
+      "properties": {
+        "staff": {
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "clef": {
+          "enum": [
+            "treble",
+            "bass",
+            "treble_8va",
+            "treble_8vb",
+            "bass_8vb",
+            "alto"
+          ],
+          "title": "Clef",
+          "type": "string"
+        },
+        "onsetTick": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Onsettick",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "staff",
+        "clef"
+      ],
+      "title": "ClefChange",
+      "type": "object"
+    },
+    "KeySignature": {
+      "additionalProperties": false,
+      "properties": {
+        "fifths": {
+          "maximum": 7,
+          "minimum": -7,
+          "title": "Fifths",
+          "type": "integer"
+        },
+        "mode": {
+          "default": "major",
+          "enum": [
+            "major",
+            "minor"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fifths"
+      ],
+      "title": "KeySignature",
+      "type": "object"
+    },
+    "PageMarginsMm": {
+      "additionalProperties": false,
+      "properties": {
+        "top": {
+          "default": 14.0,
+          "minimum": 0.0,
+          "title": "Top",
+          "type": "number"
+        },
+        "bottom": {
+          "default": 14.0,
+          "minimum": 0.0,
+          "title": "Bottom",
+          "type": "number"
+        },
+        "left": {
+          "default": 14.0,
+          "minimum": 0.0,
+          "title": "Left",
+          "type": "number"
+        },
+        "right": {
+          "default": 14.0,
+          "minimum": 0.0,
+          "title": "Right",
+          "type": "number"
+        },
+        "mirrorGutterMm": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mirrorguttermm"
+        }
+      },
+      "title": "PageMarginsMm",
+      "type": "object"
+    },
+    "PageSetup": {
+      "additionalProperties": false,
+      "properties": {
+        "paperSize": {
+          "default": "letter",
+          "enum": [
+            "letter",
+            "a4",
+            "a5",
+            "concert_9x12",
+            "tablet",
+            "custom"
+          ],
+          "title": "Papersize",
+          "type": "string"
+        },
+        "orientation": {
+          "default": "portrait",
+          "enum": [
+            "portrait",
+            "landscape"
+          ],
+          "title": "Orientation",
+          "type": "string"
+        },
+        "widthMm": {
+          "default": 215.9,
+          "exclusiveMinimum": 0.0,
+          "title": "Widthmm",
+          "type": "number"
+        },
+        "heightMm": {
+          "default": 279.4,
+          "exclusiveMinimum": 0.0,
+          "title": "Heightmm",
+          "type": "number"
+        },
+        "marginsMm": {
+          "$ref": "#/$defs/PageMarginsMm"
+        },
+        "verovioUnit": {
+          "default": 9.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Veroviounit",
+          "type": "number"
+        },
+        "fitToPages": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fittopages"
+        },
+        "musicFont": {
+          "default": "Leland",
+          "enum": [
+            "Leland",
+            "Bravura",
+            "Petaluma"
+          ],
+          "title": "Musicfont",
+          "type": "string"
+        },
+        "textFont": {
+          "default": "Edwin",
+          "enum": [
+            "Edwin",
+            "EB Garamond",
+            "Noto Serif",
+            "Inter"
+          ],
+          "title": "Textfont",
+          "type": "string"
+        },
+        "showMeasureNumbers": {
+          "default": "system",
+          "enum": [
+            "system",
+            "every_5",
+            "every_measure",
+            "none"
+          ],
+          "title": "Showmeasurenumbers",
+          "type": "string"
+        },
+        "showHeaderOnFirstPageOnly": {
+          "default": true,
+          "title": "Showheaderonfirstpageonly",
+          "type": "boolean"
+        },
+        "facingPagePreview": {
+          "default": false,
+          "title": "Facingpagepreview",
+          "type": "boolean"
+        },
+        "footerTemplate": {
+          "default": "{copyright} \u2014 Page {page} of {pages}",
+          "title": "Footertemplate",
+          "type": "string"
+        }
+      },
+      "title": "PageSetup",
+      "type": "object"
+    },
+    "ScoreChordSymbol": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "onsetTick": {
+          "minimum": 0,
+          "title": "Onsettick",
+          "type": "integer"
+        },
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "staff": {
+          "default": 1,
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "onsetTick",
+        "text"
+      ],
+      "title": "ScoreChordSymbol",
+      "type": "object"
+    },
+    "ScoreDirection": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "onsetTick": {
+          "minimum": 0,
+          "title": "Onsettick",
+          "type": "integer"
+        },
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "kind": {
+          "default": "expression",
+          "enum": [
+            "tempo",
+            "expression",
+            "rehearsal"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "bpm": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bpm"
+        },
+        "staff": {
+          "default": 1,
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "placement": {
+          "default": "above",
+          "enum": [
+            "above",
+            "below",
+            "between"
+          ],
+          "title": "Placement",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "onsetTick",
+        "text"
+      ],
+      "title": "ScoreDirection",
+      "type": "object"
+    },
+    "ScoreDynamic": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "marking": {
+          "enum": [
+            "ppp",
+            "pp",
+            "p",
+            "mp",
+            "mf",
+            "f",
+            "ff",
+            "fff",
+            "sfz",
+            "fp",
+            "rfz"
+          ],
+          "title": "Marking",
+          "type": "string"
+        },
+        "onsetTick": {
+          "minimum": 0,
+          "title": "Onsettick",
+          "type": "integer"
+        },
+        "staff": {
+          "default": 1,
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "placement": {
+          "default": "between",
+          "enum": [
+            "between",
+            "above",
+            "below"
+          ],
+          "title": "Placement",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "marking",
+        "onsetTick"
+      ],
+      "title": "ScoreDynamic",
+      "type": "object"
+    },
+    "ScoreMeasure": {
+      "additionalProperties": false,
+      "properties": {
+        "measureId": {
+          "minLength": 1,
+          "title": "Measureid",
+          "type": "string"
+        },
+        "measureNumber": {
+          "minimum": 0,
+          "title": "Measurenumber",
+          "type": "integer"
+        },
+        "durationTicks": {
+          "exclusiveMinimum": 0,
+          "title": "Durationticks",
+          "type": "integer"
+        },
+        "timeSignature": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeSignature"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "keySignature": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeySignature"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "clefChanges": {
+          "items": {
+            "$ref": "#/$defs/ClefChange"
+          },
+          "title": "Clefchanges",
+          "type": "array"
+        },
+        "notes": {
+          "items": {
+            "$ref": "#/$defs/ScoreNote"
+          },
+          "title": "Notes",
+          "type": "array"
+        },
+        "rests": {
+          "items": {
+            "$ref": "#/$defs/ScoreRest"
+          },
+          "title": "Rests",
+          "type": "array"
+        },
+        "tuplets": {
+          "items": {
+            "$ref": "#/$defs/ScoreTuplet"
+          },
+          "title": "Tuplets",
+          "type": "array"
+        },
+        "dynamics": {
+          "items": {
+            "$ref": "#/$defs/ScoreDynamic"
+          },
+          "title": "Dynamics",
+          "type": "array"
+        },
+        "chordSymbols": {
+          "items": {
+            "$ref": "#/$defs/ScoreChordSymbol"
+          },
+          "title": "Chordsymbols",
+          "type": "array"
+        },
+        "directions": {
+          "items": {
+            "$ref": "#/$defs/ScoreDirection"
+          },
+          "title": "Directions",
+          "type": "array"
+        },
+        "barlineRight": {
+          "default": "single",
+          "enum": [
+            "single",
+            "double",
+            "final",
+            "repeat_end",
+            "dashed"
+          ],
+          "title": "Barlineright",
+          "type": "string"
+        },
+        "systemBreakBefore": {
+          "default": false,
+          "title": "Systembreakbefore",
+          "type": "boolean"
+        },
+        "pageBreakBefore": {
+          "default": false,
+          "title": "Pagebreakbefore",
+          "type": "boolean"
+        },
+        "userPinned": {
+          "default": false,
+          "title": "Userpinned",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "measureId",
+        "measureNumber",
+        "durationTicks"
+      ],
+      "title": "ScoreMeasure",
+      "type": "object"
+    },
+    "ScoreMetadata": {
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "default": "Untitled Piece",
+          "title": "Title",
+          "type": "string"
+        },
+        "subtitle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Subtitle"
+        },
+        "composer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Composer"
+        },
+        "arranger": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Arranger"
+        },
+        "lyricist": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lyricist"
+        },
+        "dedication": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dedication"
+        },
+        "opus": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Opus"
+        },
+        "copyright": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Copyright"
+        },
+        "tempoText": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tempotext"
+        },
+        "showRecordingProvenance": {
+          "default": false,
+          "title": "Showrecordingprovenance",
+          "type": "boolean"
+        },
+        "recordedDateIso": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recordeddateiso"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        }
+      },
+      "title": "ScoreMetadata",
+      "type": "object"
+    },
+    "ScoreNote": {
+      "additionalProperties": false,
+      "properties": {
+        "noteId": {
+          "minLength": 1,
+          "title": "Noteid",
+          "type": "string"
+        },
+        "sourcePerfNoteIds": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Sourceperfnoteids",
+          "type": "array"
+        },
+        "pitch": {
+          "$ref": "#/$defs/SpelledPitch"
+        },
+        "accidentalDisplay": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "force",
+            "cautionary",
+            "hidden"
+          ],
+          "title": "Accidentaldisplay",
+          "type": "string"
+        },
+        "onsetTick": {
+          "minimum": 0,
+          "title": "Onsettick",
+          "type": "integer"
+        },
+        "durationTicks": {
+          "exclusiveMinimum": 0,
+          "title": "Durationticks",
+          "type": "integer"
+        },
+        "notatedDuration": {
+          "enum": [
+            "whole",
+            "half",
+            "quarter",
+            "eighth",
+            "16th",
+            "32nd",
+            "64th"
+          ],
+          "title": "Notatedduration",
+          "type": "string"
+        },
+        "dots": {
+          "default": 0,
+          "enum": [
+            0,
+            1,
+            2
+          ],
+          "title": "Dots",
+          "type": "integer"
+        },
+        "tupletId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tupletid"
+        },
+        "grace": {
+          "anyOf": [
+            {
+              "enum": [
+                "acciaccatura",
+                "appoggiatura"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grace"
+        },
+        "staff": {
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "voice": {
+          "default": 1,
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "title": "Voice",
+          "type": "integer"
+        },
+        "chordGroupId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chordgroupid"
+        },
+        "tieStart": {
+          "default": false,
+          "title": "Tiestart",
+          "type": "boolean"
+        },
+        "tieStop": {
+          "default": false,
+          "title": "Tiestop",
+          "type": "boolean"
+        },
+        "stemDirection": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "up",
+            "down"
+          ],
+          "title": "Stemdirection",
+          "type": "string"
+        },
+        "articulations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Articulations",
+          "type": "array"
+        },
+        "fingering": {
+          "anyOf": [
+            {
+              "enum": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fingering"
+        },
+        "playbackVelocity": {
+          "anyOf": [
+            {
+              "maximum": 127,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Playbackvelocity"
+        },
+        "userPinned": {
+          "default": false,
+          "title": "Userpinned",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "noteId",
+        "pitch",
+        "onsetTick",
+        "durationTicks",
+        "notatedDuration",
+        "staff"
+      ],
+      "title": "ScoreNote",
+      "type": "object"
+    },
+    "ScoreRest": {
+      "additionalProperties": false,
+      "properties": {
+        "restId": {
+          "minLength": 1,
+          "title": "Restid",
+          "type": "string"
+        },
+        "onsetTick": {
+          "minimum": 0,
+          "title": "Onsettick",
+          "type": "integer"
+        },
+        "durationTicks": {
+          "exclusiveMinimum": 0,
+          "title": "Durationticks",
+          "type": "integer"
+        },
+        "notatedDuration": {
+          "anyOf": [
+            {
+              "enum": [
+                "whole",
+                "half",
+                "quarter",
+                "eighth",
+                "16th",
+                "32nd",
+                "64th"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "measure",
+              "type": "string"
+            }
+          ],
+          "title": "Notatedduration"
+        },
+        "dots": {
+          "default": 0,
+          "enum": [
+            0,
+            1,
+            2
+          ],
+          "title": "Dots",
+          "type": "integer"
+        },
+        "tupletId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tupletid"
+        },
+        "staff": {
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "voice": {
+          "default": 1,
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "title": "Voice",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "restId",
+        "onsetTick",
+        "durationTicks",
+        "notatedDuration",
+        "staff"
+      ],
+      "title": "ScoreRest",
+      "type": "object"
+    },
+    "ScoreSpanner": {
+      "additionalProperties": false,
+      "properties": {
+        "spannerId": {
+          "minLength": 1,
+          "title": "Spannerid",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "slur",
+            "hairpin",
+            "pedal",
+            "tie",
+            "octave_shift"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "staff": {
+          "default": 1,
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "voice": {
+          "anyOf": [
+            {
+              "enum": [
+                1,
+                2,
+                3,
+                4
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voice"
+        },
+        "startMeasure": {
+          "minimum": 0,
+          "title": "Startmeasure",
+          "type": "integer"
+        },
+        "startTick": {
+          "minimum": 0,
+          "title": "Starttick",
+          "type": "integer"
+        },
+        "endMeasure": {
+          "minimum": 0,
+          "title": "Endmeasure",
+          "type": "integer"
+        },
+        "endTick": {
+          "minimum": 0,
+          "title": "Endtick",
+          "type": "integer"
+        },
+        "startNoteId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Startnoteid"
+        },
+        "endNoteId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endnoteid"
+        },
+        "hairpinForm": {
+          "anyOf": [
+            {
+              "enum": [
+                "cres",
+                "dim"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hairpinform"
+        },
+        "pedalStyle": {
+          "anyOf": [
+            {
+              "enum": [
+                "line",
+                "pedstar",
+                "altpedstar"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pedalstyle"
+        },
+        "octaveDis": {
+          "anyOf": [
+            {
+              "enum": [
+                8,
+                15
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Octavedis"
+        },
+        "octaveDisPlace": {
+          "anyOf": [
+            {
+              "enum": [
+                "above",
+                "below"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Octavedisplace"
+        },
+        "curvedir": {
+          "anyOf": [
+            {
+              "enum": [
+                "above",
+                "below",
+                "auto"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Curvedir"
+        }
+      },
+      "required": [
+        "spannerId",
+        "kind",
+        "startMeasure",
+        "startTick",
+        "endMeasure",
+        "endTick"
+      ],
+      "title": "ScoreSpanner",
+      "type": "object"
+    },
+    "ScoreTuplet": {
+      "additionalProperties": false,
+      "properties": {
+        "tupletId": {
+          "minLength": 1,
+          "title": "Tupletid",
+          "type": "string"
+        },
+        "actual": {
+          "maximum": 16,
+          "minimum": 2,
+          "title": "Actual",
+          "type": "integer"
+        },
+        "normal": {
+          "maximum": 16,
+          "minimum": 2,
+          "title": "Normal",
+          "type": "integer"
+        },
+        "staff": {
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Staff",
+          "type": "integer"
+        },
+        "voice": {
+          "default": 1,
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "title": "Voice",
+          "type": "integer"
+        },
+        "bracketVisible": {
+          "default": true,
+          "title": "Bracketvisible",
+          "type": "boolean"
+        },
+        "numberVisible": {
+          "default": true,
+          "title": "Numbervisible",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "tupletId",
+        "actual",
+        "normal",
+        "staff"
+      ],
+      "title": "ScoreTuplet",
+      "type": "object"
+    },
+    "SpelledPitch": {
+      "additionalProperties": false,
+      "properties": {
+        "step": {
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D",
+            "E",
+            "F",
+            "G"
+          ],
+          "title": "Step",
+          "type": "string"
+        },
+        "alter": {
+          "default": 0,
+          "enum": [
+            -2,
+            -1,
+            0,
+            1,
+            2
+          ],
+          "title": "Alter",
+          "type": "integer"
+        },
+        "octave": {
+          "maximum": 9,
+          "minimum": 0,
+          "title": "Octave",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "step",
+        "octave"
+      ],
+      "title": "SpelledPitch",
+      "type": "object"
+    },
+    "TimeSignature": {
+      "additionalProperties": false,
+      "properties": {
+        "numerator": {
+          "maximum": 32,
+          "minimum": 1,
+          "title": "Numerator",
+          "type": "integer"
+        },
+        "denominator": {
+          "default": 4,
+          "enum": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32
+          ],
+          "title": "Denominator",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "numerator"
+      ],
+      "title": "TimeSignature",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "default": "1.0.0",
+      "title": "Schemaversion",
+      "type": "string"
+    },
+    "ppq": {
+      "const": 960,
+      "default": 960,
+      "title": "Ppq",
+      "type": "integer"
+    },
+    "metadata": {
+      "$ref": "#/$defs/ScoreMetadata"
+    },
+    "pageSetup": {
+      "$ref": "#/$defs/PageSetup"
+    },
+    "measures": {
+      "items": {
+        "$ref": "#/$defs/ScoreMeasure"
+      },
+      "title": "Measures",
+      "type": "array"
+    },
+    "spanners": {
+      "items": {
+        "$ref": "#/$defs/ScoreSpanner"
+      },
+      "title": "Spanners",
+      "type": "array"
+    }
+  },
+  "title": "ScoreDocument",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/score.schema.json"
+}

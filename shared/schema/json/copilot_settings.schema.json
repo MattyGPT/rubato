@@ -1,0 +1,80 @@
+{
+  "additionalProperties": false,
+  "description": "Optional Stage 3 LLM Musicality Copilot settings (strictly disabled by default).\n\nSupports remote LAN / Tailscale Ollama and OpenAI-compatible GPU hosts\n(e.g. `http://proartp16:11434` or `http://100.x.y.z:8000/v1`),\nas well as Gemini API, Anthropic Claude, and OpenAI.",
+  "properties": {
+    "enabled": {
+      "default": false,
+      "title": "Enabled",
+      "type": "boolean"
+    },
+    "provider": {
+      "default": "disabled",
+      "enum": [
+        "disabled",
+        "ollama",
+        "openai_compatible",
+        "gemini",
+        "anthropic",
+        "openai"
+      ],
+      "title": "Provider",
+      "type": "string"
+    },
+    "endpointUrl": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Endpointurl"
+    },
+    "model": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Model"
+    },
+    "apiKeyEnvVar": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Apikeyenvvar"
+    },
+    "allowAudioExcerpts": {
+      "default": false,
+      "title": "Allowaudioexcerpts",
+      "type": "boolean"
+    },
+    "timeoutSeconds": {
+      "default": 45.0,
+      "exclusiveMinimum": 0.0,
+      "title": "Timeoutseconds",
+      "type": "number"
+    },
+    "isRemoteTailscaleOrLan": {
+      "default": false,
+      "title": "Isremotetailscaleorlan",
+      "type": "boolean"
+    }
+  },
+  "title": "CopilotSettings",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rubato.studio/schemas/1.0.0/copilot_settings.schema.json"
+}

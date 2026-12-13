@@ -1,6 +1,7 @@
-# Piano Scribe (Working Title) — Master Design Blueprint
+# Rubato — Master Design Blueprint
 
-> **Status:** Verified Architecture & Product Design Blueprint (v1.0)  
+> *"Play freely. Engrave faithfully."*  
+> **Status:** Confirmed Architecture & Product Design Blueprint (v1.0)  
 > **Deep-Dive Sources:**
 > - [01-market-and-product-design.md](research/01-market-and-product-design.md) — Competitive landscape, full feature spec, UX design system, naming, v1.0 vs. v1.5+ scope
 > - [02-audio-ml-and-musicality-pipeline.md](research/02-audio-ml-and-musicality-pipeline.md) — Hardware audit, 4-stage hybrid audio/ML/LLM pipeline, musicality algorithms, playback DSP, eval benchmarks
@@ -38,7 +39,7 @@ flowchart LR
     PRE --> S1["Stage 1: Local Neural AMT<br/>Transkun V2 (ONNX AVX-512/GPU)<br/>Onsets, Offsets, Velocity, CC64 Pedal"]
     S1 -->|"Layer 1: Raw Perf Events"| S2["Stage 2: Offline Musicality Engine<br/>beat_this + PM2S + Playability DP + PS13<br/>Rubato, Hands, Voices, Dynamics, Chords"]
     S2 -->|"Layer 2: Interpretation"| L3["Layer 3: Canonical Score DOM (score.json)<br/>MEI 5.1 → Verovio 6.x WASM (Worker)<br/>+ 60fps SVG Overlay & Vector PDF"]
-    S2 -.->|"Optional Async"| S3["Stage 3: Pluggable LLM Copilot (Opt-In)<br/>Gemini / Claude / OpenAI / Local Ollama<br/>Reviewable ScoreCommand Diff Patches"]
+    S2 -.->|"Optional Async"| S3["Stage 3: Pluggable LLM Copilot (Opt-In)<br/>LAN/Tailscale Ollama & OpenAI-Compat • Gemini • Claude • OpenAI<br/>Reviewable ScoreCommand Diff Patches"]
     S0 -.->|"Optional Audio Excerpt"| S3
     S3 -.->|"Accept / Reject"| L3
     S0 --> PB["Synchronized A/B Playback (<5 ms)<br/>Signalsmith Stretch (MIT) + SpessaSynth<br/>Salamander Grand (A4-Hz RPN Tuned)"]
@@ -52,9 +53,9 @@ flowchart LR
 | Stage | Primary Stack | Responsibilities & Key Guarantees |
 | :--- | :--- | :--- |
 | **Stage 0: Live DSP & Acoustic Conditioning** | Native `sounddevice` (48 kHz / 24-bit FLAC), 88-bin CQT/IIR filterbank, spectral flux, `soxr` VHQ | **< 25 ms** live 88-key pitch preview, RMS/clipping guard, ambient noise/RT60 check, and **micro-tuning detection** ($A_4 \neq 440\text{ Hz}$). Non-destructive analysis copy applies 24 Hz HPF, constant-gain -18 LUFS norm (no AGC), and analytic `soxr` resampling (`in_rate = orig_sr * r`, `out_rate = orig_sr`, `r = 2^(-Δc/1200)`, recovering timestamps via `t_orig = t' * r`) for zero phase-vocoder transient smearing. |
-| **Stage 1: Specialized Neural Polyphonic AMT** | **Transkun V2** (ISMIR 2024, ~56 MB split ONNX, Semi-CRF + pedal head) primary; **Kong CRNN** secondary; **Basic Pitch** (Apache-2.0) fast fallback | Delivers exact millisecond onset/offset/velocity/pedal + per-note confidence (`[0.0–1.0]`). Runs 100% locally behind pluggable `TranscriptionProvider`. Multimodal Audio LLMs are explicitly **excluded** from Stage 1 due to 25–50 Hz tokenization limits and barline hallucination. |
+| **Stage 1: Specialized Neural Polyphonic AMT** | **Transkun V2** (ISMIR 2024, ~56 MB split ONNX, user-downloaded on first run into cache) primary; **Basic Pitch** (Apache-2.0) fast fallback; **Kong CRNN** optional; pluggable **Remote HTTP/Tailscale GPU** offload | Delivers exact millisecond onset/offset/velocity/pedal + per-note confidence (`[0.0–1.0]`). Runs 100% locally behind pluggable `TranscriptionProvider` (with clean remote HTTP/Tailscale GPU offload option for dedicated LAN/Tailscale machines). Multimodal Audio LLMs are explicitly **excluded** from Stage 1 due to 25–50 Hz tokenization limits and barline hallucination. |
 | **Stage 2: Offline Musicality & Quantization Engine** | **`beat_this`** (MIT) + **`PM2S`** (MIT) + **Viterbi Playability DP** + **`partitura` PS13** (Apache-2.0) + **Beat-Windowed Chord Template HMM** | Runs in **< 3 s** offline: audio-symbolic beat/downbeat fusion & continuous rubato `TempoMap`, time/key sig, pre-quantize grace-note/arpeggio/chord-cluster detector, per-beat parsimony quantizer (binary/triplet/swing), key-aware enharmonic spelling, physiological hand-span LH/RH separation, intra-hand voice separation, adaptive velocity → `pp`–`ff`/hairpins, hysteresis pedal brackets, and offline chord symbols. |
-| **Stage 3: Pluggable LLM / Multimodal Musicality Copilot** *(Optional, Off by Default)* | Unified `MusicalityCopilotProvider` (Gemini Audio, Claude, OpenAI, or local Ollama/Qwen2.5-Omni) | Operates on compact symbolic JSON (+ optional audio excerpt) for high-level musical intent: expressive character/tempo text (*"Andante espressivo"*), jazz/extended chord refinement, phrasing slurs, ambiguous meter/hand-split tie-breaking, and natural-language edits. Emits **schema-validated `ScoreCommand[]` diff patches only**—never overwrites Layers 0–3 directly. |
+| **Stage 3: Pluggable LLM / Multimodal Musicality Copilot** *(Optional, Off by Default)* | Unified `MusicalityCopilotProvider` supporting **Remote LAN / Tailscale Ollama & OpenAI-Compatible endpoints** (e.g., `proartp16` over Tailscale), **Gemini API** (multimodal audio + symbolic), Claude, and OpenAI | Operates on compact symbolic JSON (+ optional audio excerpt when enabled) for high-level musical intent: expressive character/tempo text (*"Andante espressivo"*), jazz/extended chord refinement, phrasing slurs, ambiguous meter/hand-split tie-breaking, and natural-language edits. Emits **schema-validated `ScoreCommand[]` diff patches only**—never overwrites Layers 0–3 directly. |
 
 ---
 
@@ -118,9 +119,9 @@ Projects edit as an atomic unpacked directory and export/share as a portable sin
 
 ---
 
-## 8. Open Decisions to Confirm Before M0 Implementation
+## 8. Confirmed Product & Architecture Decisions
 
-1. **Product Name:** Top recommendation is **Rubato** (*"Play freely. Engrave faithfully."*), runner-up **Pianograph** (*"From acoustic performance to concert score."*), with **Tasto**, **Vellum**, and **Cadenza** as alternatives (repo working title: `piano-scribe`).
-2. **Distribution & Weight Licensing Intent:** Confirm whether v1.0 targets personal/open local use (defaulting to user-downloaded Transkun V2 weights with attribution) or commercial distribution (prioritizing a commercial-clean trained checkpoint alongside Apache-2.0 Basic Pitch).
-3. **Platform Path Confirmation:** Confirm **Local-First Web App (`M0`–`M5`) → Thin Electron Desktop Shell (`M6`)** (chosen over Tauri v2 to avoid Linux WebKitGTK `AudioWorklet` risks).
-4. **Optional LLM Musicality Copilot Default:** Confirm keeping Stage 3 **disabled by default** (100% offline/private) with user-configurable provider keys/local Ollama endpoint in Settings (`M5`).
+1. **Product Name:** **Rubato** (*"Play freely. Engrave faithfully."*) — repository rooted at `rubato/`, Python package `rubato`, TypeScript schema alias `@rubato/schema`, and `.pscribe` portable project format.
+2. **Pretrained AMT Weights & Licensing:** **Transkun V2** weights are **user-downloaded on first run** into `~/.cache/rubato/models/` (never committed to git), paired with Apache-2.0 **Basic Pitch** as a commercial-clean fallback. `TranscriptionProvider` stays pluggable for future remote HTTP/Tailscale GPU offload (e.g., to a dedicated GPU host over Tailscale).
+3. **Platform Path:** **Local-First Web App (`M0`–`M5`) → Thin Electron Desktop Shell (`M6`)** (chosen over Tauri v2 to avoid Linux WebKitGTK `AudioWorklet` instability while keeping a thin `PlatformBridge` boundary).
+4. **Optional Stage 3 LLM Musicality Copilot:** **Disabled by default** (100% offline/private core), explicitly supporting **remote LAN / Tailscale Ollama & OpenAI-compatible endpoints** (e.g., `http://proartp16:11434` or OpenAI-compatible GPU servers over Tailscale) AND **Gemini API** (plus Anthropic Claude and OpenAI) in `CopilotSettings`.

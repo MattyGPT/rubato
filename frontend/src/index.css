@@ -1,0 +1,149 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "Rubato Serif";
+  src: url("/fonts/NotoSerif-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Rubato Serif";
+  src: url("/fonts/NotoSerif-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Rubato Serif";
+  src: url("/fonts/NotoSerif-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Rubato Sans";
+  src: url("/fonts/NotoSans-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Rubato Sans";
+  src: url("/fonts/NotoSans-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --bg-studio-base: #101217;
+  --bg-studio-panel: #171A21;
+  --bg-studio-elevated: #212530;
+  --border-subtle: #2A2F3D;
+  --paper-ivory: #FCFBF7;
+  --paper-white: #FFFFFF;
+  --paper-midnight: #1A1D24;
+  --ink-primary: #141414;
+  --ink-midnight: #ECE9E2;
+  --accent-brass: #E5A93C;
+  --accent-record: #E05263;
+  --rh-teal: #3DB8A8;
+  --lh-violet: #8B7CF6;
+  --confidence-amber: #F0A84B;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-studio-base);
+  color: #e8eaf0;
+  font-family: "Inter", "Rubato Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.font-score-serif {
+  font-family: "Edwin", "EB Garamond", "Rubato Serif", Georgia, serif;
+}
+
+/* Verovio Interactive SVG styling */
+.rubato-score-page svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+}
+
+.rubato-score-page .note {
+  cursor: pointer;
+  transition: filter 80ms ease;
+}
+
+.rubato-score-page .note:hover {
+  filter: drop-shadow(0 0 2px rgba(229, 169, 60, 0.7));
+}
+
+.rubato-score-page[data-surface="midnight"] svg {
+  color: var(--ink-midnight);
+}
+
+.rubato-score-page[data-surface="midnight"] svg g.page-margin,
+.rubato-score-page[data-surface="midnight"] svg text {
+  fill: var(--ink-midnight);
+}
+
+.rubato-score-page[data-surface="midnight"] svg path,
+.rubato-score-page[data-surface="midnight"] svg rect,
+.rubato-score-page[data-surface="midnight"] svg line,
+.rubato-score-page[data-surface="midnight"] svg polygon {
+  stroke: var(--ink-midnight);
+}
+
+.rubato-score-page[data-surface="midnight"] svg use,
+.rubato-score-page[data-surface="midnight"] svg .notehead path,
+.rubato-score-page[data-surface="midnight"] svg .beam polygon,
+.rubato-score-page[data-surface="midnight"] svg .slur path,
+.rubato-score-page[data-surface="midnight"] svg .tie path,
+.rubato-score-page[data-surface="midnight"] svg .grpSym path {
+  fill: var(--ink-midnight);
+}
+
+/* Subtle custom scrollbars for dark studio panes */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #101217;
+}
+::-webkit-scrollbar-thumb {
+  background: #2a2f3d;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4256;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}
