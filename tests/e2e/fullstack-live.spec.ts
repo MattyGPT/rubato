@@ -91,177 +91,301 @@ function stopChild(child: ChildProcess | null): Promise<void> {
   });
 }
 
-test.describe('Rubato Full-Stack Live E2E (FastAPI + Vite + Chromium)', () => {
+test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite + Chromium)', () => {
   test.setTimeout(90_000);
 
-  test('runs live audio import -> transcribe & engrave -> requantize -> edit/save/reload persistence -> MusicXML/MIDI/PDF exports', async ({
-    page,
-  }) => {
+  let tmpDataDir = '';
+  let authToken = '';
+  let apiPort = 0;
+  let uiPort = 0;
+  let backendProc: ChildProcess | null = null;
+  let viteProc: ChildProcess | null = null;
+  const backendLogs: string[] = [];
+
+  test.beforeAll(async () => {
     ensureAudioFixtureExists();
+    tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubato-live-e2e-'));
+    authToken = `rubato_e2e_${crypto.randomBytes(12).toString('hex')}`;
+    apiPort = await getFreePort();
+    uiPort = await getFreePort();
 
-    const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rubato-live-e2e-'));
-    const authToken = `rubato_e2e_${crypto.randomBytes(12).toString('hex')}`;
-    const apiPort = await getFreePort();
-    const uiPort = await getFreePort();
-
-    let backendProc: ChildProcess | null = null;
-    let viteProc: ChildProcess | null = null;
-    const backendLogs: string[] = [];
-
-    try {
-      // 1. Launch REAL Python 3.12 FastAPI backend with ephemeral port, data dir & bearer token
-      const uvicornBin = path.join(backendDir, '.venv/bin/uvicorn');
-      backendProc = spawn(
-        uvicornBin,
-        ['rubato.api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)],
-        {
-          cwd: backendDir,
-          env: {
-            ...process.env,
-            RUBATO_DATA_DIR: tmpDataDir,
-            RUBATO_AUTH_TOKEN: authToken,
-            RUBATO_AUTH_ENABLED: 'true',
-          },
-          stdio: ['ignore', 'pipe', 'pipe'],
+    const uvicornBin = path.join(backendDir, '.venv/bin/uvicorn');
+    backendProc = spawn(
+      uvicornBin,
+      ['rubato.api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)],
+      {
+        cwd: backendDir,
+        env: {
+          ...process.env,
+          RUBATO_DATA_DIR: tmpDataDir,
+          RUBATO_AUTH_TOKEN: authToken,
+          RUBATO_AUTH_ENABLED: 'true',
         },
-      );
-      backendProc.stdout?.on('data', (d) => backendLogs.push(String(d)));
-      backendProc.stderr?.on('data', (d) => backendLogs.push(String(d)));
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    backendProc.stdout?.on('data', (d) => backendLogs.push(String(d)));
+    backendProc.stderr?.on('data', (d) => backendLogs.push(String(d)));
+    await waitForHttpOk(`http://127.0.0.1:${apiPort}/api/health`);
 
-      await waitForHttpOk(`http://127.0.0.1:${apiPort}/api/health`);
-
-      // 2. Launch REAL Vite dev server proxying /api and /ws to live FastAPI backend
-      const viteBin = path.join(frontendDir, 'node_modules/.bin/vite');
-      viteProc = spawn(
-        viteBin,
-        ['--host', '127.0.0.1', '--port', String(uiPort), '--strictPort'],
-        {
-          cwd: frontendDir,
-          env: {
-            ...process.env,
-            VITE_API_TARGET: `http://127.0.0.1:${apiPort}`,
-            VITE_RUBATO_TOKEN: authToken,
-            RUBATO_UI_PORT: String(uiPort),
-          },
-          stdio: ['ignore', 'pipe', 'pipe'],
+    const viteBin = path.join(frontendDir, 'node_modules/.bin/vite');
+    viteProc = spawn(
+      viteBin,
+      ['--host', '127.0.0.1', '--port', String(uiPort), '--strictPort'],
+      {
+        cwd: frontendDir,
+        env: {
+          ...process.env,
+          VITE_API_TARGET: `http://127.0.0.1:${apiPort}`,
+          VITE_RUBATO_TOKEN: authToken,
+          RUBATO_UI_PORT: String(uiPort),
         },
-      );
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    await waitForHttpOk(`http://127.0.0.1:${uiPort}/`);
+  });
 
-      await waitForHttpOk(`http://127.0.0.1:${uiPort}/`);
-
-      const consoleErrors: string[] = [];
-      const pageErrors: string[] = [];
-      page.on('console', (msg) => {
-        if (msg.type() === 'error') consoleErrors.push(msg.text());
-      });
-      page.on('pageerror', (err) => pageErrors.push(err.message));
-
-      // 3. Open live full-stack Rubato app & verify seeded Nocturne loaded from real FastAPI backend
-      await page.goto(`http://127.0.0.1:${uiPort}/`);
-      await expect(page.getByTestId('save-project-btn')).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByTestId('score-page-1')).toBeVisible();
-      await expect(page.getByTestId('project-selector')).toHaveValue('nocturne-c-minor-sample');
-
-      // 4. Go to Studio -> import detuned A4=432 Hz + reverb piano recording -> click Transcribe & Engrave
-      await page.getByTestId('mode-tab-studio').click();
-      await expect(page.getByTestId('studio-record-view')).toBeVisible();
-
-      await page.getByTestId('audio-file-input').setInputFiles(audioFixturePath);
-      await expect(page.getByTestId('export-toast')).toContainText('Imported c_major_a432_reverb.flac', {
-        timeout: 20_000,
-      });
-
-      await page.getByTestId('transcribe-engrave-button').click();
-
-      // Should transition to Score & Edit displaying freshly transcribed & engraved Verovio SVG
-      await expect(page.getByTestId('score-page-1')).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByTestId('export-toast')).toContainText('Transcribed & engraved');
-
-      const page1 = page.getByTestId('score-page-1');
-      await expect
-        .poll(async () => await page1.locator('g.note[id]').count(), { timeout: 15_000 })
-        .toBeGreaterThan(0);
-
-      // Verify detected detuned A4 ~432 Hz is surfaced in the live Canvas Toolbar & Inspector
-      const toolbarText = await page.getByTestId('canvas-toolbar').innerText();
-      expect(toolbarText).toMatch(/A4 43[0-4]\.\d Hz/);
-
-      // Capture full-window 1440x900 live full-stack screenshot
-      const liveScreenshotPath = process.env.RUBATO_LIVE_SCREENSHOT_PATH;
-      if (liveScreenshotPath) {
-        await page.screenshot({ path: liveScreenshotPath, fullPage: false });
-      }
-
-      // 5. Trigger live backend Layer 2 /requantize via Musicality Inspector
-      await page.getByTestId('inspector-tab-musicality').click();
-      await expect(page.getByTestId('musicality-inspector-panel')).toBeVisible();
-      await page.getByTestId('requantize-unlocked-btn').click();
-      await expect(page.getByTestId('export-toast')).toContainText('Re-quantized unlocked measures', {
-        timeout: 15_000,
-      });
-
-      // 6. Edit a note -> persist to backend .pscribe storage -> reload browser -> confirm edit survived!
-      await page.getByTestId('inspector-tab-note').click();
-      await expect(page.getByTestId('inspected-note-id')).toBeVisible();
-
-      const editedNoteId = await page.getByTestId('inspected-note-id').innerText();
-      const pitchBeforeEdit = await page.getByTestId('inspected-pitch').innerText();
-
-      await page.getByTestId('edit-pitch-up-btn').click();
-      await expect(page.getByTestId('inspected-pitch')).not.toHaveText(pitchBeforeEdit);
-      const pitchAfterEdit = await page.getByTestId('inspected-pitch').innerText();
-
-      await page.getByTestId('save-project-btn').click();
-      await expect(page.getByTestId('export-toast')).toContainText('Saved project to .pscribe storage', {
-        timeout: 10_000,
-      });
-
-      // Full browser reload -> must reload persisted ScoreDocument from FastAPI .pscribe storage
-      await page.reload();
-      await expect(page.getByTestId('save-project-btn')).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByTestId('score-page-1')).toBeVisible();
-      await expect(page.getByTestId('inspected-note-id')).toHaveText(editedNoteId);
-      await expect(page.getByTestId('inspected-pitch')).toHaveText(pitchAfterEdit);
-
-      // 7. Export Hub: verify REAL backend MusicXML 4.0, REAL backend MIDI Type 1, and Vector PDF
-      await page.getByTestId('open-export-hub-btn').click();
-      await expect(page.getByTestId('export-hub-modal')).toBeVisible();
-
-      // 7a. MusicXML 4.0
-      const mxmlDlPromise = page.waitForEvent('download');
-      await page.getByTestId('export-musicxml-btn').click();
-      const mxmlDl = await mxmlDlPromise;
-      const mxmlContent = fs.readFileSync((await mxmlDl.path())!, 'utf-8');
-      expect(mxmlContent).toContain('<score-partwise version="4.0">');
-
-      // 7b. Standard MIDI File Type 1
-      const midiDlPromise = page.waitForEvent('download');
-      await page.getByTestId('export-midi-btn').click();
-      const midiDl = await midiDlPromise;
-      const midiBytes = fs.readFileSync((await midiDl.path())!);
-      expect(midiBytes.subarray(0, 4).toString('ascii')).toBe('MThd');
-
-      await page.getByRole('button', { name: 'Close Export Hub' }).click();
-
-      // 7c. Single-Engine Vector PDF
-      const pdfDlPromise = page.waitForEvent('download');
-      await page.getByTestId('export-pdf-button').click();
-      const pdfDl = await pdfDlPromise;
-      const pdfBytes = fs.readFileSync((await pdfDl.path())!);
-      expect(pdfBytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
-      expect(pdfBytes.toString('latin1')).toContain('/MediaBox [0 0 612 792]');
-
-      expect(pageErrors).toEqual([]);
-      expect(consoleErrors).toEqual([]);
-    } catch (err) {
-      if (backendLogs.length > 0) {
-        console.error('--- Live Backend Logs ---\n' + backendLogs.slice(-30).join(''));
-      }
-      throw err;
-    } finally {
-      await stopChild(viteProc);
-      await stopChild(backendProc);
+  test.afterAll(async () => {
+    await stopChild(viteProc);
+    await stopChild(backendProc);
+    if (tmpDataDir) {
       fs.rmSync(tmpDataDir, { recursive: true, force: true });
     }
+  });
+
+  test('runs live mic monitor -> WS telemetry -> record -> stop -> auto-transcribe -> FLAC & peaks streaming -> Verovio SVG', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        const locUrl = msg.location().url || '';
+        const t = msg.text();
+        // Ignore expected 404 on seeded metadata-only Nocturne take_01 FLAC before first real capture
+        if (
+          !locUrl.includes('/audio/take_01') &&
+          !locUrl.includes('/peaks/take_01') &&
+          !t.includes('/audio/take_01') &&
+          !t.includes('/peaks/take_01')
+        ) {
+          consoleErrors.push(`${t} (${locUrl})`);
+        }
+      }
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto(`http://127.0.0.1:${uiPort}/`);
+    await expect(page.getByTestId('save-project-btn')).toBeVisible({ timeout: 15_000 });
+
+    // 1. Open Studio Mode & verify real AMT engine status (Transkun V2 Ready)
+    await page.getByTestId('mode-tab-studio').click();
+    await expect(page.getByTestId('studio-record-view')).toBeVisible();
+    await expect(page.getByTestId('amt-engine-status-badge')).toHaveText('Ready', {
+      timeout: 10_000,
+    });
+    const providerSelectText = await page.getByTestId('studio-amt-select').innerText();
+    expect(providerSelectText).toContain('Transkun V2');
+
+    // 2. Select Virtual Test Piano device so live monitor streams deterministic ~30fps piano telemetry
+    const deviceSelect = page.getByTestId('mic-device-select');
+    const virtualValue = await deviceSelect.evaluate((el) => {
+      const sel = el as HTMLSelectElement;
+      const opt = Array.from(sel.options).find(
+        (o) => Number(o.value) < 0 || o.text.toLowerCase().includes('virtual'),
+      );
+      return opt?.value ?? null;
+    });
+    expect(virtualValue).not.toBeNull();
+    await deviceSelect.selectOption(virtualValue!);
+
+    // Wait for real WebSocket telemetry frames to stream into the Live Studio HUD
+    await expect(page.getByTestId('live-hud-status')).toContainText('LIVE INPUT MONITOR', {
+      timeout: 12_000,
+    });
+    await expect
+      .poll(
+        async () => {
+          const text = await page.getByTestId('live-hud-status').innerText();
+          const m = text.match(/(\d+)\s+frames/);
+          return m ? Number(m[1]) : 0;
+        },
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThanOrEqual(24);
+
+    // Capture full-window 1440x900 Studio Live Mic screenshot
+    const studioShot = process.env.RUBATO_STUDIO_SCREENSHOT_PATH;
+    if (studioShot) {
+      await page.screenshot({ path: studioShot, fullPage: false });
+    }
+
+    // 3. Record live simulated piano for ~1.5s -> Stop -> Auto-Transcribe & Engrave (real Transkun V2!)
+    await expect(page.getByTestId('auto-transcribe-toggle')).toBeChecked();
+    await page.getByTestId('studio-record-button').click();
+    await expect(page.getByTestId('live-hud-status')).toContainText('RECORDING', {
+      timeout: 8_000,
+    });
+
+    await page.waitForTimeout(1500);
+    await page.getByTestId('studio-record-button').click();
+
+    // Auto-Transcribe transitions directly to Score & Edit with newly engraved Verovio SVG
+    await expect(page.getByTestId('score-page-1')).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByTestId('export-toast')).toContainText('Transcribed & engraved', {
+      timeout: 45_000,
+    });
+
+    const page1 = page.getByTestId('score-page-1');
+    await expect
+      .poll(async () => await page1.locator('g.note[id]').count(), { timeout: 15_000 })
+      .toBeGreaterThan(0);
+
+    // 4. Verify real FLAC audio streaming & RBPK peaks endpoints on the newly attached Layer 0 take
+    const projRes = await fetch(`http://127.0.0.1:${apiPort}/api/projects/nocturne-c-minor-sample`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    expect(projRes.ok).toBe(true);
+    const projJson = (await projRes.json()) as {
+      audioMeta: { activeTakeId: string };
+    };
+    const capturedTakeId = projJson.audioMeta.activeTakeId;
+    expect(capturedTakeId).toBeTruthy();
+    expect(capturedTakeId).not.toBe('take_01');
+
+    const audioRes = await fetch(
+      `http://127.0.0.1:${apiPort}/api/projects/nocturne-c-minor-sample/audio/${encodeURIComponent(capturedTakeId)}?token=${encodeURIComponent(authToken)}`,
+    );
+    expect(audioRes.status).toBe(200);
+    expect(audioRes.headers.get('content-type')).toContain('audio/flac');
+    const flacBytes = await audioRes.arrayBuffer();
+    expect(flacBytes.byteLength).toBeGreaterThan(2000);
+
+    const peaksRes = await fetch(
+      `http://127.0.0.1:${apiPort}/api/projects/nocturne-c-minor-sample/peaks/${encodeURIComponent(capturedTakeId)}`,
+      { headers: { Authorization: `Bearer ${authToken}` } },
+    );
+    expect(peaksRes.status).toBe(200);
+    const peaksJson = (await peaksRes.json()) as { binCount: number; maxs: number[] };
+    expect(peaksJson.binCount).toBeGreaterThan(0);
+    expect(peaksJson.maxs.length).toBe(peaksJson.binCount);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('runs live audio import -> Transkun V2 transcribe & engrave -> requantize -> edit/save/reload persistence -> MusicXML/MIDI/PDF exports', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        const locUrl = msg.location().url || '';
+        const t = msg.text();
+        if (
+          !locUrl.includes('/audio/take_01') &&
+          !locUrl.includes('/peaks/take_01') &&
+          !t.includes('/audio/take_01') &&
+          !t.includes('/peaks/take_01')
+        ) {
+          consoleErrors.push(`${t} (${locUrl})`);
+        }
+      }
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto(`http://127.0.0.1:${uiPort}/`);
+    await expect(page.getByTestId('save-project-btn')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('score-page-1')).toBeVisible();
+
+    // 1. Go to Studio -> import detuned A4=432 Hz + reverb piano recording -> Transcribe & Engrave
+    await page.getByTestId('mode-tab-studio').click();
+    await expect(page.getByTestId('studio-record-view')).toBeVisible();
+
+    await page.getByTestId('audio-file-input').setInputFiles(audioFixturePath);
+    await expect(page.getByTestId('export-toast')).toContainText('Imported c_major_a432_reverb.flac', {
+      timeout: 20_000,
+    });
+
+    await page.getByTestId('transcribe-engrave-button').click();
+
+    await expect(page.getByTestId('score-page-1')).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByTestId('export-toast')).toContainText('Transcribed & engraved', {
+      timeout: 45_000,
+    });
+
+    const page1 = page.getByTestId('score-page-1');
+    await expect
+      .poll(async () => await page1.locator('g.note[id]').count(), { timeout: 15_000 })
+      .toBeGreaterThan(0);
+
+    // Confirm real Transkun V2 + A4 432 Hz detection surfaced in toolbar
+    const toolbarText = await page.getByTestId('canvas-toolbar').innerText();
+    expect(toolbarText).toMatch(/A4 43[0-4]\.\d Hz/);
+
+    const liveScreenshotPath = process.env.RUBATO_LIVE_SCREENSHOT_PATH;
+    if (liveScreenshotPath) {
+      await page.screenshot({ path: liveScreenshotPath, fullPage: false });
+    }
+
+    // 2. Live backend Layer 2 /requantize
+    await page.getByTestId('inspector-tab-musicality').click();
+    await expect(page.getByTestId('musicality-inspector-panel')).toBeVisible();
+    await page.getByTestId('requantize-unlocked-btn').click();
+    await expect(page.getByTestId('export-toast')).toContainText('Re-quantized unlocked measures', {
+      timeout: 15_000,
+    });
+
+    // 3. Edit note -> save -> full browser reload -> verify persisted in .pscribe storage
+    await page.getByTestId('inspector-tab-note').click();
+    await expect(page.getByTestId('inspected-note-id')).toBeVisible();
+
+    const editedNoteId = await page.getByTestId('inspected-note-id').innerText();
+    const pitchBeforeEdit = await page.getByTestId('inspected-pitch').innerText();
+
+    await page.getByTestId('edit-pitch-up-btn').click();
+    await expect(page.getByTestId('inspected-pitch')).not.toHaveText(pitchBeforeEdit);
+    const pitchAfterEdit = await page.getByTestId('inspected-pitch').innerText();
+
+    await page.getByTestId('save-project-btn').click();
+    await expect(page.getByTestId('export-toast')).toContainText('Saved project to .pscribe storage', {
+      timeout: 10_000,
+    });
+
+    await page.reload();
+    await expect(page.getByTestId('save-project-btn')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('score-page-1')).toBeVisible();
+    await expect(page.getByTestId('inspected-note-id')).toHaveText(editedNoteId);
+    await expect(page.getByTestId('inspected-pitch')).toHaveText(pitchAfterEdit);
+
+    // 4. Real backend MusicXML 4.0, MIDI Type 1, and client Vector PDF exports
+    await page.getByTestId('open-export-hub-btn').click();
+    await expect(page.getByTestId('export-hub-modal')).toBeVisible();
+
+    const mxmlDlPromise = page.waitForEvent('download');
+    await page.getByTestId('export-musicxml-btn').click();
+    const mxmlDl = await mxmlDlPromise;
+    const mxmlContent = fs.readFileSync((await mxmlDl.path())!, 'utf-8');
+    expect(mxmlContent).toContain('<score-partwise version="4.0">');
+
+    const midiDlPromise = page.waitForEvent('download');
+    await page.getByTestId('export-midi-btn').click();
+    const midiDl = await midiDlPromise;
+    const midiBytes = fs.readFileSync((await midiDl.path())!);
+    expect(midiBytes.subarray(0, 4).toString('ascii')).toBe('MThd');
+
+    await page.getByRole('button', { name: 'Close Export Hub' }).click();
+
+    const pdfDlPromise = page.waitForEvent('download');
+    await page.getByTestId('export-pdf-button').click();
+    const pdfDl = await pdfDlPromise;
+    const pdfBytes = fs.readFileSync((await pdfDl.path())!);
+    expect(pdfBytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    expect(pdfBytes.toString('latin1')).toContain('/MediaBox [0 0 612 792]');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
   });
 });

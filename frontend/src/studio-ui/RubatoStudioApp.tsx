@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, X } from 'lucide-react';
 import type { NotatedDuration, PitchStep } from '@rubato/schema';
 import { PlaybackEngine, TimeMap } from '@/audio-player';
+import { buildProjectAudioUrl, fetchProjectPeaksApi } from '@/data/apiClient';
 import { PianoRollCanvas } from '@/piano-roll';
 import { InteractiveScoreView } from '@/score-engine/InteractiveScoreView';
 import { useVerovio } from '@/score-engine/useVerovio';
@@ -31,6 +32,7 @@ const DIGIT_TO_DURATION: Record<string, NotatedDuration> = {
 export const RubatoStudioApp: React.FC = () => {
   const mode = useStudioStore((s) => s.mode);
   const activeProject = useStudioStore((s) => s.activeProject);
+  const backendConnected = useStudioStore((s) => s.backendConnected);
   const selectedNoteId = useStudioStore((s) => s.selectedNoteId);
   const hoveredNoteId = useStudioStore((s) => s.hoveredNoteId);
   const paperSurface = useStudioStore((s) => s.paperSurface);
@@ -94,6 +96,7 @@ export const RubatoStudioApp: React.FC = () => {
   const fetchProjectsFromBackend = useStudioStore((s) => s.fetchProjectsFromBackend);
 
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [realPeaks, setRealPeaks] = useState<Float32Array | null>(null);
   const [sharedViewport, setSharedViewport] = useState<{ scrollMs: number; pxPerSec: number }>({
     scrollMs: 0,
     pxPerSec: 96,
@@ -110,12 +113,42 @@ export const RubatoStudioApp: React.FC = () => {
     void fetchProjectsFromBackend();
   }, [fetchProjectsFromBackend]);
 
+  const activeTake = getActiveAudioTake(activeProject.audioMeta);
+  const activeTakeId = activeTake?.takeId ?? null;
+
   // Reload PlaybackEngine whenever canonical project changes
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.loadProject(activeProject);
   }, [activeProject]);
+
+  // Stream real Layer 0 FLAC audio & RBPK peak pyramid from local backend into PlaybackEngine & WaveformCanvas
+  useEffect(() => {
+    if (!backendConnected || !activeTakeId) {
+      setRealPeaks(null);
+      return;
+    }
+    let cancelled = false;
+    const projectId = activeProject.manifest.projectId;
+    const audioUrl = buildProjectAudioUrl(projectId, activeTakeId);
+
+    void engineRef.current?.loadAudioUrl(audioUrl).catch(() => {
+      // Metadata-only fixtures without raw FLAC gracefully stay in Synth playback mode
+    });
+
+    fetchProjectPeaksApi(projectId, activeTakeId, 900)
+      .then((peaks) => {
+        if (!cancelled) setRealPeaks(peaks);
+      })
+      .catch(() => {
+        if (!cancelled) setRealPeaks(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [backendConnected, activeProject.manifest.projectId, activeTakeId]);
 
   // Dispose PlaybackEngine on unmount
   useEffect(() => {
@@ -464,7 +497,6 @@ export const RubatoStudioApp: React.FC = () => {
   }, []);
 
   const showScoreWorkspace = mode === 'score' || mode === 'engrave';
-  const activeTake = getActiveAudioTake(activeProject.audioMeta);
   const detectedA4Hz =
     activeTake?.tuningAnalysis.detectedA4Hz ?? activeProject.performance?.a4HzUsed ?? 440;
   const totalDurationMs = activeTake?.durationMs ?? timeMap.getDurationMs();
@@ -522,6 +554,7 @@ export const RubatoStudioApp: React.FC = () => {
                   data-testid="waveform-strip"
                 >
                   <WaveformCanvas
+                    peaks={realPeaks}
                     performance={activeProject.performance}
                     tempoMap={activeProject.musicality?.tempoMap}
                     durationMs={totalDurationMs}

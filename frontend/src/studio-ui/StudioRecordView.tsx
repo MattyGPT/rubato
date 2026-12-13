@@ -1,8 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   CheckCircle2,
+  Cpu,
+  Download,
+  Ear,
   Mic,
+  Play,
   Radio,
   Sparkles,
   Square,
@@ -12,23 +17,25 @@ import {
   Waves,
 } from 'lucide-react';
 import {
-  apiFetch,
-  apiJson,
+  buildAuthenticatedUrl,
   buildWebSocketUrl,
+  calibrateLiveMicApi,
+  downloadMlWeightApi,
   importAudioFileApi,
+  listAudioDevicesApi,
+  listMlProvidersApi,
+  listMlWeightsApi,
+  startAudioMonitorApi,
+  startRecordingApi,
+  stopAudioMonitorApi,
+  stopRecordingApi,
   transcribeAndEngraveApi,
+  type MlProviderSummary,
+  type MlWeightArtifact,
+  type NormalizedAudioDevice,
 } from '@/data/apiClient';
 import { getActiveAudioTake } from '@/store/linkageIndex';
 import { useStudioStore } from '@/store/useStudioStore';
-
-interface AudioDeviceItem {
-  index?: number;
-  deviceId?: number;
-  name: string;
-  maxInputChannels?: number;
-  defaultSampleRate?: number;
-  isDefault?: boolean;
-}
 
 interface LiveTelemetryFrame {
   rmsDbfs: number;
@@ -40,20 +47,33 @@ interface LiveTelemetryFrame {
   onsetStrength: number;
 }
 
-const DEFAULT_DEVICES: AudioDeviceItem[] = [
+let monitorOpQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueMonitorOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = monitorOpQueue.then(fn, fn);
+  monitorOpQueue = next.catch(() => {});
+  return next;
+}
+
+const VIRTUAL_TEST_DEVICE: NormalizedAudioDevice = {
+  deviceId: -99,
+  name: 'Virtual Test Piano (Simulated C Major)',
+  hostApi: 'virtual',
+  maxInputChannels: 1,
+  defaultSampleRate: 48000,
+  isDefaultInput: false,
+  isVirtual: true,
+};
+
+const FALLBACK_DEVICES: NormalizedAudioDevice[] = [
   {
-    index: 0,
-    name: 'PipeWire Stereo Condenser (48 kHz / 24-bit)',
+    deviceId: -1,
+    name: 'PipeWire Stereo Condenser (Offline Preview)',
+    hostApi: 'pipewire',
     maxInputChannels: 2,
     defaultSampleRate: 48000,
-    isDefault: true,
-  },
-  {
-    index: 1,
-    name: 'USB Audio Interface — Line In 1/2',
-    maxInputChannels: 2,
-    defaultSampleRate: 48000,
-    isDefault: false,
+    isDefaultInput: true,
+    isVirtual: true,
   },
 ];
 
@@ -61,6 +81,73 @@ const KEY_88_IS_BLACK = Array.from({ length: 88 }, (_, i) => {
   const pc = (21 + i) % 12;
   return [1, 3, 6, 8, 10].includes(pc);
 });
+
+function parseTelemetryMessage(raw: Record<string, unknown>, prev: LiveTelemetryFrame): {
+  next: LiveTelemetryFrame;
+  waveLevel: number | null;
+  elapsedSec: number | null;
+  isRecording: boolean | null;
+  isMonitoring: boolean | null;
+} {
+  const frame =
+    raw.frame && typeof raw.frame === 'object'
+      ? (raw.frame as Record<string, unknown>)
+      : raw;
+
+  const rmsRaw = raw.rmsDbfs ?? frame.rms_dbfs ?? frame.rmsDbfs;
+  const peakRaw = raw.peakDbfs ?? frame.peak_dbfs ?? frame.peakDbfs;
+  const clipRaw = raw.clipping ?? frame.clipping;
+  const a4Raw = raw.detectedA4Hz ?? frame.detected_a4_hz ?? frame.detectedA4Hz;
+  const centsRaw = raw.centsOffset ?? frame.cents_offset ?? frame.centsOffset;
+  const pitchRaw =
+    raw.pitchActivity ??
+    frame.pitch_activity_88 ??
+    frame.pitchActivity ??
+    frame.pitch_activity;
+  const onsetRaw =
+    raw.onsetStrength ?? frame.spectral_flux ?? frame.onset_strength ?? frame.onsetStrength;
+
+  const rmsDbfs = typeof rmsRaw === 'number' && Number.isFinite(rmsRaw) ? rmsRaw : prev.rmsDbfs;
+  const peakDbfs =
+    typeof peakRaw === 'number' && Number.isFinite(peakRaw) ? peakRaw : prev.peakDbfs;
+
+  let pitchActivity = prev.pitchActivity;
+  if (Array.isArray(pitchRaw) && pitchRaw.length === 88) {
+    pitchActivity = pitchRaw.map((v) => (typeof v === 'number' ? Math.max(0, Math.min(1, v)) : 0));
+  }
+
+  const waveRaw = raw.waveformSample ?? frame.waveform_sample;
+  const normalizedRms = Math.max(0.05, Math.min(1, (rmsDbfs + 64) / 52));
+  const waveLevel =
+    typeof waveRaw === 'number' && Number.isFinite(waveRaw) && Math.abs(waveRaw) > 0.02
+      ? Math.max(normalizedRms, Math.min(1, Math.abs(waveRaw) * 2.2))
+      : typeof rmsRaw === 'number'
+        ? normalizedRms
+        : null;
+
+  const elapsedRaw = raw.elapsedSec ?? frame.elapsed_sec ?? frame.timestamp_sec;
+  const isRecRaw = raw.isRecording ?? raw.is_recording;
+  const isMonRaw = raw.isMonitoring ?? raw.is_monitoring;
+
+  return {
+    next: {
+      rmsDbfs,
+      peakDbfs,
+      clipping: typeof clipRaw === 'boolean' ? clipRaw : prev.clipping,
+      detectedA4Hz:
+        typeof a4Raw === 'number' && a4Raw > 400 && a4Raw < 480 ? a4Raw : prev.detectedA4Hz,
+      centsOffset:
+        typeof centsRaw === 'number' && Number.isFinite(centsRaw) ? centsRaw : prev.centsOffset,
+      pitchActivity,
+      onsetStrength:
+        typeof onsetRaw === 'number' && Number.isFinite(onsetRaw) ? onsetRaw : prev.onsetStrength,
+    },
+    waveLevel,
+    elapsedSec: typeof elapsedRaw === 'number' && Number.isFinite(elapsedRaw) ? elapsedRaw : null,
+    isRecording: typeof isRecRaw === 'boolean' ? isRecRaw : null,
+    isMonitoring: typeof isMonRaw === 'boolean' ? isMonRaw : null,
+  };
+}
 
 export const StudioRecordView: React.FC = () => {
   const activeProject = useStudioStore((s) => s.activeProject);
@@ -71,110 +158,216 @@ export const StudioRecordView: React.FC = () => {
 
   const take = getActiveAudioTake(activeProject.audioMeta);
 
-  const [devices, setDevices] = useState<AudioDeviceItem[]>(DEFAULT_DEVICES);
-  const [selectedDevice, setSelectedDevice] = useState<number>(0);
+  const [devices, setDevices] = useState<NormalizedAudioDevice[]>(FALLBACK_DEVICES);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<number>(-1);
+  const [deviceWarning, setDeviceWarning] = useState<string | null>(null);
+
+  const [monitorEnabled, setMonitorEnabled] = useState<boolean>(true);
+  const [isMonitoringLive, setIsMonitoringLive] = useState<boolean>(false);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [telemetryCount, setTelemetryCount] = useState<number>(0);
+
   const [recordingMode, setRecordingMode] = useState<'rubato' | 'metronome'>('rubato');
-  const [countInBars, setCountInBars] = useState<0 | 1 | 2>(1);
+  const [countInBars, setCountInBars] = useState<0 | 1 | 2>(0);
   const [audibleClick, setAudibleClick] = useState(false);
+  const [autoTranscribeOnStop, setAutoTranscribeOnStop] = useState(true);
   const [countInBeat, setCountInBeat] = useState<number | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
   const [isCalibrating, setIsCalibrating] = useState(false);
   const [calibrationNote, setCalibrationNote] = useState<string | null>(null);
   const [noiseFloorDbfs, setNoiseFloorDbfs] = useState(
     take?.acousticProfile.noiseFloorDbfs ?? -64.0,
   );
   const [rt60Sec, setRt60Sec] = useState(take?.acousticProfile.estimatedRt60Sec ?? 0.68);
+
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [importedFileName, setImportedFileName] = useState<string | null>(null);
   const [stagedFile, setStagedFile] = useState<File | null>(null);
+  const [lastCapturedTakeId, setLastCapturedTakeId] = useState<string | null>(null);
+  const [lastCapturedAudioUrl, setLastCapturedAudioUrl] = useState<string | null>(null);
+  const [lastCapturedSummary, setLastCapturedSummary] = useState<string | null>(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
 
+  // Stage 1 AMT Provider & Weights state
+  const [mlProviders, setMlProviders] = useState<MlProviderSummary[]>([]);
+  const [mlWeights, setMlWeights] = useState<MlWeightArtifact[]>([]);
+  const [selectedProviderId, setSelectedProviderId] = useState<string>('auto');
+  const [downloadingArtifactId, setDownloadingArtifactId] = useState<string | null>(null);
+
   const [telemetry, setTelemetry] = useState<LiveTelemetryFrame>(() => ({
-    rmsDbfs: -38.4,
-    peakDbfs: -24.1,
+    rmsDbfs: -48.0,
+    peakDbfs: -36.0,
     clipping: false,
-    detectedA4Hz: take?.tuningAnalysis.detectedA4Hz ?? 439.2,
-    centsOffset: take?.tuningAnalysis.centsOffsetFrom440 ?? -3.1,
-    pitchActivity: Array.from({ length: 88 }, (_, i) =>
-      [27, 39, 42, 46, 51].includes(i) ? 0.65 : 0,
-    ),
-    onsetStrength: 0.12,
+    detectedA4Hz: take?.tuningAnalysis.detectedA4Hz ?? 440.0,
+    centsOffset: take?.tuningAnalysis.centsOffsetFrom440 ?? 0.0,
+    pitchActivity: Array.from({ length: 88 }, () => 0),
+    onsetStrength: 0,
   }));
 
   const [waveHistory, setWaveHistory] = useState<number[]>(() =>
-    Array.from({ length: 64 }, (_, i) => 0.14 + Math.abs(Math.sin(i * 0.25)) * 0.28),
+    Array.from({ length: 72 }, () => 0.06),
   );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const isRecordingRef = useRef<boolean>(false);
+  isRecordingRef.current = isRecording;
 
-  // Enumerate local audio capture devices from backend when connected
+  const activeDevice = useMemo(
+    () => devices.find((d) => d.deviceId === selectedDeviceId) ?? devices[0],
+    [devices, selectedDeviceId],
+  );
+  const shouldSimulate = Boolean(activeDevice?.isVirtual || selectedDeviceId < 0);
+  const [devicesLoaded, setDevicesLoaded] = useState<boolean>(false);
+
+  // 1. Enumerate real PipeWire/ALSA/CoreAudio/WASAPI devices & ML providers on mount
   useEffect(() => {
     if (!backendConnected) return;
     let cancelled = false;
-    apiJson<{ devices?: AudioDeviceItem[] } | AudioDeviceItem[]>('/api/audio/devices')
-      .then((data) => {
-        if (cancelled || !data) return;
-        const list = Array.isArray(data) ? data : data.devices;
-        if (Array.isArray(list) && list.length > 0) {
-          setDevices(list);
-          const def = list.find((d: AudioDeviceItem) => d.isDefault) ?? list[0];
-          setSelectedDevice(def.index ?? def.deviceId ?? 0);
+
+    listAudioDevicesApi()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.devices.length > 0) {
+          const withSim = res.devices.some((d) => d.isVirtual)
+            ? res.devices
+            : [...res.devices, VIRTUAL_TEST_DEVICE];
+          setDevices(withSim);
+          setSelectedDeviceId(res.defaultInputDeviceId ?? res.devices[0].deviceId);
         }
+        setDeviceWarning(res.warning);
+        setDevicesLoaded(true);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDeviceWarning(err instanceof Error ? err.message : String(err));
+          setDevicesLoaded(true);
+        }
+      });
+
+    Promise.all([listMlProvidersApi(), listMlWeightsApi()])
+      .then(([provRes, weightRes]) => {
+        if (cancelled) return;
+        setMlProviders(provRes.providers);
+        setMlWeights(weightRes.artifacts);
       })
       .catch(() => {});
+
     return () => {
       cancelled = true;
     };
   }, [backendConnected]);
 
-  // Live ~30 fps telemetry stream (WebSocket when backend active, smooth local studio HUD when recording offline)
+  // 2. Live Mic Input Monitor (starts automatically when entering Studio with backend connected)
   useEffect(() => {
-    if (!isRecording) {
+    if (!backendConnected || !monitorEnabled || !devicesLoaded || isRecording || isTranscribing) {
+      return;
+    }
+
+    let cancelled = false;
+    setErrorBanner(null);
+
+    void enqueueMonitorOp(() =>
+      startAudioMonitorApi({
+        deviceId: shouldSimulate ? null : selectedDeviceId,
+        simulated: shouldSimulate,
+      }),
+    )
+      .then(() => {
+        if (!cancelled) setIsMonitoringLive(true);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setIsMonitoringLive(false);
+          setErrorBanner(
+            `Mic monitor failed on "${activeDevice?.name ?? 'device'}": ${
+              err instanceof Error ? err.message : String(err)
+            }. Try selecting another PipeWire/ALSA input.`,
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      setIsMonitoringLive(false);
+      if (!isRecordingRef.current) {
+        void enqueueMonitorOp(() => stopAudioMonitorApi().catch(() => ({})));
+      }
+    };
+  }, [
+    backendConnected,
+    monitorEnabled,
+    devicesLoaded,
+    selectedDeviceId,
+    shouldSimulate,
+    isRecording,
+    isTranscribing,
+    activeDevice?.name,
+  ]);
+
+  // 3. Persistent ~30 fps WebSocket telemetry stream whenever monitoring OR recording
+  useEffect(() => {
+    if (!backendConnected || (!monitorEnabled && !isRecording)) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
+      setWsConnected(false);
       return;
     }
 
-    const startedAt = performance.now();
+    if (typeof WebSocket === 'undefined') return;
+    let closedByCleanup = false;
+    const ws = new WebSocket(buildWebSocketUrl('/api/audio/ws/telemetry'));
+    wsRef.current = ws;
 
-    // Connect live WebSocket telemetry if backend is available
-    if (backendConnected && typeof WebSocket !== 'undefined') {
+    ws.onopen = () => {
+      if (!closedByCleanup) setWsConnected(true);
+    };
+    ws.onclose = () => {
+      if (!closedByCleanup) setWsConnected(false);
+    };
+    ws.onmessage = (ev) => {
       try {
-        const ws = new WebSocket(buildWebSocketUrl('/api/audio/ws/telemetry'));
-        wsRef.current = ws;
-        ws.onmessage = (ev) => {
-          try {
-            const msg = JSON.parse(ev.data) as Partial<LiveTelemetryFrame>;
-            if (typeof msg.rmsDbfs === 'number') {
-              setTelemetry((prev) => ({
-                rmsDbfs: msg.rmsDbfs ?? prev.rmsDbfs,
-                peakDbfs: msg.peakDbfs ?? prev.peakDbfs,
-                clipping: Boolean(msg.clipping),
-                detectedA4Hz: msg.detectedA4Hz ?? prev.detectedA4Hz,
-                centsOffset: msg.centsOffset ?? prev.centsOffset,
-                pitchActivity: Array.isArray(msg.pitchActivity)
-                  ? msg.pitchActivity
-                  : prev.pitchActivity,
-                onsetStrength: msg.onsetStrength ?? prev.onsetStrength,
-              }));
-            }
-          } catch {
-            // Ignore non-JSON frame
+        const msg = JSON.parse(ev.data) as Record<string, unknown>;
+        if (msg.type === 'heartbeat') {
+          if (typeof msg.is_recording === 'boolean') setIsRecording(msg.is_recording);
+          return;
+        }
+        setTelemetryCount((c) => c + 1);
+        setTelemetry((prev) => {
+          const parsed = parseTelemetryMessage(msg, prev);
+          if (parsed.waveLevel !== null) {
+            setWaveHistory((hist) => [...hist.slice(1), parsed.waveLevel!]);
           }
-        };
+          if (parsed.elapsedSec !== null && isRecording) {
+            setElapsedSec(parsed.elapsedSec);
+          }
+          return parsed.next;
+        });
       } catch {
-        // Fallback to local animation timer
+        // Ignore malformed frame
       }
-    }
+    };
 
+    return () => {
+      closedByCleanup = true;
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [backendConnected, monitorEnabled, isRecording]);
+
+  // Local elapsed clock while recording (and offline animated preview when backend is disconnected)
+  useEffect(() => {
+    if (!isRecording) return;
+    const startedAt = performance.now();
     const timer = window.setInterval(() => {
       const elapsed = (performance.now() - startedAt) / 1000;
       setElapsedSec(elapsed);
-
       if (!backendConnected) {
         const phase = elapsed * 2.4;
         const activeKeys = [
@@ -197,15 +390,8 @@ export const StudioRecordView: React.FC = () => {
         }));
         setWaveHistory((prev) => [...prev.slice(1), level]);
       }
-    }, 33);
-
-    return () => {
-      window.clearInterval(timer);
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-    };
+    }, 50);
+    return () => window.clearInterval(timer);
   }, [isRecording, backendConnected]);
 
   const playClickTone = useCallback((accent: boolean) => {
@@ -225,38 +411,143 @@ export const StudioRecordView: React.FC = () => {
     }
   }, []);
 
-  const beginCaptureNow = useCallback(async () => {
-    setElapsedSec(0);
-    setIsRecording(true);
-    if (backendConnected) {
+  const runTranscriptionPipeline = useCallback(
+    async (opts: { file?: File | null; takeId?: string | null }) => {
+      setIsTranscribing(true);
+      setErrorBanner(null);
       try {
-        await apiFetch('/api/audio/recorder/start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            device_id: selectedDevice,
-          }),
-        });
-      } catch {
-        // Continue in local preview mode
+        if (backendConnected) {
+          const res = await transcribeAndEngraveApi(activeProject.manifest.projectId, {
+            file: opts.file ?? null,
+            takeId: opts.takeId ?? null,
+            providerId: selectedProviderId === 'auto' ? null : selectedProviderId,
+            allowFallback: true,
+          });
+          replaceActiveProject(res.project);
+          setIsTranscribing(false);
+          setMode('score');
+          pushToast(
+            'success',
+            `Transcribed & engraved (${res.metrics.noteCount} notes · ${res.metrics.measureCount} bars)`,
+            `Engine: ${res.metrics.actualProviderId} · A4 ${res.metrics.detectedA4Hz.toFixed(1)} Hz`,
+          );
+          return;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setIsTranscribing(false);
+        setErrorBanner(`Transcription failed: ${msg}`);
+        pushToast('error', 'Transcription failed', msg);
+        return;
       }
+
+      await new Promise((r) => setTimeout(r, 350));
+      setIsTranscribing(false);
+      setMode('score');
+      pushToast(
+        'success',
+        'Transcribed & engraved grand staff ready',
+        `${activeProject.score.measures.length} measures linked to Layer 1 performance`,
+      );
+    },
+    [
+      backendConnected,
+      activeProject.manifest.projectId,
+      activeProject.score.measures.length,
+      selectedProviderId,
+      replaceActiveProject,
+      setMode,
+      pushToast,
+    ],
+  );
+
+  const beginCaptureNow = useCallback(async () => {
+    setErrorBanner(null);
+    setElapsedSec(0);
+    if (backendConnected) {
+      isRecordingRef.current = true;
+      try {
+        await enqueueMonitorOp(() =>
+          startRecordingApi({
+            projectId: activeProject.manifest.projectId,
+            deviceId: shouldSimulate ? null : selectedDeviceId,
+            simulated: shouldSimulate,
+          }),
+        );
+        setIsRecording(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        isRecordingRef.current = false;
+        setIsRecording(false);
+        setErrorBanner(
+          `Could not start recording on "${activeDevice?.name ?? 'selected device'}": ${msg}`,
+        );
+        pushToast('error', 'Recording failed to start', msg);
+        return;
+      }
+    } else {
+      setIsRecording(true);
     }
-  }, [backendConnected, selectedDevice]);
+  }, [
+    backendConnected,
+    activeProject.manifest.projectId,
+    selectedDeviceId,
+    shouldSimulate,
+    activeDevice?.name,
+    pushToast,
+  ]);
 
   const handleToggleRecord = useCallback(async () => {
     if (isRecording) {
-      setIsRecording(false);
+      setErrorBanner(null);
       if (backendConnected) {
         try {
-          await apiFetch('/api/audio/recorder/stop', { method: 'POST' });
-        } catch {
-          // Ignore
+          if (autoTranscribeOnStop) setIsTranscribing(true);
+          const stopped = await enqueueMonitorOp(() => stopRecordingApi());
+          isRecordingRef.current = false;
+          setIsRecording(false);
+          const capturedTakeId = stopped.takeId ?? stopped.audioTake?.takeId ?? null;
+          const durMs = stopped.audioTake?.durationMs ?? elapsedSec * 1000;
+          const a4 = stopped.audioTake?.tuningAnalysis?.detectedA4Hz;
+          setLastCapturedTakeId(capturedTakeId);
+          setLastCapturedAudioUrl(
+            stopped.audioUrl ? buildAuthenticatedUrl(stopped.audioUrl) : null,
+          );
+          setLastCapturedSummary(
+            `Take ${capturedTakeId ?? 'captured'} · ${(durMs / 1000).toFixed(1)}s${
+              typeof a4 === 'number' ? ` · A4 ${a4.toFixed(1)} Hz` : ''
+            }`,
+          );
+          pushToast(
+            'success',
+            `Captured lossless FLAC (${(durMs / 1000).toFixed(1)}s)`,
+            autoTranscribeOnStop
+              ? 'Running polyphonic transcription & grand-staff engraving…'
+              : 'Saved to Layer 0 · Click Transcribe & Engrave when ready',
+          );
+
+          if (autoTranscribeOnStop && capturedTakeId) {
+            await runTranscriptionPipeline({ takeId: capturedTakeId });
+          } else {
+            setIsTranscribing(false);
+          }
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          isRecordingRef.current = false;
+          setIsRecording(false);
+          setIsTranscribing(false);
+          setErrorBanner(`Failed to finalize recording: ${msg}`);
+          pushToast('error', 'Stop recording failed', msg);
+          return;
         }
       }
+      isRecordingRef.current = false;
+      setIsRecording(false);
       pushToast(
         'success',
-        `Captured lossless take (${elapsedSec.toFixed(1)}s)`,
-        '48 kHz / 24-bit FLAC committed · Ready to Transcribe & Engrave',
+        `Captured preview take (${elapsedSec.toFixed(1)}s)`,
+        'Connect local backend for lossless 48 kHz FLAC capture & Transkun V2 AMT',
       );
       return;
     }
@@ -284,30 +575,70 @@ export const StudioRecordView: React.FC = () => {
     isRecording,
     backendConnected,
     elapsedSec,
+    autoTranscribeOnStop,
     countInBars,
     audibleClick,
     playClickTone,
     beginCaptureNow,
+    runTranscriptionPipeline,
     pushToast,
   ]);
 
   const handleRunCalibration = useCallback(async () => {
     setIsCalibrating(true);
     setCalibrationNote(null);
-    await new Promise((r) => setTimeout(r, 450));
+    setErrorBanner(null);
+
+    if (backendConnected) {
+      try {
+        const res = await calibrateLiveMicApi({
+          deviceId: shouldSimulate ? null : selectedDeviceId,
+          durationSec: 1.5,
+          simulated: shouldSimulate,
+        });
+        setNoiseFloorDbfs(res.noiseFloorDbfs);
+        if (res.estimatedRt60Sec !== null) setRt60Sec(res.estimatedRt60Sec);
+        if (res.detectedA4Hz !== null) {
+          setTelemetry((prev) => ({
+            ...prev,
+            detectedA4Hz: res.detectedA4Hz!,
+            centsOffset: res.centsOffsetFrom440 ?? prev.centsOffset,
+          }));
+        }
+        setCalibrationNote(res.recommendation);
+        setIsCalibrating(false);
+        pushToast(
+          'success',
+          'Live mic calibration complete',
+          `Floor ${res.noiseFloorDbfs.toFixed(1)} dBFS${
+            res.detectedA4Hz ? ` · A4 ${res.detectedA4Hz.toFixed(1)} Hz` : ''
+          }`,
+        );
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setIsCalibrating(false);
+        setErrorBanner(`Live calibration failed: ${msg}`);
+        pushToast('error', 'Calibration failed', msg);
+        return;
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 350));
     setNoiseFloorDbfs(-63.4);
     setRt60Sec(0.64);
     setCalibrationNote(
-      'Clean acoustic room (-63.4 dBFS floor, RT60 0.64 s). Detected A4 = 439.2 Hz (-3.1¢); analytic soxr compensation armed.',
+      'Offline preview: -63.4 dBFS floor, RT60 0.64 s, A4 = 439.2 Hz (-3.1¢).',
     );
     setIsCalibrating(false);
     pushToast('success', 'Room & A4 calibration complete', 'A4 = 439.2 Hz · RT60 = 0.64 s');
-  }, [pushToast]);
+  }, [backendConnected, selectedDeviceId, shouldSimulate, pushToast]);
 
   const handleAudioImport = useCallback(
     async (file: File) => {
       setImportedFileName(file.name);
       setStagedFile(file);
+      setErrorBanner(null);
       if (backendConnected) {
         try {
           const res = await importAudioFileApi(file);
@@ -330,8 +661,11 @@ export const StudioRecordView: React.FC = () => {
             `48 kHz FLAC · Detected A4 = ${typeof a4 === 'number' ? a4.toFixed(1) : '440.0'} Hz`,
           );
           return;
-        } catch {
-          // Offline fallback
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setErrorBanner(`Audio import failed: ${msg}`);
+          pushToast('error', 'Audio import failed', msg);
+          return;
         }
       }
       pushToast(
@@ -343,60 +677,55 @@ export const StudioRecordView: React.FC = () => {
     [backendConnected, pushToast],
   );
 
-  const handleTranscribeAndEngrave = useCallback(async () => {
-    setIsTranscribing(true);
-    try {
-      if (backendConnected) {
-        const res = await transcribeAndEngraveApi(activeProject.manifest.projectId, {
-          file: stagedFile,
-          allowFallback: true,
-        });
-        replaceActiveProject(res.project);
-        setIsTranscribing(false);
-        setMode('score');
-        pushToast(
-          'success',
-          `Transcribed & engraved (${res.metrics.noteCount} notes · ${res.metrics.measureCount} bars)`,
-          `Provider: ${res.metrics.actualProviderId} · A4 ${res.metrics.detectedA4Hz.toFixed(1)} Hz`,
-        );
-        return;
-      }
-    } catch (err) {
-      if (stagedFile) {
-        setIsTranscribing(false);
+  const handleDownloadWeight = useCallback(
+    async (artifactId: string) => {
+      setDownloadingArtifactId(artifactId);
+      try {
+        await downloadMlWeightApi(artifactId);
+        const [provRes, weightRes] = await Promise.all([
+          listMlProvidersApi(),
+          listMlWeightsApi(),
+        ]);
+        setMlProviders(provRes.providers);
+        setMlWeights(weightRes.artifacts);
+        pushToast('success', `Downloaded model artifact ${artifactId}`);
+      } catch (err) {
         pushToast(
           'error',
-          'Transcription failed',
+          `Model download failed`,
           err instanceof Error ? err.message : String(err),
         );
-        return;
+      } finally {
+        setDownloadingArtifactId(null);
       }
-    }
+    },
+    [pushToast],
+  );
 
-    await new Promise((r) => setTimeout(r, 350));
-    setIsTranscribing(false);
-    setMode('score');
-    pushToast(
-      'success',
-      'Transcribed & engraved grand staff ready',
-      `${activeProject.score.measures.length} measures linked to Layer 1 performance`,
+  const activeProviderSummary = useMemo(() => {
+    if (mlProviders.length === 0) return null;
+    if (selectedProviderId !== 'auto') {
+      return mlProviders.find((p) => p.id === selectedProviderId) ?? mlProviders[0];
+    }
+    return (
+      mlProviders.find((p) => p.id === 'local_transkun_v2' && p.available) ??
+      mlProviders.find((p) => p.id === 'local_basic_pitch' && p.available) ??
+      mlProviders.find((p) => p.available) ??
+      mlProviders[0]
     );
-  }, [
-    backendConnected,
-    activeProject.manifest.projectId,
-    activeProject.score.measures.length,
-    stagedFile,
-    replaceActiveProject,
-    setMode,
-    pushToast,
-  ]);
+  }, [mlProviders, selectedProviderId]);
+
+  const missingArtifacts = useMemo(
+    () => mlWeights.filter((w) => !w.cached),
+    [mlWeights],
+  );
 
   const rmsPercent = Math.max(2, Math.min(100, ((telemetry.rmsDbfs + 72) / 72) * 100));
   const peakPercent = Math.max(2, Math.min(100, ((telemetry.peakDbfs + 72) / 72) * 100));
 
   return (
     <div
-      className={`relative mx-auto max-w-6xl px-8 py-8 space-y-6 transition-all ${
+      className={`relative mx-auto max-w-6xl px-8 py-7 space-y-5 transition-all ${
         countInBeat !== null
           ? 'ring-4 ring-inset ring-[#E5A93C] bg-[#E5A93C]/[0.05]'
           : ''
@@ -418,45 +747,77 @@ export const StudioRecordView: React.FC = () => {
         </div>
       )}
 
+      {/* Actionable Error Banner (never swallow capture/device errors) */}
+      {errorBanner && (
+        <div
+          data-testid="studio-error-banner"
+          className="flex items-start gap-2.5 rounded-lg border border-[#E05263]/55 bg-[#E05263]/12 px-4 py-3 text-xs text-[#F8B4BD]"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#E05263]" />
+          <span>{errorBanner}</span>
+        </div>
+      )}
+
       {/* Header + Primary Record & Transcribe Actions */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#2A2F3D] pb-5">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#2A2F3D] pb-4">
         <div>
           <p className="text-[11px] font-semibold tracking-[0.14em] text-[#E05263] uppercase">
-            Stage 0 · Dual-Truth Acoustic Capture & Calibration
+            Stage 0 & 1 · Live Acoustic Capture & Polyphonic Piano AMT
           </p>
           <h1 className="mt-1 font-score-serif text-3xl font-bold text-[#FCFBF7]">
             Live Listening Studio
           </h1>
           <p className="mt-1 text-xs text-[#8E96AA]">
-            48 kHz / 24-bit lossless PipeWire capture · Analytic soxr A4 micro-tuning · Local
-            Transkun V2 polyphonic AMT.
+            Play into your mic, watch live dBFS & 88-key pitch activity, press Record → Stop, and
+            Rubato automatically transcribes & engraves your grand-staff score.
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#14171E] px-2.5 py-2 text-[11px] text-[#D5D9E4] cursor-pointer">
+            <input
+              type="checkbox"
+              data-testid="auto-transcribe-toggle"
+              checked={autoTranscribeOnStop}
+              onChange={(e) => setAutoTranscribeOnStop(e.target.checked)}
+              className="accent-[#E5A93C]"
+            />
+            <span>Auto-Transcribe on Stop</span>
+          </label>
+
           <button
             type="button"
             data-testid="studio-record-button"
+            disabled={isTranscribing}
             onClick={() => void handleToggleRecord()}
-            className={`flex items-center gap-2 rounded-md px-4 py-2 text-xs font-semibold shadow-sm transition-colors cursor-pointer ${
+            className={`flex items-center gap-2 rounded-md px-4 py-2 text-xs font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-50 ${
               isRecording
                 ? 'bg-[#E05263] text-white hover:bg-[#EB6575]'
-                : 'border border-[#E05263]/60 bg-[#E05263]/15 text-[#F8B4BD] hover:bg-[#E05263]/25'
+                : 'border border-[#E05263]/65 bg-[#E05263]/18 text-[#FCFBF7] hover:bg-[#E05263]/30'
             }`}
           >
-            {isRecording ? <Square className="h-3.5 w-3.5 fill-current" /> : <Mic className="h-3.5 w-3.5" />}
+            {isRecording ? (
+              <Square className="h-3.5 w-3.5 fill-current" />
+            ) : (
+              <Mic className="h-3.5 w-3.5 text-[#E05263]" />
+            )}
             <span>
               {isRecording
-                ? `Stop Capture (${elapsedSec.toFixed(1)}s)`
-                : 'Start Acoustic Capture'}
+                ? `Stop & ${autoTranscribeOnStop ? 'Transcribe' : 'Save'} (${elapsedSec.toFixed(1)}s)`
+                : 'Start Recording'}
             </span>
           </button>
 
           <button
             type="button"
             data-testid="transcribe-engrave-button"
-            disabled={isTranscribing}
-            onClick={() => void handleTranscribeAndEngrave()}
+            disabled={isTranscribing || isRecording}
+            onClick={() =>
+              void runTranscriptionPipeline({
+                file: stagedFile,
+                takeId: lastCapturedTakeId,
+              })
+            }
             className="flex items-center gap-1.5 rounded-md bg-[#E5A93C] px-4 py-2 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] disabled:opacity-50 cursor-pointer"
           >
             <Sparkles className="h-3.5 w-3.5" />
@@ -465,37 +826,51 @@ export const StudioRecordView: React.FC = () => {
         </div>
       </div>
 
-      {/* Row 1: Device Setup, Count-In, and Acoustic Calibration */}
+      {/* Row 1: PipeWire Mic + Monitor, A4 Tuner + Live Calibration, AMT Engine & Audio Import */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {/* Mic & Count-in Configuration */}
+        {/* Mic Input, Live Monitor & Count-In */}
         <div className="rounded-xl border border-[#2A2F3D] bg-[#171A21] p-4 space-y-3">
           <div className="flex items-center justify-between text-xs font-semibold text-[#FCFBF7]">
-            <span>Audio Input & Count-In</span>
-            <span className="font-mono-tabular text-[10px] text-[#3DB8A8]">48 kHz · 24-bit</span>
+            <span>Audio Input & Live Monitor</span>
+            <button
+              type="button"
+              data-testid="live-monitor-toggle"
+              onClick={() => setMonitorEnabled((v) => !v)}
+              className={`flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium cursor-pointer ${
+                monitorEnabled
+                  ? 'border-[#3DB8A8]/50 bg-[#3DB8A8]/15 text-[#3DB8A8]'
+                  : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
+              }`}
+            >
+              <Ear className="h-3 w-3" />
+              <span>{monitorEnabled ? 'Monitor ON' : 'Monitor OFF'}</span>
+            </button>
           </div>
 
           <select
             aria-label="Microphone Input Device"
             data-testid="mic-device-select"
-            value={selectedDevice}
-            onChange={(e) => setSelectedDevice(Number(e.target.value))}
+            value={selectedDeviceId}
+            onChange={(e) => setSelectedDeviceId(Number(e.target.value))}
             className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
           >
-            {devices.map((d, idx) => {
-              const id = d.index ?? d.deviceId ?? idx;
-              return (
-                <option key={`${id}-${d.name}`} value={id} className="bg-[#171A21]">
-                  {d.name}
-                </option>
-              );
-            })}
+            {devices.map((d) => (
+              <option key={`${d.deviceId}-${d.name}`} value={d.deviceId} className="bg-[#171A21]">
+                {d.name} ({d.maxInputChannels}ch · {(d.defaultSampleRate / 1000).toFixed(1)} kHz)
+                {d.isDefaultInput ? ' ★' : ''}
+              </option>
+            ))}
           </select>
+
+          {deviceWarning && (
+            <p className="text-[10px] text-[#F0A84B]">{deviceWarning}</p>
+          )}
 
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             <button
               type="button"
               onClick={() => setRecordingMode('rubato')}
-              className={`rounded border py-1.5 font-medium cursor-pointer ${
+              className={`rounded border py-1 font-medium cursor-pointer ${
                 recordingMode === 'rubato'
                   ? 'border-[#E5A93C]/60 bg-[#212530] text-[#FCFBF7]'
                   : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
@@ -506,7 +881,7 @@ export const StudioRecordView: React.FC = () => {
             <button
               type="button"
               onClick={() => setRecordingMode('metronome')}
-              className={`rounded border py-1.5 font-medium cursor-pointer ${
+              className={`rounded border py-1 font-medium cursor-pointer ${
                 recordingMode === 'metronome'
                   ? 'border-[#E5A93C]/60 bg-[#212530] text-[#FCFBF7]'
                   : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
@@ -517,7 +892,7 @@ export const StudioRecordView: React.FC = () => {
           </div>
 
           <div className="flex items-center justify-between text-[11px] text-[#8E96AA]">
-            <span>Visual Flash Count-In</span>
+            <span>Visual Count-In</span>
             <div className="flex items-center gap-1">
               {([0, 1, 2] as const).map((bars) => (
                 <button
@@ -530,7 +905,7 @@ export const StudioRecordView: React.FC = () => {
                       : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
                   }`}
                 >
-                  {bars === 0 ? 'Off' : `${bars} bar`}
+                  {bars === 0 ? 'Off' : `${bars}b`}
                 </button>
               ))}
               <button
@@ -551,9 +926,32 @@ export const StudioRecordView: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {lastCapturedSummary && (
+            <div className="flex items-center justify-between gap-2 rounded bg-[#101217] px-2.5 py-1.5 font-mono-tabular text-[10px] text-[#3DB8A8]">
+              <span className="truncate">Latest: {lastCapturedSummary}</span>
+              {lastCapturedAudioUrl && (
+                <button
+                  type="button"
+                  data-testid="listen-take-btn"
+                  onClick={() => {
+                    if (!previewAudioRef.current) {
+                      previewAudioRef.current = new Audio();
+                    }
+                    previewAudioRef.current.src = lastCapturedAudioUrl;
+                    void previewAudioRef.current.play().catch(() => {});
+                  }}
+                  className="flex shrink-0 items-center gap-1 rounded border border-[#3DB8A8]/45 bg-[#3DB8A8]/15 px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#3DB8A8] hover:bg-[#3DB8A8]/25 cursor-pointer"
+                >
+                  <Play className="h-2.5 w-2.5" />
+                  <span>Listen</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Live Level Meter + A4 Tuner */}
+        {/* Live Level Meter + A4 Tuner + Room Calibration */}
         <div className="rounded-xl border border-[#2A2F3D] bg-[#171A21] p-4 space-y-3">
           <div className="flex items-center justify-between text-xs font-semibold text-[#FCFBF7]">
             <span className="flex items-center gap-1.5">
@@ -581,7 +979,6 @@ export const StudioRecordView: React.FC = () => {
             </span>
           </div>
 
-          {/* RMS / Peak Metering Bars */}
           <div className="space-y-1.5">
             <div className="flex justify-between font-mono-tabular text-[10px] text-[#8E96AA]">
               <span>RMS {telemetry.rmsDbfs.toFixed(1)} dBFS</span>
@@ -605,11 +1002,11 @@ export const StudioRecordView: React.FC = () => {
             <button
               type="button"
               data-testid="calibrate-room-button"
-              disabled={isCalibrating}
+              disabled={isCalibrating || isRecording}
               onClick={() => void handleRunCalibration()}
-              className="rounded border border-[#2A2F3D] bg-[#212530] px-2 py-0.5 text-[10px] font-sans font-medium text-[#FCFBF7] hover:border-[#E5A93C]/50 cursor-pointer"
+              className="rounded border border-[#2A2F3D] bg-[#212530] px-2 py-0.5 text-[10px] font-sans font-medium text-[#FCFBF7] hover:border-[#E5A93C]/50 cursor-pointer disabled:opacity-40"
             >
-              {isCalibrating ? 'Sampling…' : 'Calibrate'}
+              {isCalibrating ? 'Listening…' : 'Calibrate'}
             </button>
           </div>
           {calibrationNote && (
@@ -620,56 +1017,128 @@ export const StudioRecordView: React.FC = () => {
           )}
         </div>
 
-        {/* Drag-and-Drop Audio File Import */}
-        <div
-          data-testid="audio-dropzone"
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDraggingFile(true);
-          }}
-          onDragLeave={() => setIsDraggingFile(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDraggingFile(false);
-            const file = e.dataTransfer.files?.[0];
-            if (file) void handleAudioImport(file);
-          }}
-          className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition-colors ${
-            isDraggingFile
-              ? 'border-[#E5A93C] bg-[#E5A93C]/10'
-              : 'border-[#2A2F3D] bg-[#14171E] hover:border-[#3E465B]'
-          }`}
-        >
-          <Upload className="h-6 w-6 text-[#E5A93C]" />
-          <p className="mt-2 text-xs font-semibold text-[#FCFBF7]">
-            Drop Acoustic Piano Recording
-          </p>
-          <p className="mt-1 text-[11px] text-[#8E96AA]">
-            WAV · FLAC · MP3 · M4A · OGG → 48 kHz lossless Layer 0
-          </p>
-          {importedFileName && (
-            <div className="mt-2 rounded bg-[#3DB8A8]/15 px-2.5 py-0.5 font-mono-tabular text-[11px] text-[#3DB8A8]">
-              Staged: {importedFileName}
-            </div>
-          )}
-          <input
-            ref={fileInputRef}
-            data-testid="audio-file-input"
-            type="file"
-            accept=".wav,.flac,.mp3,.m4a,.ogg,audio/*"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void handleAudioImport(f);
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="mt-3 rounded-md border border-[#2A2F3D] bg-[#212530] px-3 py-1.5 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] cursor-pointer"
+        {/* Stage 1 AMT Engine Status + Drag-and-Drop Audio File Import */}
+        <div className="flex flex-col gap-3">
+          {/* Active AMT Engine Selector & Weights Status */}
+          <div
+            className="rounded-xl border border-[#2A2F3D] bg-[#171A21] p-3.5 space-y-2"
+            data-testid="amt-engine-card"
           >
-            Choose Audio File…
-          </button>
+            <div className="flex items-center justify-between text-xs font-semibold text-[#FCFBF7]">
+              <span className="flex items-center gap-1.5">
+                <Cpu className="h-3.5 w-3.5 text-[#3DB8A8]" />
+                AMT Transcription Engine
+              </span>
+              {activeProviderSummary && (
+                <span
+                  data-testid="amt-engine-status-badge"
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                    activeProviderSummary.available
+                      ? 'bg-[#3DB8A8]/18 text-[#3DB8A8]'
+                      : 'bg-[#F0A84B]/20 text-[#F0A84B]'
+                  }`}
+                >
+                  {activeProviderSummary.available ? 'Ready' : 'Weights Needed'}
+                </span>
+              )}
+            </div>
+
+            <select
+              aria-label="Active AMT Engine"
+              data-testid="studio-amt-select"
+              value={selectedProviderId}
+              onChange={(e) => setSelectedProviderId(e.target.value)}
+              className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+            >
+              <option value="auto" className="bg-[#171A21]">
+                Auto — Best Local ({activeProviderSummary?.displayName ?? 'Transkun V2 / Fallback'})
+              </option>
+              {mlProviders.map((p) => (
+                <option key={p.id} value={p.id} className="bg-[#171A21]">
+                  {p.displayName} {p.available ? '✓' : '(download needed)'}
+                </option>
+              ))}
+            </select>
+
+            {!activeProviderSummary?.available && missingArtifacts.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                <span className="text-[10px] text-[#8E96AA]">
+                  {missingArtifacts[0].filename} not cached
+                </span>
+                <button
+                  type="button"
+                  disabled={downloadingArtifactId !== null}
+                  onClick={() => void handleDownloadWeight(missingArtifacts[0].artifactId)}
+                  className="flex items-center gap-1 rounded border border-[#E5A93C]/50 bg-[#E5A93C]/12 px-2 py-0.5 text-[10px] font-medium text-[#E5A93C] hover:bg-[#E5A93C]/22 cursor-pointer"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>
+                    {downloadingArtifactId ? 'Downloading…' : 'Download Weights'}
+                  </span>
+                </button>
+              </div>
+            )}
+            {activeProviderSummary?.available && (
+              <div className="flex items-center justify-between text-[10px] text-[#8E96AA]">
+                <span>Local CPU AVX-512 · 100% offline neural AMT</span>
+                <span className="font-mono-tabular text-[#3DB8A8]">
+                  {mlProviders.filter((p) => p.available).length} engines ready
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Drag-and-Drop Audio File Import */}
+          <div
+            data-testid="audio-dropzone"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDraggingFile(true);
+            }}
+            onDragLeave={() => setIsDraggingFile(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDraggingFile(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file) void handleAudioImport(file);
+            }}
+            className={`flex flex-1 flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-3.5 text-center transition-colors ${
+              isDraggingFile
+                ? 'border-[#E5A93C] bg-[#E5A93C]/10'
+                : 'border-[#2A2F3D] bg-[#14171E] hover:border-[#3E465B]'
+            }`}
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#FCFBF7]">
+              <Upload className="h-4 w-4 text-[#E5A93C]" />
+              <span>Or Import Piano Recording</span>
+            </div>
+            <p className="mt-0.5 text-[10px] text-[#8E96AA]">
+              WAV · FLAC · MP3 · M4A · OGG → 48 kHz Layer 0
+            </p>
+            {importedFileName && (
+              <div className="mt-1.5 rounded bg-[#3DB8A8]/15 px-2 py-0.5 font-mono-tabular text-[10px] text-[#3DB8A8]">
+                Staged: {importedFileName}
+              </div>
+            )}
+            <input
+              ref={fileInputRef}
+              data-testid="audio-file-input"
+              type="file"
+              accept=".wav,.flac,.mp3,.m4a,.ogg,audio/*"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleAudioImport(f);
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="mt-2 rounded-md border border-[#2A2F3D] bg-[#212530] px-3 py-1 text-[11px] font-medium text-[#FCFBF7] hover:bg-[#2B3040] cursor-pointer"
+            >
+              Choose Audio File…
+            </button>
+          </div>
         </div>
       </div>
 
@@ -680,17 +1149,26 @@ export const StudioRecordView: React.FC = () => {
             <Activity className="h-4 w-4 text-[#E5A93C]" />
             <span>Live 88-Key CQT Pitch Activity & Waveform HUD (~30 fps)</span>
           </div>
-          <span className="flex items-center gap-1.5 rounded-full border border-[#2A2F3D] bg-[#101217] px-3 py-1 font-mono-tabular text-[11px] text-[#8E96AA]">
+          <span
+            data-testid="live-hud-status"
+            className="flex items-center gap-1.5 rounded-full border border-[#2A2F3D] bg-[#101217] px-3 py-1 font-mono-tabular text-[11px] text-[#8E96AA]"
+          >
             <span
               className={`h-2 w-2 rounded-full ${
-                isRecording ? 'bg-[#E05263] animate-pulse' : 'bg-[#3DB8A8]'
+                isRecording
+                  ? 'bg-[#E05263] animate-pulse'
+                  : isMonitoringLive && wsConnected
+                    ? 'bg-[#3DB8A8]'
+                    : 'bg-[#E5A93C]'
               }`}
             />
             {isRecording
               ? `RECORDING · ${elapsedSec.toFixed(1)}s`
-              : backendConnected
-                ? 'PipeWire Ready'
-                : 'Studio Preview Ready'}
+              : isMonitoringLive && wsConnected
+                ? `LIVE INPUT MONITOR · ${telemetryCount} frames`
+                : backendConnected
+                  ? 'Audio Engine Ready'
+                  : 'Offline Studio Preview'}
           </span>
         </div>
 
@@ -701,7 +1179,7 @@ export const StudioRecordView: React.FC = () => {
             <div
               key={i}
               className="flex-1 rounded-full bg-gradient-to-t from-[#3DB8A8]/70 to-[#E5A93C]"
-              style={{ height: `${Math.max(8, Math.round(v * 92))}%` }}
+              style={{ height: `${Math.max(6, Math.round(v * 94))}%` }}
             />
           ))}
         </div>
@@ -710,7 +1188,7 @@ export const StudioRecordView: React.FC = () => {
         <div className="flex h-20 items-end gap-[1px] rounded-lg border border-[#2A2F3D] bg-[#0B0D11] p-2">
           {telemetry.pitchActivity.map((energy, i) => {
             const isBlack = KEY_88_IS_BLACK[i];
-            const active = energy > 0.2;
+            const active = energy > 0.08;
             const isRh = 21 + i >= 60;
             return (
               <div

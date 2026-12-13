@@ -1,4 +1,5 @@
 import type {
+  AudioTake,
   BeatAnchor,
   CopilotSettings,
   CopilotSuggestion,
@@ -15,12 +16,12 @@ import type {
  * (and omitted cleanly when running as a local-first web app in Chromium).
  */
 export interface RubatoPlatformBridge {
-  isDesktop?: boolean;
-  getApiBaseUrl?: () => string;
+  isDesktop?: boolean | (() => boolean);
+  getApiBaseUrl?: () => string | null;
   getAuthToken?: () => string | null | undefined;
-  printToPdf?: (options?: Record<string, unknown>) => Promise<Uint8Array | null>;
-  openFileDialog?: (filters?: Array<{ name: string; extensions: string[] }>) => Promise<string | null>;
-  saveFileDialog?: (defaultName?: string) => Promise<string | null>;
+  printToPdf?: (options?: Record<string, unknown>) => Promise<unknown>;
+  openFileDialog?: (opts?: Record<string, unknown>) => Promise<string | null>;
+  saveFileDialog?: (opts?: Record<string, unknown>) => Promise<string | null>;
 }
 
 declare global {
@@ -54,6 +55,14 @@ export function buildApiUrl(path: string): string {
   return `${base}${normalized}`;
 }
 
+export function buildAuthenticatedUrl(path: string): string {
+  const url = buildApiUrl(path);
+  const token = getAuthToken();
+  if (!token) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
+}
+
 export function buildAuthHeaders(extra?: HeadersInit): Headers {
   const headers = new Headers(extra);
   const token = getAuthToken();
@@ -80,6 +89,21 @@ export function buildWebSocketUrl(path: string): string {
   return `ws://127.0.0.1:8765${normalized}${qs}`;
 }
 
+async function extractErrorDetail(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    try {
+      const parsed = JSON.parse(text) as { detail?: string };
+      if (parsed.detail) return parsed.detail;
+    } catch {
+      // Plain text error body
+    }
+    return text || res.statusText;
+  } catch {
+    return res.statusText;
+  }
+}
+
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = buildAuthHeaders(init.headers);
   return fetch(buildApiUrl(path), {
@@ -98,8 +122,8 @@ export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<
   }
   const res = await fetch(buildApiUrl(path), { ...init, headers });
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`API ${res.status} ${path}: ${detail}`);
+    const detail = await extractErrorDetail(res);
+    throw new Error(`${detail} (HTTP ${res.status})`);
   }
   return (await res.json()) as T;
 }
@@ -107,14 +131,14 @@ export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<
 export async function apiBlob(path: string, init: RequestInit = {}): Promise<Blob> {
   const res = await apiFetch(path, init);
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`API ${res.status} ${path}: ${detail}`);
+    const detail = await extractErrorDetail(res);
+    throw new Error(`${detail} (HTTP ${res.status})`);
   }
   return res.blob();
 }
 
 // ---------------------------------------------------------------------------
-// Typed Rubato Backend API Calls
+// Projects CRUD & Re-Quantization
 // ---------------------------------------------------------------------------
 
 export async function fetchHealth(): Promise<boolean> {
@@ -177,6 +201,275 @@ export async function requantizeProjectApi(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Stage 0 Audio Devices, Live Input Monitor, Recording, Calibration & Streaming
+// ---------------------------------------------------------------------------
+
+export interface NormalizedAudioDevice {
+  deviceId: number;
+  name: string;
+  hostApi: string;
+  maxInputChannels: number;
+  defaultSampleRate: number;
+  isDefaultInput: boolean;
+  isVirtual: boolean;
+}
+
+export interface AudioDeviceListResult {
+  devices: NormalizedAudioDevice[];
+  defaultInputDeviceId: number | null;
+  backendAvailable: boolean;
+  warning: string | null;
+}
+
+export async function listAudioDevicesApi(): Promise<AudioDeviceListResult> {
+  const raw = await apiJson<Record<string, unknown>>('/api/audio/devices?include_fallback=true');
+  const rawDevices = Array.isArray(raw.devices) ? (raw.devices as Record<string, unknown>[]) : [];
+  const devices: NormalizedAudioDevice[] = rawDevices.map((d, idx) => ({
+    deviceId: Number(d.device_id ?? d.deviceId ?? d.index ?? idx),
+    name: String(d.name ?? `Input Device ${idx}`),
+    hostApi: String(d.host_api ?? d.hostApi ?? 'system'),
+    maxInputChannels: Number(d.max_input_channels ?? d.maxInputChannels ?? 1),
+    defaultSampleRate: Number(d.default_sample_rate ?? d.defaultSampleRate ?? 48000),
+    isDefaultInput: Boolean(d.is_default_input ?? d.isDefaultInput ?? d.isDefault ?? false),
+    isVirtual: Boolean(d.is_virtual ?? d.isVirtual ?? false),
+  }));
+  const defaultIdRaw = raw.default_input_device_id ?? raw.defaultInputDeviceId;
+  return {
+    devices,
+    defaultInputDeviceId:
+      typeof defaultIdRaw === 'number'
+        ? defaultIdRaw
+        : (devices.find((d) => d.isDefaultInput)?.deviceId ?? devices[0]?.deviceId ?? null),
+    backendAvailable: Boolean(raw.backend_available ?? raw.backendAvailable ?? devices.length > 0),
+    warning: typeof raw.warning === 'string' ? raw.warning : null,
+  };
+}
+
+export async function startAudioMonitorApi(options: {
+  deviceId?: number | null;
+  simulated?: boolean;
+} = {}): Promise<Record<string, unknown>> {
+  return apiJson('/api/audio/monitor/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      deviceId: options.deviceId ?? null,
+      simulated: Boolean(options.simulated),
+    }),
+  });
+}
+
+export async function stopAudioMonitorApi(): Promise<Record<string, unknown>> {
+  return apiJson('/api/audio/monitor/stop', {
+    method: 'POST',
+  });
+}
+
+export async function startRecordingApi(options: {
+  projectId?: string | null;
+  deviceId?: number | null;
+  simulated?: boolean;
+}): Promise<Record<string, unknown>> {
+  return apiJson('/api/audio/recorder/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      projectId: options.projectId ?? null,
+      deviceId: options.deviceId ?? null,
+      simulated: Boolean(options.simulated),
+    }),
+  });
+}
+
+export interface StopRecordingResponse {
+  recording?: Record<string, unknown>;
+  audioTake?: AudioTake;
+  projectId?: string | null;
+  takeId?: string | null;
+  flacPath?: string | null;
+  peaksPath?: string | null;
+  audioUrl?: string | null;
+  peaksUrl?: string | null;
+}
+
+export async function stopRecordingApi(): Promise<StopRecordingResponse> {
+  return apiJson<StopRecordingResponse>('/api/audio/recorder/stop', {
+    method: 'POST',
+  });
+}
+
+export interface LiveCalibrationResult {
+  noiseFloorDbfs: number;
+  estimatedSnrDb: number | null;
+  estimatedRt60Sec: number | null;
+  peakDbfs: number;
+  clippingSampleCount: number;
+  detectedA4Hz: number | null;
+  centsOffsetFrom440: number | null;
+  readiness: string;
+  recommendation: string;
+}
+
+export async function calibrateLiveMicApi(options: {
+  deviceId?: number | null;
+  durationSec?: number;
+  simulated?: boolean;
+} = {}): Promise<LiveCalibrationResult> {
+  const raw = await apiJson<Record<string, unknown>>('/api/audio/calibrate/live', {
+    method: 'POST',
+    body: JSON.stringify({
+      deviceId: options.deviceId ?? null,
+      durationSec: options.durationSec ?? 2.0,
+      simulated: Boolean(options.simulated),
+    }),
+  });
+
+  const tuning = (raw.tuning ?? raw.tuningAnalysis ?? {}) as Record<string, unknown>;
+  const noiseFloor = Number(raw.noiseFloorDbfs ?? raw.noise_floor_dbfs ?? -60);
+  const snrRaw = raw.estimatedSnrDb ?? raw.estimated_snr_db;
+  const rt60Raw = raw.estimatedRt60Sec ?? raw.estimated_rt60_sec;
+  const rt60 = typeof rt60Raw === 'number' ? rt60Raw : null;
+  const peak = Number(raw.peakDbfs ?? raw.peak_dbfs ?? -18);
+  const clipped = Number(raw.clippingSampleCount ?? raw.clipping_sample_count ?? 0);
+  const a4Raw = raw.detectedA4Hz ?? raw.detected_a4_hz ?? tuning.detectedA4Hz ?? tuning.detected_a4_hz;
+  const centsRaw =
+    raw.centsOffset ??
+    raw.centsOffsetFrom440 ??
+    raw.cents_offset_from_440 ??
+    tuning.centsOffsetFrom440 ??
+    tuning.cents_offset_from_440;
+  const recs = raw.recommendations;
+  const advice = Array.isArray(recs) && recs.length > 0
+    ? recs.map(String).join(' ')
+    : typeof raw.recommendation === 'string'
+      ? raw.recommendation
+      : `Floor ${noiseFloor.toFixed(1)} dBFS${rt60 ? ` · RT60 ${rt60.toFixed(2)}s` : ''}`;
+
+  return {
+    noiseFloorDbfs: noiseFloor,
+    estimatedSnrDb: typeof snrRaw === 'number' ? snrRaw : null,
+    estimatedRt60Sec: rt60,
+    peakDbfs: peak,
+    clippingSampleCount: clipped,
+    detectedA4Hz: typeof a4Raw === 'number' ? a4Raw : null,
+    centsOffsetFrom440: typeof centsRaw === 'number' ? centsRaw : null,
+    readiness: typeof raw.readiness === 'string' ? raw.readiness : 'ready',
+    recommendation: advice,
+  };
+}
+
+export function buildProjectAudioUrl(projectId: string, takeId: string): string {
+  return buildAuthenticatedUrl(
+    `/api/projects/${encodeURIComponent(projectId)}/audio/${encodeURIComponent(takeId)}`,
+  );
+}
+
+export async function fetchProjectPeaksApi(
+  projectId: string,
+  takeId: string,
+  targetBins = 900,
+): Promise<Float32Array | null> {
+  try {
+    const raw = await apiJson<Record<string, unknown>>(
+      `/api/projects/${encodeURIComponent(projectId)}/peaks/${encodeURIComponent(takeId)}?target_bins=${targetBins}`,
+    );
+    const maxs = Array.isArray(raw.maxs) ? (raw.maxs as number[]) : null;
+    const mins = Array.isArray(raw.mins) ? (raw.mins as number[]) : null;
+    const directPeaks = Array.isArray(raw.peaks) ? (raw.peaks as number[]) : null;
+
+    if (maxs && maxs.length > 0) {
+      const out = new Float32Array(maxs.length);
+      for (let i = 0; i < maxs.length; i++) {
+        const hi = Math.abs(maxs[i] ?? 0);
+        const lo = mins ? Math.abs(mins[i] ?? 0) : 0;
+        out[i] = Math.min(1, Math.max(hi, lo));
+      }
+      return out;
+    }
+    if (directPeaks && directPeaks.length > 0) {
+      return Float32Array.from(directPeaks);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1 AMT Providers, Weights & Transcribe-and-Engrave
+// ---------------------------------------------------------------------------
+
+export interface MlProviderSummary {
+  id: string;
+  displayName: string;
+  version: string;
+  available: boolean;
+  weightsCached: boolean;
+  statusReason: string | null;
+  isRemote: boolean;
+  commercialClean: boolean;
+}
+
+export interface MlWeightArtifact {
+  artifactId: string;
+  providerId: string;
+  filename: string;
+  cached: boolean;
+  sizeBytes: number | null;
+  description: string | null;
+}
+
+export async function listMlProvidersApi(): Promise<{
+  providers: MlProviderSummary[];
+  onnxExecutionProviders: string[];
+}> {
+  const raw = await apiJson<Record<string, unknown>>('/api/ml/providers');
+  const list = Array.isArray(raw.providers) ? (raw.providers as Record<string, unknown>[]) : [];
+  return {
+    providers: list.map((p) => ({
+      id: String(p.id ?? ''),
+      displayName: String(p.display_name ?? p.displayName ?? p.id ?? ''),
+      version: String(p.version ?? ''),
+      available: Boolean(p.available),
+      weightsCached: Boolean(p.weights_cached ?? p.weightsCached),
+      statusReason: typeof (p.status_reason ?? p.statusReason) === 'string'
+        ? String(p.status_reason ?? p.statusReason)
+        : null,
+      isRemote: Boolean(p.is_remote ?? p.isRemote),
+      commercialClean: Boolean(p.commercial_clean ?? p.commercialClean),
+    })),
+    onnxExecutionProviders: Array.isArray(raw.onnxExecutionProviders)
+      ? (raw.onnxExecutionProviders as string[])
+      : [],
+  };
+}
+
+export async function listMlWeightsApi(): Promise<{
+  cacheDir: string;
+  artifacts: MlWeightArtifact[];
+}> {
+  const raw = await apiJson<Record<string, unknown>>('/api/ml/weights');
+  const list = Array.isArray(raw.artifacts) ? (raw.artifacts as Record<string, unknown>[]) : [];
+  return {
+    cacheDir: String(raw.cacheDir ?? ''),
+    artifacts: list.map((a) => ({
+      artifactId: String(a.artifact_id ?? a.artifactId ?? a.id ?? ''),
+      providerId: String(a.provider_id ?? a.providerId ?? ''),
+      filename: String(a.filename ?? ''),
+      cached: Boolean(a.cached ?? a.exists ?? a.installed),
+      sizeBytes: typeof (a.size_bytes ?? a.sizeBytes) === 'number'
+        ? Number(a.size_bytes ?? a.sizeBytes)
+        : null,
+      description: typeof a.description === 'string' ? a.description : null,
+    })),
+  };
+}
+
+export async function downloadMlWeightApi(artifactId: string): Promise<Record<string, unknown>> {
+  return apiJson(`/api/ml/weights/${encodeURIComponent(artifactId)}/download`, {
+    method: 'POST',
+  });
+}
+
 export interface TranscribeAndEngraveResponse {
   project: ProjectBundle;
   metrics: {
@@ -195,7 +488,9 @@ export async function transcribeAndEngraveApi(
   projectId: string,
   options: {
     file?: File | null;
-    providerId?: string;
+    takeId?: string | null;
+    audioPath?: string | null;
+    providerId?: string | null;
     allowFallback?: boolean;
   } = {},
 ): Promise<TranscribeAndEngraveResponse> {
@@ -203,7 +498,15 @@ export async function transcribeAndEngraveApi(
   if (options.file) {
     form.append('file', options.file);
   }
-  form.append('provider_id', options.providerId ?? 'local_transkun_v2');
+  if (options.takeId) {
+    form.append('take_id', options.takeId);
+  }
+  if (options.audioPath) {
+    form.append('audio_path', options.audioPath);
+  }
+  if (options.providerId && options.providerId !== 'auto') {
+    form.append('provider_id', options.providerId);
+  }
   form.append('allow_fallback', String(options.allowFallback ?? true));
 
   return apiJson<TranscribeAndEngraveResponse>(
@@ -242,6 +545,10 @@ export async function importAudioFileApi(file: File): Promise<ImportedAudioRespo
     body: form,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3 Optional Copilot
+// ---------------------------------------------------------------------------
 
 export async function updateCopilotConfigApi(
   settings: CopilotSettings,
