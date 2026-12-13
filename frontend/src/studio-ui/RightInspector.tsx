@@ -123,6 +123,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const isRequantizing = useStudioStore((s) => s.isRequantizing);
 
   const copilotSettings = useStudioStore((s) => s.copilotSettings);
+  const copilotPreservePlayedPitches = useStudioStore((s) => s.copilotPreservePlayedPitches);
+  const setCopilotPreservePlayedPitches = useStudioStore((s) => s.setCopilotPreservePlayedPitches);
   const copilotError = useStudioStore((s) => s.copilotError);
   const clearCopilotError = useStudioStore((s) => s.clearCopilotError);
   const copilotSuggestions = useStudioStore((s) => s.copilotSuggestions);
@@ -1410,6 +1412,31 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </span>
               </button>
             </div>
+
+            {/* Preserve Played Pitches Guard (ON by default) */}
+            <label className="flex items-start justify-between gap-2.5 rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 cursor-pointer hover:border-[#3E465B]">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#FCFBF7]">
+                  <span>Preserve Played Pitches</span>
+                  {copilotPreservePlayedPitches && (
+                    <span className="rounded bg-[#3DB8A8]/18 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-[#3DB8A8]">
+                      Locked
+                    </span>
+                  )}
+                </div>
+                <p className="text-[10px] leading-relaxed text-[#8E96AA]">
+                  Keeps every played piano key untouched; allows enharmonic respelling, chords,
+                  dynamics, slurs, hand splits &amp; mid-song key/meter.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                data-testid="copilot-preserve-pitches-toggle"
+                checked={copilotPreservePlayedPitches}
+                onChange={(e) => setCopilotPreservePlayedPitches(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#E5A93C] cursor-pointer"
+              />
+            </label>
 
             {copilotError && (
               <div

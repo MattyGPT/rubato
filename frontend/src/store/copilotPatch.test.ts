@@ -1,0 +1,303 @@
+import { describe, expect, it } from 'vitest';
+import type { CopilotSuggestion, ProjectCommand } from '@rubato/schema';
+import { getAuthToken } from '@/data/apiClient';
+import { getBundledNocturneBundle } from '@/data/nocturneFixture';
+import { compileScoreToMei } from '@/score-engine/meiCompiler';
+import { findNoteInBundle } from './commands';
+import { spelledPitchToMidi } from './linkageIndex';
+import { useStudioStore } from './useStudioStore';
+
+function makeCommand(
+  commandType: string,
+  payload: Record<string, unknown>,
+  description = commandType,
+): ProjectCommand {
+  return {
+    commandId: `cmd_test_${Math.random().toString(36).slice(2, 7)}`,
+    commandType: commandType as ProjectCommand['commandType'],
+    timestampIso: '2026-12-13T00:00:00Z',
+    description,
+    payload,
+    inversePayload: {},
+    source: 'copilot',
+  };
+}
+
+describe('Wave 5 Copilot Patch Application, MEI Compilation & Lossless Undo', () => {
+  it('applies EVERY Copilot Accept op cleanly in one reversible command, compiles valid MEI 5.1, and reverts 100% on undo()', () => {
+    const initialBundle = getBundledNocturneBundle();
+    useStudioStore.getState().replaceActiveProject(initialBundle);
+
+    const beforeScoreJson = JSON.stringify(useStudioStore.getState().activeProject.score);
+    const beforeMusicalityJson = JSON.stringify(useStudioStore.getState().activeProject.musicality);
+    const beforePinnedJson = JSON.stringify(useStudioStore.getState().activeProject.pinnedOverrides);
+
+    // Inspect target notes before patch
+    const note1 = findNoteInBundle(initialBundle, 'n_0001')!;
+    const note2 = findNoteInBundle(initialBundle, 'n_0002')!; // Ab4 -> enharmonic G#4
+    const note3 = findNoteInBundle(initialBundle, 'n_0003')!;
+    expect(note1.note.staff).toBe(1);
+    const note2OrigMidi = spelledPitchToMidi(note2.note.pitch);
+
+    const suggestion: CopilotSuggestion = {
+      suggestionId: 'sug_wave5_all_ops',
+      scope: 'expression',
+      title: 'Full Wave 5 musicality & engraving polish',
+      rationale: 'Applies metadata, chords, dynamics, articulations, slurs, spanners, hand split, enharmonic respell, pitch edit, and mid-song key/meter.',
+      startMeasure: 1,
+      endMeasure: 4,
+      status: 'pending',
+      commands: [
+        // 1. update_metadata
+        makeCommand('update_metadata', {
+          title: 'Nocturne in C Minor (Polished)',
+          subtitle: 'Rubato Concert Edition',
+          tempoText: 'Andante espressivo (♩ = 66)',
+        }),
+        // 2. apply_copilot_patch: set_tempo_text (mid-song Bar 4)
+        makeCommand('apply_copilot_patch', {
+          op: 'set_tempo_text',
+          measureNumber: 4,
+          text: 'Poco più mosso (♩ = 76)',
+          bpm: 76,
+        }),
+        // 3. apply_copilot_patch: set_character_direction
+        makeCommand('apply_copilot_patch', {
+          op: 'set_character_direction',
+          measureNumber: 2,
+          onsetTick: 0,
+          text: 'dolce e cantabile',
+          staff: 1,
+          placement: 'above',
+        }),
+        // 4. apply_copilot_patch: set_chord_symbol & refine_chord_symbol
+        makeCommand('apply_copilot_patch', {
+          op: 'set_chord_symbol',
+          measureNumber: 2,
+          onsetTick: 0,
+          symbol: 'Fm9',
+        }),
+        makeCommand('apply_copilot_patch', {
+          op: 'refine_chord_symbol',
+          measureNumber: 2,
+          onsetTick: 0,
+          symbol: 'Fm11',
+        }),
+        // 5. apply_copilot_patch: add_dynamic
+        makeCommand('apply_copilot_patch', {
+          op: 'add_dynamic',
+          measureNumber: 2,
+          onsetTick: 960,
+          marking: 'mp',
+          staff: 1,
+          placement: 'between',
+        }),
+        // 6. apply_copilot_patch: add_articulation
+        makeCommand('apply_copilot_patch', {
+          op: 'add_articulation',
+          noteId: 'n_0001',
+          articulation: 'tenuto',
+        }),
+        // 7. apply_copilot_patch: add_slur
+        makeCommand('apply_copilot_patch', {
+          op: 'add_slur',
+          startNoteId: 'n_0001',
+          endNoteId: 'n_0003',
+          curvedir: 'above',
+        }),
+        // 8. add_spanner: slur, hairpin, pedal, octave_shift
+        makeCommand('add_spanner', {
+          kind: 'slur',
+          startMeasure: 2,
+          startTick: 0,
+          endMeasure: 2,
+          endTick: 1920,
+          staff: 1,
+        }),
+        makeCommand('add_spanner', {
+          kind: 'hairpin',
+          hairpinForm: 'cres',
+          startMeasure: 1,
+          startTick: 960,
+          endMeasure: 2,
+          endTick: 960,
+          staff: 1,
+        }),
+        makeCommand('add_spanner', {
+          kind: 'pedal',
+          pedalStyle: 'line',
+          startMeasure: 2,
+          startTick: 0,
+          endMeasure: 2,
+          endTick: 2880,
+          staff: 2,
+        }),
+        makeCommand('add_spanner', {
+          kind: 'octave_shift',
+          octaveDis: 8,
+          octaveDisPlace: 'above',
+          startMeasure: 3,
+          startTick: 0,
+          endMeasure: 3,
+          endTick: 1920,
+          staff: 1,
+        }),
+        // 9. move_note_staff (RH -> LH)
+        makeCommand('move_note_staff', {
+          noteId: 'n_0001',
+          staff: 2,
+        }),
+        // 10. modify_note_pitch (enharmonic respell Ab4 -> G#4 preserving MIDI pitch)
+        makeCommand('modify_note_pitch', {
+          noteId: 'n_0002',
+          pitch: { step: 'G', alter: 1, octave: 4 },
+        }),
+        // 11. modify_note_pitch (explicit pitch update when user opts out of preserve_played_pitches)
+        makeCommand('modify_note_pitch', {
+          noteId: 'n_0003',
+          pitch: { step: 'A', alter: 0, octave: note3.note.pitch.octave },
+        }),
+        // 12. set_measure_key_signature (mid-song Bar 2 -> D Major, 2 sharps)
+        makeCommand('set_measure_key_signature', {
+          measureNumber: 2,
+          fifths: 2,
+          mode: 'major',
+        }),
+        // 13. set_measure_time_signature (mid-song Bar 3 -> 7/8)
+        makeCommand('set_measure_time_signature', {
+          measureNumber: 3,
+          numerator: 7,
+          denominator: 8,
+        }),
+      ],
+    };
+
+    useStudioStore.setState({ copilotSuggestions: [suggestion] });
+    useStudioStore.getState().acceptCopilotSuggestion('sug_wave5_all_ops');
+
+    const after = useStudioStore.getState().activeProject;
+    expect(
+      useStudioStore
+        .getState()
+        .copilotSuggestions.find((s) => s.suggestionId === 'sug_wave5_all_ops')?.status,
+    ).toBe('accepted');
+
+    // Verify metadata
+    expect(after.score.metadata.title).toBe('Nocturne in C Minor (Polished)');
+    expect(after.score.metadata.subtitle).toBe('Rubato Concert Edition');
+    expect(after.score.metadata.tempoText).toBe('Andante espressivo (♩ = 66)');
+
+    // Verify mid-song tempo & character direction
+    const bar4Tempo = after.score.measures[3].directions.find((d) => d.kind === 'tempo');
+    expect(bar4Tempo?.text).toBe('Poco più mosso (♩ = 76)');
+    expect(bar4Tempo?.bpm).toBe(76);
+    expect(
+      after.score.measures[1].directions.some(
+        (d) => d.kind === 'expression' && d.text === 'dolce e cantabile',
+      ),
+    ).toBe(true);
+
+    // Verify chord symbol refined Fm9 -> Fm11
+    expect(after.score.measures[1].chordSymbols.some((c) => c.text === 'Fm11')).toBe(true);
+    expect(after.score.measures[1].chordSymbols.some((c) => c.text === 'Fm9')).toBe(false);
+
+    // Verify dynamic mp at bar 2 tick 960
+    expect(
+      after.score.measures[1].dynamics.some((d) => d.marking === 'mp' && d.onsetTick === 960),
+    ).toBe(true);
+
+    // Verify articulation & move_note_staff on n_0001
+    const n1After = findNoteInBundle(after, 'n_0001')!;
+    expect(n1After.note.articulations).toContain('tenuto');
+    expect(n1After.note.staff).toBe(2);
+
+    // Verify enharmonic respell on n_0002 preserved exact MIDI pitch
+    const n2After = findNoteInBundle(after, 'n_0002')!;
+    expect(n2After.note.pitch).toEqual({ step: 'G', alter: 1, octave: 4 });
+    expect(spelledPitchToMidi(n2After.note.pitch)).toBe(note2OrigMidi);
+
+    // Verify pitch update on n_0003
+    const n3After = findNoteInBundle(after, 'n_0003')!;
+    expect(n3After.note.pitch.step).toBe('A');
+    expect(n3After.note.pitch.alter).toBe(0);
+
+    // Verify spanners added (add_slur + 4 add_spanner ops)
+    expect(after.score.spanners.length).toBeGreaterThanOrEqual(
+      initialBundle.score.spanners.length + 5,
+    );
+    expect(
+      after.score.spanners.some(
+        (sp) => sp.kind === 'slur' && sp.startNoteId === 'n_0001' && sp.endNoteId === 'n_0003',
+      ),
+    ).toBe(true);
+    expect(
+      after.score.spanners.some(
+        (sp) => sp.kind === 'hairpin' && sp.hairpinForm === 'cres' && sp.startMeasure === 1,
+      ),
+    ).toBe(true);
+    expect(
+      after.score.spanners.some((sp) => sp.kind === 'pedal' && sp.startMeasure === 2),
+    ).toBe(true);
+    expect(
+      after.score.spanners.some(
+        (sp) => sp.kind === 'octave_shift' && sp.octaveDis === 8 && sp.startMeasure === 3,
+      ),
+    ).toBe(true);
+
+    // Verify mid-song Key (Bar 2 -> D Major) & Time Signature (Bar 3 -> 7/8)
+    expect(after.score.measures[1].keySignature).toEqual({ fifths: 2, mode: 'major' });
+    expect(after.score.measures[2].timeSignature).toEqual({ numerator: 7, denominator: 8 });
+    expect(after.score.measures[2].durationTicks).toBe(3360);
+
+    // Verify ScoreDocument compiles to valid MEI 5.1 XML with all newly applied engravings
+    const mei = compileScoreToMei(after.score).meiXml;
+    expect(mei).toContain('meiversion="5.1"');
+    expect(mei).toContain('Nocturne in C Minor (Polished)');
+    expect(mei).toContain('Fm11');
+    expect(mei).toContain('<dynam ');
+    expect(mei).toContain('>mp</dynam>');
+    expect(mei).toContain('<artic artic="ten"/>');
+    expect(mei).toContain('startid="#n_0001" endid="#n_0003"');
+    expect(mei).toContain('<hairpin ');
+    expect(mei).toContain('<pedal ');
+    expect(mei).toContain('<octave ');
+    expect(mei).toContain('dolce e cantabile');
+    expect(mei).toContain('key.sig="2s" key.mode="major"');
+    expect(mei).toContain('meter.count="7" meter.unit="8"');
+
+    // Verify ONE undo() reverts ScoreDocument, Musicality, AND PinnedOverrides 100% cleanly!
+    useStudioStore.getState().undo();
+    const reverted = useStudioStore.getState().activeProject;
+    expect(JSON.stringify(reverted.score)).toBe(beforeScoreJson);
+    expect(JSON.stringify(reverted.musicality)).toBe(beforeMusicalityJson);
+    expect(JSON.stringify(reverted.pinnedOverrides)).toBe(beforePinnedJson);
+  });
+
+  it('defaults copilotPreservePlayedPitches to true and reads window.__RUBATO_TOKEN__ in standalone app mode', () => {
+    expect(useStudioStore.getState().copilotPreservePlayedPitches).toBe(true);
+    useStudioStore.getState().setCopilotPreservePlayedPitches(false);
+    expect(useStudioStore.getState().copilotPreservePlayedPitches).toBe(false);
+    useStudioStore.getState().setCopilotPreservePlayedPitches(true);
+    expect(useStudioStore.getState().copilotPreservePlayedPitches).toBe(true);
+
+    // Verify standalone app injected token resolution in apiClient.getAuthToken()
+    const g = globalThis as unknown as { window?: { __RUBATO_TOKEN__?: string } };
+    const hadWindow = 'window' in g;
+    const prevWindow = g.window;
+    const prevToken = prevWindow?.__RUBATO_TOKEN__;
+    try {
+      if (!g.window) {
+        g.window = {};
+      }
+      g.window.__RUBATO_TOKEN__ = 'standalone_ephemeral_token_wave5';
+      expect(getAuthToken()).toBe('standalone_ephemeral_token_wave5');
+    } finally {
+      if (!hadWindow) {
+        delete g.window;
+      } else if (prevWindow) {
+        if (prevToken === undefined) delete prevWindow.__RUBATO_TOKEN__;
+        else prevWindow.__RUBATO_TOKEN__ = prevToken;
+      }
+    }
+  });
+});

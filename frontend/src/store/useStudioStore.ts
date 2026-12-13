@@ -32,6 +32,7 @@ import {
 import { buildSummaryFromBundle, getBundledNocturneBundle } from '@/data/nocturneFixture';
 import { PAPER_PRESETS, type PaperSurfaceTheme } from '@/score-engine/presets';
 import {
+  applyCopilotCommandsToBundle,
   computeDurationTicks,
   createChangeDurationCommand,
   createChangeNotePitchCommand,
@@ -122,6 +123,7 @@ interface StudioState {
   isRequantizing: boolean;
   copilotSettings: CopilotSettings;
   copilotRuntimeApiKey: string;
+  copilotPreservePlayedPitches: boolean;
   copilotError: string | null;
   transcriptionSettings: TranscriptionProviderSettings;
   copilotSuggestions: CopilotSuggestion[];
@@ -211,6 +213,7 @@ interface StudioState {
   // M5 Copilot & Settings
   updateCopilotSettings: (patch: Partial<CopilotSettings>) => void;
   setCopilotRuntimeApiKey: (apiKey: string) => void;
+  setCopilotPreservePlayedPitches: (preserve: boolean) => void;
   clearCopilotError: () => void;
   updateTranscriptionSettings: (patch: Partial<TranscriptionProviderSettings>) => void;
   saveCopilotSettingsToBackend: (apiKeyOverride?: string) => Promise<boolean>;
@@ -326,6 +329,7 @@ export const useStudioStore = create<StudioState>()(
     isRequantizing: false,
     copilotSettings: DEFAULT_COPILOT_SETTINGS,
     copilotRuntimeApiKey: '',
+    copilotPreservePlayedPitches: true,
     copilotError: null,
     transcriptionSettings: DEFAULT_TRANSCRIPTION_SETTINGS,
     copilotSuggestions: [],
@@ -1208,6 +1212,11 @@ export const useStudioStore = create<StudioState>()(
         s.copilotError = null;
       }),
 
+    setCopilotPreservePlayedPitches: (preserve) =>
+      set((s) => {
+        s.copilotPreservePlayedPitches = preserve;
+      }),
+
     clearCopilotError: () =>
       set((s) => {
         s.copilotError = null;
@@ -1281,6 +1290,7 @@ export const useStudioStore = create<StudioState>()(
           const data = await copilotPolishApi(
             projectId,
             state.copilotSettings.allowAudioExcerpts,
+            state.copilotPreservePlayedPitches,
           );
           const suggestions = data.suggestions ?? [];
           set((s) => {
@@ -1386,6 +1396,7 @@ export const useStudioStore = create<StudioState>()(
             projectId,
             prompt,
             state.copilotSettings.allowAudioExcerpts,
+            state.copilotPreservePlayedPitches,
           );
           const incoming = data.suggestions ?? [];
           set((s) => {
@@ -1443,34 +1454,7 @@ export const useStudioStore = create<StudioState>()(
       const cmd = createCopilotPatchCommand(
         `Copilot: ${sug.title}`,
         (bundle) => {
-          for (const c of sug.commands) {
-            if (c.commandType === 'update_metadata' && typeof c.payload.tempoText === 'string') {
-              bundle.score.metadata.tempoText = c.payload.tempoText;
-              const m1 = bundle.score.measures[0];
-              if (m1) {
-                const tempoDir = m1.directions.find((d) => d.kind === 'tempo');
-                if (tempoDir) tempoDir.text = c.payload.tempoText;
-              }
-            } else if (
-              typeof c.payload.measureNumber === 'number' &&
-              typeof c.payload.text === 'string'
-            ) {
-              const targetM = bundle.score.measures.find(
-                (m) => m.measureNumber === c.payload.measureNumber,
-              );
-              if (targetM) {
-                targetM.directions.push({
-                  id: `dir_cp_${Date.now().toString(36)}`,
-                  onsetTick: 0,
-                  text: c.payload.text,
-                  kind: 'expression',
-                  bpm: null,
-                  staff: 1,
-                  placement: 'above',
-                });
-              }
-            }
-          }
+          applyCopilotCommandsToBundle(bundle, sug.commands);
         },
         state.activeProject,
       );

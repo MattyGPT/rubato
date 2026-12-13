@@ -1,5 +1,6 @@
 import type {
   BeatAnchor,
+  DynamicMarking,
   KeySignature,
   MusicalityParams,
   NotatedDuration,
@@ -8,9 +9,11 @@ import type {
   ProjectBundle,
   ScoreMetadata,
   ScoreNote,
+  ScoreSpanner,
   SpelledPitch,
   StaffNumber,
   TimeSignature,
+  VoiceNumber,
 } from '@rubato/schema';
 import { formatKeySignature, spelledPitchToMidi } from './linkageIndex';
 import {
@@ -504,6 +507,71 @@ export function createUpdateMusicalityParamsCommand(
   };
 }
 
+export function applyMeasureKeySignatureInPlace(
+  bundle: ProjectBundle,
+  measureNumber: number,
+  keySignature: KeySignature | null,
+): boolean {
+  const idx = bundle.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+  if (idx < 0) return false;
+  if (measureNumber === 1 && keySignature === null) return false;
+
+  bundle.score.measures[idx].keySignature = keySignature ? { ...keySignature } : null;
+
+  // Losslessly re-spell notes from measureNumber forward until the next explicit key change
+  const effectiveKey = getActiveKeySignatureAtMeasure(bundle.score.measures, measureNumber);
+  for (let i = idx; i < bundle.score.measures.length; i++) {
+    if (i > idx && bundle.score.measures[i].keySignature != null) break;
+    for (const n of bundle.score.measures[i].notes) {
+      n.pitch = respellPitchForKeySignature(n.pitch, effectiveKey.fifths);
+    }
+  }
+
+  // Keep Layer 2 musicality.keySignatures synchronized
+  if (bundle.musicality) {
+    bundle.musicality.keySignatures = bundle.score.measures
+      .filter((m) => m.keySignature != null)
+      .map((m) => ({
+        measureNumber: m.measureNumber,
+        fifths: m.keySignature!.fifths,
+        mode: m.keySignature!.mode,
+      }));
+  }
+  return true;
+}
+
+export function applyMeasureTimeSignatureInPlace(
+  bundle: ProjectBundle,
+  measureNumber: number,
+  timeSignature: TimeSignature | null,
+): boolean {
+  const idx = bundle.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+  if (idx < 0) return false;
+  if (measureNumber === 1 && timeSignature === null) return false;
+
+  bundle.score.measures[idx].timeSignature = timeSignature ? { ...timeSignature } : null;
+
+  // Update durationTicks and maintain valid notes/rests until next explicit meter change
+  const effectiveTs = getActiveTimeSignatureAtMeasure(bundle.score.measures, measureNumber);
+  const targetTicks = computeMeasureDurationTicks(effectiveTs, bundle.score.ppq);
+  for (let i = idx; i < bundle.score.measures.length; i++) {
+    if (i > idx && bundle.score.measures[i].timeSignature != null) break;
+    adjustMeasureNotesAndRestsForDuration(bundle.score.measures[i], targetTicks);
+  }
+
+  // Keep Layer 2 musicality.timeSignatures synchronized
+  if (bundle.musicality) {
+    bundle.musicality.timeSignatures = bundle.score.measures
+      .filter((m) => m.timeSignature != null)
+      .map((m) => ({
+        measureNumber: m.measureNumber,
+        numerator: m.timeSignature!.numerator,
+        denominator: m.timeSignature!.denominator,
+      }));
+  }
+  return true;
+}
+
 export function createSetMeasureKeySignatureCommand(
   bundle: ProjectBundle,
   measureNumber: number,
@@ -525,29 +593,7 @@ export function createSetMeasureKeySignatureCommand(
     description: label,
     timestampIso: new Date().toISOString(),
     apply(b) {
-      const idx = b.score.measures.findIndex((m) => m.measureNumber === measureNumber);
-      if (idx < 0) return;
-      b.score.measures[idx].keySignature = keySignature ? { ...keySignature } : null;
-
-      // Losslessly re-spell notes from measureNumber forward until the next explicit key change
-      const effectiveKey = getActiveKeySignatureAtMeasure(b.score.measures, measureNumber);
-      for (let i = idx; i < b.score.measures.length; i++) {
-        if (i > idx && b.score.measures[i].keySignature != null) break;
-        for (const n of b.score.measures[i].notes) {
-          n.pitch = respellPitchForKeySignature(n.pitch, effectiveKey.fifths);
-        }
-      }
-
-      // Keep Layer 2 musicality.keySignatures synchronized
-      if (b.musicality) {
-        b.musicality.keySignatures = b.score.measures
-          .filter((m) => m.keySignature != null)
-          .map((m) => ({
-            measureNumber: m.measureNumber,
-            fifths: m.keySignature!.fifths,
-            mode: m.keySignature!.mode,
-          }));
-      }
+      applyMeasureKeySignatureInPlace(b, measureNumber, keySignature);
     },
     invert(b) {
       b.score = structuredClone(beforeScore);
@@ -577,28 +623,7 @@ export function createSetMeasureTimeSignatureCommand(
     description: label,
     timestampIso: new Date().toISOString(),
     apply(b) {
-      const idx = b.score.measures.findIndex((m) => m.measureNumber === measureNumber);
-      if (idx < 0) return;
-      b.score.measures[idx].timeSignature = timeSignature ? { ...timeSignature } : null;
-
-      // Update durationTicks and maintain valid notes/rests until next explicit meter change
-      const effectiveTs = getActiveTimeSignatureAtMeasure(b.score.measures, measureNumber);
-      const targetTicks = computeMeasureDurationTicks(effectiveTs, b.score.ppq);
-      for (let i = idx; i < b.score.measures.length; i++) {
-        if (i > idx && b.score.measures[i].timeSignature != null) break;
-        adjustMeasureNotesAndRestsForDuration(b.score.measures[i], targetTicks);
-      }
-
-      // Keep Layer 2 musicality.timeSignatures synchronized
-      if (b.musicality) {
-        b.musicality.timeSignatures = b.score.measures
-          .filter((m) => m.timeSignature != null)
-          .map((m) => ({
-            measureNumber: m.measureNumber,
-            numerator: m.timeSignature!.numerator,
-            denominator: m.timeSignature!.denominator,
-          }));
-      }
+      applyMeasureTimeSignatureInPlace(b, measureNumber, timeSignature);
     },
     invert(b) {
       b.score = structuredClone(beforeScore);
@@ -760,6 +785,583 @@ export function createClearMeasureTempoCommand(
   };
 }
 
+const VALID_DYNAMIC_MARKINGS = new Set<DynamicMarking>([
+  'ppp',
+  'pp',
+  'p',
+  'mp',
+  'mf',
+  'f',
+  'ff',
+  'fff',
+  'sfz',
+  'fp',
+  'rfz',
+]);
+
+const VALID_PITCH_STEPS = new Set<PitchStep>(['A', 'B', 'C', 'D', 'E', 'F', 'G']);
+const VALID_TIME_DENOMINATORS = new Set<TimeSignature['denominator']>([1, 2, 4, 8, 16, 32]);
+
+function readNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function readString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+function readStaff(value: unknown, fallback: StaffNumber = 1): StaffNumber {
+  if (value === 2 || value === '2' || value === 'LH') return 2;
+  if (value === 1 || value === '1' || value === 'RH') return 1;
+  return fallback;
+}
+
+function resolveOnsetTickFromPayload(
+  payload: Record<string, unknown>,
+  measureDurationTicks: number,
+  ppq: number,
+): number {
+  const direct = readNumber(payload.onsetTick ?? payload.onset_tick ?? payload.tick);
+  if (direct !== null) {
+    return Math.max(0, Math.min(Math.max(0, measureDurationTicks - 1), Math.round(direct)));
+  }
+  const beat = readNumber(payload.beat);
+  if (beat !== null) {
+    const fromBeat = Math.round((Math.max(1, beat) - 1) * ppq);
+    return Math.max(0, Math.min(Math.max(0, measureDurationTicks - 1), fromBeat));
+  }
+  return 0;
+}
+
+export interface CopilotCommandLike {
+  commandId?: string;
+  commandType: string;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * Applies EVERY validated backend Copilot command op cleanly into the canonical
+ * ScoreDocument (+ synchronized Layer 2 musicality & pinnedOverrides).
+ * Designed to execute inside a single reversible `createCopilotPatchCommand`.
+ */
+export function applyCopilotCommandsToBundle(
+  bundle: ProjectBundle,
+  commands: CopilotCommandLike[],
+): number {
+  let appliedCount = 0;
+  const maxMeasure = bundle.score.measures.length;
+  if (maxMeasure === 0) return 0;
+
+  for (const cmd of commands) {
+    const cmdType = String(cmd.commandType ?? '');
+    const payload = cmd.payload ?? {};
+
+    // 1. update_metadata
+    if (cmdType === 'update_metadata') {
+      let touched = false;
+      if (typeof payload.title === 'string' && payload.title.trim()) {
+        bundle.score.metadata.title = payload.title.trim();
+        touched = true;
+      }
+      if ('subtitle' in payload && (typeof payload.subtitle === 'string' || payload.subtitle === null)) {
+        bundle.score.metadata.subtitle = payload.subtitle;
+        touched = true;
+      }
+      const tempoText = readString(payload.tempoText ?? payload.tempo_text);
+      if (tempoText) {
+        bundle.score.metadata.tempoText = tempoText;
+        const m1 = bundle.score.measures[0];
+        if (m1) {
+          const tempoDir = m1.directions.find((d) => d.kind === 'tempo');
+          if (tempoDir) {
+            tempoDir.text = tempoText;
+          } else {
+            m1.directions.unshift({
+              id: makeId('dir_tempo_cp'),
+              onsetTick: 0,
+              text: tempoText,
+              kind: 'tempo',
+              bpm: bundle.musicality?.tempoMap.nominalBpm ?? null,
+              staff: 1,
+              placement: 'above',
+            });
+          }
+        }
+        touched = true;
+      }
+      if (Array.isArray(payload.tags)) {
+        bundle.score.metadata.tags = payload.tags
+          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+          .map((t) => t.trim());
+        touched = true;
+      }
+      if (touched) appliedCount++;
+      continue;
+    }
+
+    // 2. move_note_staff
+    if (cmdType === 'move_note_staff') {
+      const noteId = readString(payload.noteId ?? payload.note_id);
+      const rawStaff = payload.staff ?? payload.targetStaff ?? payload.target_staff;
+      const targetStaff: StaffNumber | null = rawStaff === 1 ? 1 : rawStaff === 2 ? 2 : null;
+      if (!noteId || !targetStaff) continue;
+      const found = findNoteInBundle(bundle, noteId);
+      if (!found) continue;
+      found.note.staff = targetStaff;
+      found.note.userPinned = true;
+      const measure = bundle.score.measures[found.measureIdx];
+      measure.userPinned = true;
+      syncPinnedOverride(bundle, measure.measureNumber, true);
+      appliedCount++;
+      continue;
+    }
+
+    // 3. modify_note_pitch (supports enharmonic respell & pitch updates)
+    if (cmdType === 'modify_note_pitch') {
+      const noteId = readString(payload.noteId ?? payload.note_id);
+      const rawPitch = payload.pitch as Record<string, unknown> | undefined;
+      if (!noteId || !rawPitch || typeof rawPitch !== 'object') continue;
+      const step = rawPitch.step as PitchStep;
+      const alter = (rawPitch.alter ?? 0) as PitchAlter;
+      const octave = readNumber(rawPitch.octave);
+      if (
+        !VALID_PITCH_STEPS.has(step) ||
+        ![-2, -1, 0, 1, 2].includes(alter) ||
+        octave === null ||
+        octave < 0 ||
+        octave > 8
+      ) {
+        continue;
+      }
+      const found = findNoteInBundle(bundle, noteId);
+      if (!found) continue;
+      found.note.pitch = { step, alter, octave: Math.round(octave) };
+      found.note.userPinned = true;
+      const measure = bundle.score.measures[found.measureIdx];
+      measure.userPinned = true;
+      syncPinnedOverride(bundle, measure.measureNumber, true);
+      appliedCount++;
+      continue;
+    }
+
+    // 4. add_spanner / update_spanner (slur, hairpin, pedal, octave_shift)
+    if (cmdType === 'add_spanner' || cmdType === 'update_spanner') {
+      const kindRaw = readString(payload.kind);
+      if (
+        kindRaw !== 'slur' &&
+        kindRaw !== 'hairpin' &&
+        kindRaw !== 'pedal' &&
+        kindRaw !== 'octave_shift'
+      ) {
+        continue;
+      }
+
+      const startNoteId = readString(payload.startNoteId ?? payload.start_note);
+      const endNoteId = readString(payload.endNoteId ?? payload.end_note);
+      const startFound = startNoteId ? findNoteInBundle(bundle, startNoteId) : null;
+      const endFound = endNoteId ? findNoteInBundle(bundle, endNoteId) : null;
+
+      const rawSm = readNumber(payload.startMeasure ?? payload.start_measure ?? payload.measure);
+      const rawEm = readNumber(payload.endMeasure ?? payload.end_measure);
+      const sm = Math.max(
+        1,
+        Math.min(
+          maxMeasure,
+          Math.round(
+            rawSm ?? (startFound ? bundle.score.measures[startFound.measureIdx].measureNumber : 1),
+          ),
+        ),
+      );
+      const em = Math.max(
+        sm,
+        Math.min(
+          maxMeasure,
+          Math.round(
+            rawEm ?? (endFound ? bundle.score.measures[endFound.measureIdx].measureNumber : sm),
+          ),
+        ),
+      );
+
+      const startMeasureObj = bundle.score.measures.find((m) => m.measureNumber === sm);
+      const endMeasureObj = bundle.score.measures.find((m) => m.measureNumber === em);
+
+      const startTick =
+        readNumber(payload.startTick ?? payload.start_tick) ??
+        startFound?.note.onsetTick ??
+        0;
+      const endTick =
+        readNumber(payload.endTick ?? payload.end_tick) ??
+        endFound?.note.onsetTick ??
+        Math.max(0, (endMeasureObj?.durationTicks ?? bundle.score.ppq * 4) - 480);
+
+      const defaultStaff: StaffNumber =
+        kindRaw === 'pedal' ? 2 : (startFound?.note.staff ?? 1);
+      const staff = readStaff(payload.staff, defaultStaff);
+      const voiceRaw = readNumber(payload.voice);
+      const voice: VoiceNumber | null =
+        voiceRaw && [1, 2, 3, 4].includes(voiceRaw)
+          ? (voiceRaw as VoiceNumber)
+          : (startFound?.note.voice ?? null);
+
+      const rawForm = readString(
+        payload.hairpinForm ?? payload.hairpin_form ?? payload.form ?? payload.direction,
+      )?.toLowerCase();
+      const hairpinForm: ScoreSpanner['hairpinForm'] =
+        kindRaw === 'hairpin'
+          ? rawForm && (rawForm.startsWith('dim') || rawForm.startsWith('dec'))
+            ? 'dim'
+            : 'cres'
+          : null;
+
+      const rawPedal = readString(payload.pedalStyle ?? payload.pedal_style ?? payload.style);
+      const pedalStyle: ScoreSpanner['pedalStyle'] =
+        kindRaw === 'pedal'
+          ? rawPedal === 'pedstar' || rawPedal === 'altpedstar' || rawPedal === 'line'
+            ? rawPedal
+            : 'line'
+          : null;
+
+      const octaveDisRaw = readNumber(payload.octaveDis ?? payload.octave_dis ?? payload.dis);
+      const octaveDis: ScoreSpanner['octaveDis'] =
+        kindRaw === 'octave_shift' ? (octaveDisRaw === 15 ? 15 : 8) : null;
+
+      const octavePlaceRaw = readString(
+        payload.octaveDisPlace ?? payload.octave_dis_place ?? payload.place,
+      );
+      const octaveDisPlace: ScoreSpanner['octaveDisPlace'] =
+        kindRaw === 'octave_shift'
+          ? octavePlaceRaw === 'below'
+            ? 'below'
+            : 'above'
+          : null;
+
+      const curveRaw = readString(payload.curvedir);
+      const curvedir: ScoreSpanner['curvedir'] =
+        curveRaw === 'above' || curveRaw === 'below' || curveRaw === 'auto' ? curveRaw : null;
+
+      const existingId = readString(payload.spannerId ?? payload.spanner_id);
+      const newSpanner: ScoreSpanner = {
+        spannerId: existingId ?? makeId(`sp_${kindRaw}`),
+        kind: kindRaw,
+        staff,
+        voice,
+        startMeasure: sm,
+        startTick: Math.max(0, Math.min(startMeasureObj?.durationTicks ?? 3840, Math.round(startTick))),
+        endMeasure: em,
+        endTick: Math.max(0, Math.min(endMeasureObj?.durationTicks ?? 3840, Math.round(endTick))),
+        startNoteId: startFound ? startFound.note.noteId : null,
+        endNoteId: endFound ? endFound.note.noteId : null,
+        hairpinForm,
+        pedalStyle,
+        octaveDis,
+        octaveDisPlace,
+        curvedir,
+      };
+
+      if (cmdType === 'update_spanner' && existingId) {
+        const idx = bundle.score.spanners.findIndex((s) => s.spannerId === existingId);
+        if (idx >= 0) {
+          bundle.score.spanners[idx] = newSpanner;
+        } else {
+          bundle.score.spanners.push(newSpanner);
+        }
+      } else {
+        bundle.score.spanners.push(newSpanner);
+      }
+      appliedCount++;
+      continue;
+    }
+
+    // 5. set_measure_key_signature
+    if (cmdType === 'set_measure_key_signature') {
+      const mNum = readNumber(payload.measureNumber ?? payload.measure_number ?? payload.measure);
+      if (mNum === null) continue;
+      const ksObj = (payload.keySignature ?? payload.key_signature) as
+        | Record<string, unknown>
+        | null
+        | undefined;
+      if (ksObj === null && mNum > 1) {
+        if (applyMeasureKeySignatureInPlace(bundle, Math.round(mNum), null)) appliedCount++;
+        continue;
+      }
+      const fifths = readNumber(ksObj ? ksObj.fifths : payload.fifths);
+      const modeRaw = readString(ksObj ? ksObj.mode : payload.mode)?.toLowerCase() ?? 'major';
+      const mode: KeySignature['mode'] = modeRaw === 'minor' ? 'minor' : 'major';
+      if (fifths === null || fifths < -7 || fifths > 7) continue;
+      if (
+        applyMeasureKeySignatureInPlace(bundle, Math.round(mNum), {
+          fifths: Math.round(fifths),
+          mode,
+        })
+      ) {
+        appliedCount++;
+      }
+      continue;
+    }
+
+    // 6. set_measure_time_signature
+    if (cmdType === 'set_measure_time_signature') {
+      const mNum = readNumber(payload.measureNumber ?? payload.measure_number ?? payload.measure);
+      if (mNum === null) continue;
+      const tsObj = (payload.timeSignature ?? payload.time_signature) as
+        | Record<string, unknown>
+        | null
+        | undefined;
+      if (tsObj === null && mNum > 1) {
+        if (applyMeasureTimeSignatureInPlace(bundle, Math.round(mNum), null)) appliedCount++;
+        continue;
+      }
+      const numerator = readNumber(tsObj ? tsObj.numerator : payload.numerator);
+      const denominator = readNumber(tsObj ? tsObj.denominator : payload.denominator) as
+        | TimeSignature['denominator']
+        | null;
+      if (
+        numerator === null ||
+        numerator < 1 ||
+        numerator > 32 ||
+        denominator === null ||
+        !VALID_TIME_DENOMINATORS.has(denominator)
+      ) {
+        continue;
+      }
+      if (
+        applyMeasureTimeSignatureInPlace(bundle, Math.round(mNum), {
+          numerator: Math.round(numerator),
+          denominator,
+        })
+      ) {
+        appliedCount++;
+      }
+      continue;
+    }
+
+    // 7. apply_copilot_patch ops
+    if (cmdType === 'apply_copilot_patch') {
+      const op = readString(payload.op) ?? '';
+
+      if (op === 'set_tempo_text') {
+        const mNum = Math.round(readNumber(payload.measureNumber ?? payload.measure) ?? 1);
+        const text = readString(payload.text ?? payload.tempoText ?? payload.tempo_text ?? payload.value);
+        if (!text) continue;
+        const targetM = bundle.score.measures.find((m) => m.measureNumber === mNum);
+        if (!targetM) continue;
+        const bpmRaw = readNumber(payload.bpm);
+        const bpm = bpmRaw !== null ? clampBpm(bpmRaw) : null;
+        const onsetTick = resolveOnsetTickFromPayload(payload, targetM.durationTicks, bundle.score.ppq);
+
+        if (mNum === 1) {
+          bundle.score.metadata.tempoText = text;
+          if (bpm !== null && bundle.musicality) {
+            bundle.musicality.tempoMap.nominalBpm = bpm;
+          }
+        }
+        const existingIdx = targetM.directions.findIndex((d) => d.kind === 'tempo');
+        const nextDir = {
+          id: existingIdx >= 0 ? targetM.directions[existingIdx].id : makeId('dir_tempo_cp'),
+          onsetTick,
+          text,
+          kind: 'tempo' as const,
+          bpm: bpm ?? (existingIdx >= 0 ? targetM.directions[existingIdx].bpm ?? null : null),
+          staff: 1 as const,
+          placement: 'above' as const,
+        };
+        if (existingIdx >= 0) targetM.directions[existingIdx] = nextDir;
+        else targetM.directions.unshift(nextDir);
+
+        if (bundle.musicality) {
+          bundle.musicality.tempoTexts = bundle.musicality.tempoTexts.filter(
+            (t) => !(t.measureNumber === mNum && t.kind === 'tempo'),
+          );
+          bundle.musicality.tempoTexts.push({
+            id: nextDir.id,
+            measureNumber: mNum,
+            beat: 1 + onsetTick / bundle.score.ppq,
+            text,
+            bpm: nextDir.bpm ?? null,
+            kind: 'tempo',
+          });
+          bundle.musicality.tempoTexts.sort((a, c) => a.measureNumber - c.measureNumber);
+        }
+        appliedCount++;
+        continue;
+      }
+
+      if (op === 'set_chord_symbol' || op === 'refine_chord_symbol') {
+        const mNum = Math.round(readNumber(payload.measureNumber ?? payload.measure) ?? 1);
+        const text = readString(payload.symbol ?? payload.text ?? payload.chord ?? payload.value);
+        if (!text) continue;
+        const targetM = bundle.score.measures.find((m) => m.measureNumber === mNum);
+        if (!targetM) continue;
+        const onsetTick = resolveOnsetTickFromPayload(payload, targetM.durationTicks, bundle.score.ppq);
+        const staff = readStaff(payload.staff, 1);
+        const oldSym = readString(payload.oldSymbol ?? payload.previousSymbol ?? payload.from);
+        const chordId = readString(payload.id);
+
+        const existingIdx = targetM.chordSymbols.findIndex(
+          (c) =>
+            (chordId && c.id === chordId) ||
+            (oldSym && c.text === oldSym) ||
+            Math.abs(c.onsetTick - onsetTick) <= 10,
+        );
+        if (existingIdx >= 0) {
+          targetM.chordSymbols[existingIdx] = {
+            ...targetM.chordSymbols[existingIdx],
+            text,
+            onsetTick,
+            staff,
+          };
+        } else {
+          targetM.chordSymbols.push({
+            id: chordId ?? makeId('harm_cp'),
+            onsetTick,
+            text,
+            staff,
+          });
+          targetM.chordSymbols.sort((a, b) => a.onsetTick - b.onsetTick);
+        }
+        if (bundle.musicality) {
+          bundle.musicality.params.showChordSymbols = true;
+        }
+        appliedCount++;
+        continue;
+      }
+
+      if (op === 'add_dynamic') {
+        const mNum = Math.round(readNumber(payload.measureNumber ?? payload.measure) ?? 1);
+        const markingRaw = readString(payload.marking ?? payload.value ?? payload.dynamic);
+        if (!markingRaw || !VALID_DYNAMIC_MARKINGS.has(markingRaw as DynamicMarking)) continue;
+        const marking = markingRaw as DynamicMarking;
+        const targetM = bundle.score.measures.find((m) => m.measureNumber === mNum);
+        if (!targetM) continue;
+        const onsetTick = resolveOnsetTickFromPayload(payload, targetM.durationTicks, bundle.score.ppq);
+        const staff = readStaff(payload.staff, 1);
+        const placeRaw = readString(payload.placement ?? payload.place);
+        const placement: 'between' | 'above' | 'below' =
+          placeRaw === 'above' || placeRaw === 'below' || placeRaw === 'between'
+            ? placeRaw
+            : 'between';
+
+        const existingIdx = targetM.dynamics.findIndex(
+          (d) => d.staff === staff && Math.abs(d.onsetTick - onsetTick) <= 10,
+        );
+        if (existingIdx >= 0) {
+          targetM.dynamics[existingIdx] = {
+            ...targetM.dynamics[existingIdx],
+            marking,
+            placement,
+          };
+        } else {
+          targetM.dynamics.push({
+            id: makeId('dyn_cp'),
+            marking,
+            onsetTick,
+            staff,
+            placement,
+          });
+          targetM.dynamics.sort((a, b) => a.onsetTick - b.onsetTick);
+        }
+        appliedCount++;
+        continue;
+      }
+
+      if (op === 'add_articulation') {
+        const noteId = readString(payload.noteId ?? payload.note_id);
+        const articulation = readString(payload.articulation ?? payload.value ?? payload.type);
+        if (!noteId || !articulation) continue;
+        const found = findNoteInBundle(bundle, noteId);
+        if (!found) continue;
+        if (!found.note.articulations.includes(articulation)) {
+          found.note.articulations.push(articulation);
+        }
+        appliedCount++;
+        continue;
+      }
+
+      if (op === 'add_slur') {
+        const startNoteId = readString(payload.startNoteId ?? payload.start_note ?? payload.startNote);
+        const endNoteId = readString(payload.endNoteId ?? payload.end_note ?? payload.endNote);
+        const startFound = startNoteId ? findNoteInBundle(bundle, startNoteId) : null;
+        const endFound = endNoteId ? findNoteInBundle(bundle, endNoteId) : null;
+
+        const sm = Math.max(
+          1,
+          Math.min(
+            maxMeasure,
+            Math.round(
+              readNumber(payload.startMeasure ?? payload.start_measure ?? payload.measure) ??
+                (startFound ? bundle.score.measures[startFound.measureIdx].measureNumber : 1),
+            ),
+          ),
+        );
+        const em = Math.max(
+          sm,
+          Math.min(
+            maxMeasure,
+            Math.round(
+              readNumber(payload.endMeasure ?? payload.end_measure) ??
+                (endFound ? bundle.score.measures[endFound.measureIdx].measureNumber : sm),
+            ),
+          ),
+        );
+        const endM = bundle.score.measures.find((m) => m.measureNumber === em);
+        const startTick =
+          readNumber(payload.startTick ?? payload.start_tick) ?? startFound?.note.onsetTick ?? 0;
+        const endTick =
+          readNumber(payload.endTick ?? payload.end_tick) ??
+          endFound?.note.onsetTick ??
+          Math.max(0, (endM?.durationTicks ?? bundle.score.ppq * 4) - 480);
+        const staff = readStaff(payload.staff, startFound?.note.staff ?? 1);
+        const curveRaw = readString(payload.curvedir);
+        const curvedir: ScoreSpanner['curvedir'] =
+          curveRaw === 'above' || curveRaw === 'below' || curveRaw === 'auto' ? curveRaw : 'auto';
+
+        bundle.score.spanners.push({
+          spannerId: makeId('sp_slur_cp'),
+          kind: 'slur',
+          staff,
+          voice: startFound?.note.voice ?? null,
+          startMeasure: sm,
+          startTick: Math.max(0, Math.round(startTick)),
+          endMeasure: em,
+          endTick: Math.max(0, Math.round(endTick)),
+          startNoteId: startFound ? startFound.note.noteId : null,
+          endNoteId: endFound ? endFound.note.noteId : null,
+          curvedir,
+        });
+        appliedCount++;
+        continue;
+      }
+
+      if (op === 'set_character_direction' || (!op && readString(payload.text))) {
+        const mNum = Math.round(readNumber(payload.measureNumber ?? payload.measure) ?? 1);
+        const text = readString(payload.text ?? payload.value);
+        if (!text) continue;
+        const targetM = bundle.score.measures.find((m) => m.measureNumber === mNum);
+        if (!targetM) continue;
+        const onsetTick = resolveOnsetTickFromPayload(payload, targetM.durationTicks, bundle.score.ppq);
+        const staff = readStaff(payload.staff, 1);
+        const placeRaw = readString(payload.placement ?? payload.place);
+        const placement: 'above' | 'below' | 'between' =
+          placeRaw === 'below' || placeRaw === 'between' || placeRaw === 'above'
+            ? placeRaw
+            : 'above';
+        targetM.directions.push({
+          id: makeId('dir_cp'),
+          onsetTick,
+          text,
+          kind: 'expression',
+          bpm: null,
+          staff,
+          placement,
+        });
+        appliedCount++;
+      }
+    }
+  }
+
+  return appliedCount;
+}
+
 export function createCopilotPatchCommand(
   description: string,
   mutator: (bundle: ProjectBundle) => void,
@@ -767,6 +1369,7 @@ export function createCopilotPatchCommand(
 ): StudioCommand {
   const beforeScore = structuredClone(bundleSnapshot.score);
   const beforeMusicality = structuredClone(bundleSnapshot.musicality);
+  const beforePinnedOverrides = structuredClone(bundleSnapshot.pinnedOverrides);
 
   return {
     id: makeId('cmd'),
@@ -779,6 +1382,7 @@ export function createCopilotPatchCommand(
     invert(b) {
       b.score = structuredClone(beforeScore);
       b.musicality = structuredClone(beforeMusicality);
+      b.pinnedOverrides = structuredClone(beforePinnedOverrides);
     },
   };
 }

@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Cpu, ShieldCheck, Sparkles, Wifi, X } from 'lucide-react';
+import { CheckCircle2, Cpu, RefreshCw, ShieldCheck, Sparkles, Wifi, X } from 'lucide-react';
 import type { CopilotProviderId, TranscriptionProviderSettings } from '@rubato/schema';
-import { testCopilotConnectionApi, updateCopilotConfigApi } from '@/data/apiClient';
+import {
+  fetchCopilotModelsApi,
+  testCopilotConnectionApi,
+  updateCopilotConfigApi,
+} from '@/data/apiClient';
 import { useStudioStore } from '@/store/useStudioStore';
 
 export interface SettingsModalProps {
@@ -109,11 +113,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
 
   const [testingConn, setTestingConn] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [modelsNotice, setModelsNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   if (!open) return null;
 
+  const canFetchModels =
+    copilotSettings.provider === 'ollama' || copilotSettings.provider === 'openai_compatible';
+
   const applyPreset = (p: ProviderPreset) => {
     setTestResult(null);
+    setAvailableModels([]);
+    setModelsNotice(null);
     updateCopilotSettings({
       enabled: p.enabled,
       provider: p.provider,
@@ -123,6 +135,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
       isRemoteTailscaleOrLan: p.isRemoteTailscaleOrLan,
       allowAudioExcerpts: p.allowAudioExcerpts,
     });
+  };
+
+  const handleFetchModels = async () => {
+    setFetchingModels(true);
+    setModelsNotice(null);
+    try {
+      if (backendConnected) {
+        await updateCopilotConfigApi(
+          copilotSettings,
+          copilotRuntimeApiKey.trim() || undefined,
+        );
+        const data = await fetchCopilotModelsApi();
+        setAvailableModels(data.models);
+        if (data.ok && data.models.length > 0) {
+          setModelsNotice({
+            ok: true,
+            text: `Loaded ${data.models.length} model${data.models.length === 1 ? '' : 's'} — click a chip to select.`,
+          });
+        } else {
+          setModelsNotice({
+            ok: false,
+            text: data.detail || 'No models returned from endpoint.',
+          });
+        }
+      } else {
+        setModelsNotice({
+          ok: false,
+          text: `Start local Python backend to fetch models from ${copilotSettings.endpointUrl || 'endpoint'}.`,
+        });
+      }
+    } catch (err) {
+      setModelsNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setFetchingModels(false);
+    }
   };
 
   const handleTestConnection = async () => {
@@ -135,6 +182,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
           copilotRuntimeApiKey.trim() || undefined,
         );
         const data = await testCopilotConnectionApi();
+        if (Array.isArray(data.models) && data.models.length > 0) {
+          setAvailableModels(data.models);
+        }
         setTestResult({
           ok: Boolean(data.ok),
           text: data.detail || data.message || (data.ok ? 'Connection verified' : 'Reachability failed'),
@@ -240,18 +290,76 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                       className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
                     />
                   </label>
-                  <label className="space-y-1">
+                  <div className="space-y-1">
                     <span className="text-[11px] text-[#8E96AA]">Model Name</span>
-                    <input
-                      type="text"
-                      data-testid="copilot-model-input"
-                      value={copilotSettings.model ?? ''}
-                      onChange={(e) => updateCopilotSettings({ model: e.target.value })}
-                      placeholder="qwen2.5:14b / gemini-2.5-pro"
-                      className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
-                    />
-                  </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        aria-label="Model Name"
+                        data-testid="copilot-model-input"
+                        value={copilotSettings.model ?? ''}
+                        onChange={(e) => updateCopilotSettings({ model: e.target.value })}
+                        placeholder="qwen2.5:14b / gemini-2.5-pro"
+                        className="min-w-0 flex-1 rounded border border-[#2A2F3D] bg-[#171A21] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                      />
+                      {canFetchModels && (
+                        <button
+                          type="button"
+                          data-testid="copilot-fetch-models-btn"
+                          disabled={fetchingModels}
+                          onClick={() => void handleFetchModels()}
+                          title="Query available models from this Ollama / OpenAI-compatible server"
+                          className="flex shrink-0 items-center gap-1 rounded border border-[#2A2F3D] bg-[#212530] px-2.5 py-1.5 text-[11px] font-medium text-[#FCFBF7] hover:border-[#E5A93C] disabled:opacity-50 cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 text-[#E5A93C] ${fetchingModels ? 'animate-spin' : ''}`}
+                          />
+                          <span>{fetchingModels ? 'Fetching…' : 'Fetch Models'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
+
+                {canFetchModels && (availableModels.length > 0 || modelsNotice) && (
+                  <div className="space-y-1.5 rounded border border-[#2A2F3D] bg-[#14171E] p-2.5">
+                    {modelsNotice && (
+                      <div
+                        data-testid="copilot-models-notice"
+                        className={`text-[10px] ${
+                          modelsNotice.ok ? 'text-[#3DB8A8]' : 'text-[#F0A84B]'
+                        }`}
+                      >
+                        {modelsNotice.text}
+                      </div>
+                    )}
+                    {availableModels.length > 0 && (
+                      <div
+                        data-testid="copilot-model-chips"
+                        className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto"
+                      >
+                        {availableModels.map((modelName) => {
+                          const selected = (copilotSettings.model ?? '') === modelName;
+                          return (
+                            <button
+                              key={modelName}
+                              type="button"
+                              data-testid={`copilot-model-chip-${modelName}`}
+                              onClick={() => updateCopilotSettings({ model: modelName })}
+                              className={`rounded-full border px-2.5 py-0.5 font-mono-tabular text-[10px] transition-colors cursor-pointer ${
+                                selected
+                                  ? 'border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C]'
+                                  : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#3DB8A8] hover:text-[#FCFBF7]'
+                              }`}
+                            >
+                              {modelName}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="space-y-1">

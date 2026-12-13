@@ -27,6 +27,7 @@ export interface RubatoPlatformBridge {
 declare global {
   interface Window {
     __RUBATO_BRIDGE__?: RubatoPlatformBridge;
+    __RUBATO_TOKEN__?: string;
   }
 }
 
@@ -44,6 +45,11 @@ export function getApiBaseUrl(): string {
 export function getAuthToken(): string | null {
   const fromBridge = getPlatformBridge()?.getAuthToken?.();
   if (fromBridge && fromBridge.trim()) return fromBridge.trim();
+  const fromWindow =
+    typeof window !== 'undefined' && typeof window.__RUBATO_TOKEN__ === 'string'
+      ? window.__RUBATO_TOKEN__
+      : '';
+  if (fromWindow.trim()) return fromWindow.trim();
   const fromEnv = (import.meta.env?.VITE_RUBATO_TOKEN as string | undefined) ?? '';
   if (fromEnv.trim()) return fromEnv.trim();
   return null;
@@ -604,17 +610,42 @@ export async function testCopilotConnectionApi(): Promise<{
   ok: boolean;
   detail?: string;
   message?: string;
+  models?: string[];
 }> {
   return apiJson('/api/copilot/test-connection', { method: 'POST' });
+}
+
+export interface CopilotModelsResponse {
+  ok: boolean;
+  models: string[];
+  detail?: string;
+}
+
+export async function fetchCopilotModelsApi(): Promise<CopilotModelsResponse> {
+  const raw = await apiJson<Record<string, unknown>>('/api/copilot/models');
+  const models = Array.isArray(raw.models)
+    ? raw.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+    : [];
+  return {
+    ok: Boolean(raw.ok),
+    models,
+    detail:
+      typeof raw.detail === 'string'
+        ? raw.detail
+        : typeof raw.message === 'string'
+          ? raw.message
+          : undefined,
+  };
 }
 
 export async function copilotPolishApi(
   projectId: string,
   includeAudioExcerpt = false,
+  preservePlayedPitches = true,
 ): Promise<{ suggestions: CopilotSuggestion[]; rejectedReasons?: string[] }> {
   return apiJson(`/api/projects/${encodeURIComponent(projectId)}/copilot/polish`, {
     method: 'POST',
-    body: JSON.stringify({ includeAudioExcerpt }),
+    body: JSON.stringify({ includeAudioExcerpt, preservePlayedPitches }),
   });
 }
 
@@ -622,9 +653,10 @@ export async function copilotAskApi(
   projectId: string,
   prompt: string,
   includeAudioExcerpt = false,
+  preservePlayedPitches = true,
 ): Promise<{ suggestions: CopilotSuggestion[]; rejectedReasons?: string[] }> {
   return apiJson(`/api/projects/${encodeURIComponent(projectId)}/copilot/ask`, {
     method: 'POST',
-    body: JSON.stringify({ prompt, includeAudioExcerpt }),
+    body: JSON.stringify({ prompt, includeAudioExcerpt, preservePlayedPitches }),
   });
 }

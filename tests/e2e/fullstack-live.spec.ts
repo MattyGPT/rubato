@@ -468,14 +468,17 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     await page.getByTestId('undo-btn').click();
     await expect(tempoBtn).toHaveText(tempoBeforeText);
 
-    // 1d. Verify Synth Volume boost slider & Copilot Settings direct API key field (PUT /api/copilot/config)
+    // 1d. Verify Synth Volume boost slider, Preserve Played Pitches toggle (ON by default), Ollama Fetch Models button & direct API key field
     await expect(page.getByTestId('synth-volume-slider')).toBeVisible();
     await page.getByTestId('inspector-tab-copilot').click();
+    await expect(page.getByTestId('copilot-preserve-pitches-toggle')).toBeChecked();
     await expect(page.getByTestId('copilot-configure-btn')).toContainText(
       'Configure & Enable AI Refinement',
     );
     await page.getByTestId('copilot-configure-btn').click();
     await expect(page.getByTestId('settings-modal')).toBeVisible();
+    await page.getByTestId('copilot-preset-tailscale-ollama').click();
+    await expect(page.getByTestId('copilot-fetch-models-btn')).toBeVisible();
     await page.getByTestId('copilot-preset-gemini').click();
     await expect(page.getByTestId('copilot-api-key-input')).toBeVisible();
     await page.getByTestId('copilot-api-key-input').fill('test-memory-only-key-123');
