@@ -21,6 +21,7 @@ import {
   buildWebSocketUrl,
   calibrateLiveMicApi,
   downloadMlWeightApi,
+  getRecorderStatusApi,
   importAudioFileApi,
   listAudioDevicesApi,
   listMlProvidersApi,
@@ -223,11 +224,33 @@ export const StudioRecordView: React.FC = () => {
   );
   const shouldSimulate = Boolean(activeDevice?.isVirtual || selectedDeviceId < 0);
   const [devicesLoaded, setDevicesLoaded] = useState<boolean>(false);
+  const [recorderStatusChecked, setRecorderStatusChecked] = useState<boolean>(false);
 
-  // 1. Enumerate real PipeWire/ALSA/CoreAudio/WASAPI devices & ML providers on mount
+  // 1. Check active backend recorder status FIRST (survives reload/HMR), enumerate devices & ML providers
   useEffect(() => {
     if (!backendConnected) return;
     let cancelled = false;
+
+    getRecorderStatusApi()
+      .then((st) => {
+        if (cancelled) return;
+        if (st.isRecording) {
+          isRecordingRef.current = true;
+          setIsRecording(true);
+          setElapsedSec(st.elapsedSec);
+          pushToast(
+            'info',
+            'Reconnected to active recording',
+            'Click Stop when finished to save FLAC & transcribe.',
+          );
+        }
+        setRecorderStatusChecked(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRecorderStatusChecked(true);
+        }
+      });
 
     listAudioDevicesApi()
       .then((res) => {
@@ -260,11 +283,19 @@ export const StudioRecordView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [backendConnected]);
+  }, [backendConnected, pushToast]);
 
-  // 2. Live Mic Input Monitor (starts automatically when entering Studio with backend connected)
+  // 2. Live Mic Input Monitor (starts automatically when entering Studio after checking recorder status)
   useEffect(() => {
-    if (!backendConnected || !monitorEnabled || !devicesLoaded || isRecording || isTranscribing) {
+    if (
+      !backendConnected ||
+      !monitorEnabled ||
+      !devicesLoaded ||
+      !recorderStatusChecked ||
+      isRecording ||
+      isRecordingRef.current ||
+      isTranscribing
+    ) {
       return;
     }
 
@@ -302,6 +333,7 @@ export const StudioRecordView: React.FC = () => {
     backendConnected,
     monitorEnabled,
     devicesLoaded,
+    recorderStatusChecked,
     selectedDeviceId,
     shouldSimulate,
     isRecording,

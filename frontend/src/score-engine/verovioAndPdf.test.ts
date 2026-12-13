@@ -110,4 +110,38 @@ describe('Verovio 6.x WASM Engraving & Single-Engine Vector PDF Pipeline', () =>
     expect(a4Pdf.heightPt).toBeCloseTo(841.89, 1);
     expect(a4Pdf.bytes.byteLength).toBeGreaterThan(25_000);
   });
+
+  it('compiles and engraves custom odd time signatures (7/8 and 11/16) in Verovio with zero errors', async () => {
+    const bundle = getBundledNocturneBundle();
+
+    for (const meter of [
+      { numerator: 7, denominator: 8 as const, expectedTicks: 3360 },
+      { numerator: 11, denominator: 16 as const, expectedTicks: 2640 },
+    ]) {
+      const score = structuredClone(bundle.score);
+      score.measures = score.measures.slice(0, 4);
+      score.measures[0].timeSignature = {
+        numerator: meter.numerator,
+        denominator: meter.denominator,
+      };
+      score.measures[0].keySignature = { fifths: 1, mode: 'major' };
+      for (const m of score.measures) {
+        m.durationTicks = meter.expectedTicks;
+        m.notes = m.notes.filter((n) => n.onsetTick + n.durationTicks <= meter.expectedTicks);
+        m.rests = m.rests.filter((r) => r.onsetTick + r.durationTicks <= meter.expectedTicks);
+      }
+
+      const compiled = compileScoreToMei(score);
+      expect(compiled.meiXml).toContain(
+        `meter.count="${meter.numerator}" meter.unit="${meter.denominator}"`,
+      );
+      expect(compiled.meiXml).toContain('key.sig="1s" key.mode="major"');
+
+      const opts = buildVerovioOptions(score.pageSetup, compiled.hasManualBreaks);
+      const engraved = await engraveMei(compiled.meiXml, opts);
+      expect(engraved.pageCount).toBeGreaterThanOrEqual(1);
+      expect(engraved.pages[0]).toContain('class="meterSig"');
+      expect(engraved.pages[0]).toContain('class="keySig"');
+    }
+  });
 });

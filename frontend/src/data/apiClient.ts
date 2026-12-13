@@ -246,6 +246,46 @@ export async function listAudioDevicesApi(): Promise<AudioDeviceListResult> {
   };
 }
 
+export interface RecorderStatusResponse {
+  isRecording: boolean;
+  isMonitoring: boolean;
+  elapsedSec: number;
+  durationMs: number;
+  deviceId: number | null;
+  deviceName: string | null;
+  takeId: string | null;
+  projectId: string | null;
+}
+
+export async function getRecorderStatusApi(): Promise<RecorderStatusResponse> {
+  const raw = await apiJson<Record<string, unknown>>('/api/audio/recorder/status');
+  const durationMsRaw = raw.durationMs ?? raw.duration_ms;
+  const durationMs =
+    typeof durationMsRaw === 'number' && Number.isFinite(durationMsRaw) ? durationMsRaw : 0;
+  const elapsedRaw = raw.elapsedSec ?? raw.elapsed_sec;
+  const elapsedSec =
+    typeof elapsedRaw === 'number' && Number.isFinite(elapsedRaw)
+      ? elapsedRaw
+      : durationMs / 1000;
+  const deviceIdRaw = raw.deviceId ?? raw.device_id;
+  return {
+    isRecording: Boolean(raw.isRecording ?? raw.is_recording ?? false),
+    isMonitoring: Boolean(raw.isMonitoring ?? raw.is_monitoring ?? false),
+    elapsedSec,
+    durationMs,
+    deviceId: typeof deviceIdRaw === 'number' ? deviceIdRaw : null,
+    deviceName:
+      typeof (raw.deviceName ?? raw.device_name) === 'string'
+        ? String(raw.deviceName ?? raw.device_name)
+        : null,
+    takeId:
+      typeof (raw.takeId ?? raw.take_id) === 'string'
+        ? String(raw.takeId ?? raw.take_id)
+        : null,
+    projectId: typeof raw.projectId === 'string' ? raw.projectId : null,
+  };
+}
+
 export async function startAudioMonitorApi(options: {
   deviceId?: number | null;
   simulated?: boolean;

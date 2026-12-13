@@ -354,14 +354,52 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     const toolbarText = await page.getByTestId('canvas-toolbar').innerText();
     expect(toolbarText).toMatch(/A4 43[0-4]\.\d Hz/);
 
+    // 1b. Change Key Signature (G Major) & Time Signature (3/4 preset + custom odd 11/16) right from Canvas Toolbar
+    await page.getByTestId('toolbar-key-select').selectOption('1:major');
+    await expect(page.getByTestId('export-toast')).toContainText('Key signature: G Major', {
+      timeout: 15_000,
+    });
+    await expect
+      .poll(async () => await page1.locator('g.keySig').count(), { timeout: 10_000 })
+      .toBeGreaterThan(0);
+
+    // Preset 3/4 via Time Signature popover
+    await page.getByTestId('toolbar-meter-select').click();
+    await expect(page.getByTestId('toolbar-meter-popover')).toBeVisible();
+    await page.getByTestId('toolbar-meter-preset-3-4').click();
+    await expect(page.getByTestId('toolbar-meter-select')).toContainText('3/4');
+    await expect(page.getByTestId('export-toast')).toContainText('Time signature: 3/4', {
+      timeout: 15_000,
+    });
+
+    // Custom odd meter 11/16 via independent top/bottom controls
+    await page.getByTestId('toolbar-meter-select').click();
+    await expect(page.getByTestId('toolbar-meter-popover')).toBeVisible();
+    await page.getByTestId('toolbar-meter-num-input').fill('11');
+    await page.getByTestId('toolbar-meter-den-select').selectOption('16');
+    await page.getByTestId('toolbar-meter-apply-btn').click();
+    await expect(page.getByTestId('toolbar-meter-select')).toContainText('11/16');
+    await expect(page.getByTestId('export-toast')).toContainText('Time signature: 11/16', {
+      timeout: 15_000,
+    });
+    await expect
+      .poll(async () => await page1.locator('g.meterSig').count(), { timeout: 10_000 })
+      .toBeGreaterThan(0);
+    await expect
+      .poll(async () => await page1.locator('g.note[id]').count(), { timeout: 10_000 })
+      .toBeGreaterThan(0);
+
     const liveScreenshotPath = process.env.RUBATO_LIVE_SCREENSHOT_PATH;
     if (liveScreenshotPath) {
       await page.screenshot({ path: liveScreenshotPath, fullPage: false });
     }
 
-    // 2. Live backend Layer 2 /requantize
+    // 2. Live backend Layer 2 /requantize + verify Musicality Inspector mirrors Key & custom 11/16 Meter
     await page.getByTestId('inspector-tab-musicality').click();
     await expect(page.getByTestId('musicality-inspector-panel')).toBeVisible();
+    await expect(page.getByTestId('inspector-key-select')).toHaveValue('1:major');
+    await expect(page.getByTestId('inspector-meter-num-input')).toHaveValue('11');
+    await expect(page.getByTestId('inspector-meter-den-select')).toHaveValue('16');
     await page.getByTestId('requantize-unlocked-btn').click();
     await expect(page.getByTestId('export-toast')).toContainText('Re-quantized unlocked measures', {
       timeout: 15_000,

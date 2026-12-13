@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -23,6 +23,7 @@ import type {
   PaperSizePreset,
   ScoreTextFontName,
   SmuflFontName,
+  TimeSignature,
 } from '@rubato/schema';
 import { solveFitToPages } from '@/score-engine/fitToPages';
 import {
@@ -33,6 +34,17 @@ import {
   type PaperSurfaceTheme,
 } from '@/score-engine/presets';
 import { getActiveAudioTake, type NoteInspectionDetail } from '@/store/linkageIndex';
+import {
+  MAJOR_KEY_OPTIONS,
+  MINOR_KEY_OPTIONS,
+  TIME_SIGNATURE_DENOMINATORS,
+  TIME_SIGNATURE_OPTIONS,
+  clampTimeSigNumerator,
+  decodeKeySigValue,
+  decodeTimeSigValue,
+  encodeKeySigValue,
+  encodeTimeSigValue,
+} from '@/store/musicalityPresets';
 import { useStudioStore, type InspectorTab } from '@/store/useStudioStore';
 
 export interface RightInspectorProps {
@@ -100,6 +112,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const pushToast = useStudioStore((s) => s.pushToast);
 
   const updateMusicalityParams = useStudioStore((s) => s.updateMusicalityParams);
+  const setKeySignatureOverride = useStudioStore((s) => s.setKeySignatureOverride);
+  const setTimeSignatureOverride = useStudioStore((s) => s.setTimeSignatureOverride);
   const requantizeUnlockedMeasures = useStudioStore((s) => s.requantizeUnlockedMeasures);
   const isRequantizing = useStudioStore((s) => s.isRequantizing);
 
@@ -120,6 +134,22 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const take = getActiveAudioTake(activeProject.audioMeta);
   const mParams = activeProject.musicality?.params;
   const pinnedBarCount = activeProject.pinnedOverrides.pinnedMeasureNumbers.length;
+
+  const activeMeter: TimeSignature = mParams?.timeSigOverride ??
+    score.measures[0]?.timeSignature ?? { numerator: 4, denominator: 4 };
+  const [customMeterNum, setCustomMeterNum] = useState<string>(String(activeMeter.numerator));
+  const [customMeterDen, setCustomMeterDen] = useState<TimeSignature['denominator']>(
+    activeMeter.denominator,
+  );
+  useEffect(() => {
+    setCustomMeterNum(String(activeMeter.numerator));
+    setCustomMeterDen(activeMeter.denominator);
+  }, [activeMeter.numerator, activeMeter.denominator]);
+
+  const encodedMeterOverride = encodeTimeSigValue(mParams?.timeSigOverride);
+  const isCustomMeterOverride =
+    mParams?.timeSigOverride != null &&
+    !TIME_SIGNATURE_OPTIONS.some((o) => o.value === encodedMeterOverride);
 
   const tabs: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
     { id: 'note', label: 'Note', icon: <Link2 className="h-3.5 w-3.5" /> },
@@ -535,6 +565,141 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <p className="mt-0.5 text-[#8E96AA]">
                 Layer 0 audio & Layer 1 ML events stay untouched. {pinnedBarCount} pinned bar(s)
                 survive re-quantization byte-for-byte.
+              </p>
+            </div>
+
+            {/* Key Signature & Time Signature (Presets + Independent Custom Numerator/Denominator) */}
+            <div className="space-y-2.5 rounded-lg border border-[#2A2F3D] bg-[#101217] p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                Key & Time Signature
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[#8E96AA]">Key Signature</span>
+                  <select
+                    data-testid="inspector-key-select"
+                    aria-label="Musicality Key Signature"
+                    value={encodeKeySigValue(mParams.keySigOverride)}
+                    onChange={(e) => {
+                      void setKeySignatureOverride(decodeKeySigValue(e.target.value), false);
+                    }}
+                    className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1.5 text-xs text-[#FCFBF7]"
+                  >
+                    <option value="auto">Auto-Detect</option>
+                    <optgroup label="Major Keys">
+                      {MAJOR_KEY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Minor Keys">
+                      {MINOR_KEY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[#8E96AA]">Time Signature</span>
+                  <select
+                    data-testid="inspector-meter-select"
+                    aria-label="Musicality Time Signature"
+                    value={encodedMeterOverride}
+                    onChange={(e) => {
+                      void setTimeSignatureOverride(decodeTimeSigValue(e.target.value), false);
+                    }}
+                    className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1.5 font-mono-tabular text-xs text-[#FCFBF7]"
+                  >
+                    <option value="auto">Auto-Detect</option>
+                    {TIME_SIGNATURE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    {isCustomMeterOverride && mParams.timeSigOverride && (
+                      <option value={encodedMeterOverride}>
+                        Custom ({mParams.timeSigOverride.numerator}/
+                        {mParams.timeSigOverride.denominator})
+                      </option>
+                    )}
+                  </select>
+                </label>
+              </div>
+
+              {/* Independent Custom Meter (Top 1-32 / Bottom 1,2,4,8,16,32) */}
+              <div className="space-y-1 pt-0.5">
+                <div className="flex items-center justify-between text-[10px] text-[#8E96AA]">
+                  <span>Custom Meter (Top 1–32 / Bottom)</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={32}
+                    step={1}
+                    aria-label="Inspector Custom Meter Numerator"
+                    data-testid="inspector-meter-num-input"
+                    value={customMeterNum}
+                    onChange={(e) => setCustomMeterNum(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const num = clampTimeSigNumerator(Number(customMeterNum));
+                        setCustomMeterNum(String(num));
+                        void setTimeSignatureOverride(
+                          { numerator: num, denominator: customMeterDen },
+                          false,
+                        );
+                      }
+                    }}
+                    className="w-16 rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1 text-center font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                  />
+                  <span className="font-mono-tabular text-xs font-semibold text-[#7D8599]">/</span>
+                  <select
+                    aria-label="Inspector Custom Meter Denominator"
+                    data-testid="inspector-meter-den-select"
+                    value={customMeterDen}
+                    onChange={(e) => {
+                      const nextDen = Number(e.target.value) as TimeSignature['denominator'];
+                      setCustomMeterDen(nextDen);
+                      const num = clampTimeSigNumerator(Number(customMeterNum));
+                      void setTimeSignatureOverride({ numerator: num, denominator: nextDen }, false);
+                    }}
+                    className="w-16 rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1 text-center font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none cursor-pointer"
+                  >
+                    {TIME_SIGNATURE_DENOMINATORS.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="inspector-meter-apply-btn"
+                    onClick={() => {
+                      const num = clampTimeSigNumerator(Number(customMeterNum));
+                      setCustomMeterNum(String(num));
+                      void setTimeSignatureOverride(
+                        { numerator: num, denominator: customMeterDen },
+                        false,
+                      );
+                    }}
+                    className="ml-auto rounded border border-[#E5A93C]/45 bg-[#E5A93C]/15 px-2.5 py-1 text-[11px] font-medium text-[#E5A93C] hover:bg-[#E5A93C]/25 cursor-pointer"
+                  >
+                    Set
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-[10px] leading-relaxed text-[#7D8599]">
+                Changing key or meter on the Canvas Toolbar applies immediately; here, click{' '}
+                <span className="text-[#C8CDD9]">Apply to Unlocked Bars</span> to re-spell & re-bar
+                while keeping pinned bars protected.
               </p>
             </div>
 

@@ -17,6 +17,12 @@ import {
   midiToSpelledPitch,
 } from './commands';
 import { spelledPitchToMidi } from './linkageIndex';
+import {
+  MAJOR_KEY_OPTIONS,
+  MINOR_KEY_OPTIONS,
+  TIME_SIGNATURE_OPTIONS,
+  respellPitchForKeySignature,
+} from './musicalityPresets';
 import { useStudioStore } from './useStudioStore';
 
 describe('Reversible Studio Command Stack & Fit-to-Pages Solver', () => {
@@ -156,5 +162,76 @@ describe('Reversible Studio Command Stack & Fit-to-Pages Solver', () => {
     const rec4 = solveFitToPages(pageSetup, 3, 4);
     expect(rec4.verovioUnit).toBeGreaterThan(pageSetup.verovioUnit);
     expect(rec4.verovioUnit).toBeLessThanOrEqual(11.0);
+  });
+
+  it('respells pitches losslessly across all 15 keys and supports undoable Key & custom odd Time Signature overrides', async () => {
+    expect(MAJOR_KEY_OPTIONS).toHaveLength(15);
+    expect(MINOR_KEY_OPTIONS).toHaveLength(15);
+    expect(TIME_SIGNATURE_OPTIONS.length).toBeGreaterThanOrEqual(9);
+
+    // Every fifths (-7..+7) x 12 pitch classes preserves exact MIDI pitch
+    for (let fifths = -7; fifths <= 7; fifths++) {
+      for (let midi = 60; midi < 72; midi++) {
+        const input = midiToSpelledPitch(midi, false);
+        const respelled = respellPitchForKeySignature(input, fifths);
+        expect(spelledPitchToMidi(respelled)).toBe(midi);
+      }
+    }
+
+    // Spot-check diatonic spellings
+    expect(respellPitchForKeySignature({ step: 'G', alter: -1, octave: 4 }, 1)).toEqual({
+      step: 'F',
+      alter: 1,
+      octave: 4,
+    });
+    expect(respellPitchForKeySignature({ step: 'D', alter: 1, octave: 4 }, -3)).toEqual({
+      step: 'E',
+      alter: -1,
+      octave: 4,
+    });
+    expect(respellPitchForKeySignature({ step: 'B', alter: 0, octave: 3 }, -6)).toEqual({
+      step: 'C',
+      alter: -1,
+      octave: 4,
+    });
+
+    // Store-level Key & custom odd Time Signature (11/16) with Undo/Redo & preserved metadata
+    useStudioStore.getState().replaceActiveProject(getBundledNocturneBundle());
+    const origTitle = useStudioStore.getState().activeProject.score.metadata.title;
+
+    await useStudioStore.getState().setKeySignatureOverride({ fifths: 1, mode: 'major' }, true);
+    expect(useStudioStore.getState().activeProject.musicality?.params.keySigOverride).toEqual({
+      fifths: 1,
+      mode: 'major',
+    });
+    expect(useStudioStore.getState().activeProject.score.measures[0].keySignature).toEqual({
+      fifths: 1,
+      mode: 'major',
+    });
+    expect(useStudioStore.getState().activeProject.score.metadata.title).toBe(origTitle);
+
+    await useStudioStore
+      .getState()
+      .setTimeSignatureOverride({ numerator: 11, denominator: 16 }, true);
+    expect(useStudioStore.getState().activeProject.musicality?.params.timeSigOverride).toEqual({
+      numerator: 11,
+      denominator: 16,
+    });
+    expect(useStudioStore.getState().activeProject.score.measures[0].timeSignature).toEqual({
+      numerator: 11,
+      denominator: 16,
+    });
+
+    // Undo restores 4/4, second Undo restores original C Minor
+    useStudioStore.getState().undo();
+    expect(useStudioStore.getState().activeProject.score.measures[0].timeSignature).toEqual({
+      numerator: 4,
+      denominator: 4,
+    });
+    useStudioStore.getState().undo();
+    expect(useStudioStore.getState().activeProject.score.measures[0].keySignature).toEqual({
+      fifths: -3,
+      mode: 'minor',
+    });
   });
 });

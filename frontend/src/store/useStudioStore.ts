@@ -3,6 +3,7 @@ import { immer } from 'zustand/middleware/immer';
 import type {
   CopilotSettings,
   CopilotSuggestion,
+  KeySignature,
   MusicalityParams,
   NotatedDuration,
   PageMarginsMm,
@@ -14,6 +15,7 @@ import type {
   SmuflFontName,
   SpelledPitch,
   StaffNumber,
+  TimeSignature,
   TranscriptionProviderSettings,
 } from '@rubato/schema';
 import {
@@ -48,7 +50,11 @@ import {
   midiToSpelledPitch,
   type StudioCommand,
 } from './commands';
-import { buildLinkageIndex, spelledPitchToMidi } from './linkageIndex';
+import { buildLinkageIndex, formatKeySignature, spelledPitchToMidi } from './linkageIndex';
+import {
+  computeMeasureDurationTicks,
+  respellPitchForKeySignature,
+} from './musicalityPresets';
 
 export type StudioMode = 'library' | 'studio' | 'score' | 'engrave';
 export type InspectorTab = 'note' | 'musicality' | 'engraving' | 'copilot';
@@ -179,6 +185,14 @@ interface StudioState {
 
   // Non-destructive Layer 2 Musicality
   updateMusicalityParams: (patch: Partial<MusicalityParams>) => void;
+  setKeySignatureOverride: (
+    override: KeySignature | null,
+    applyImmediately?: boolean,
+  ) => Promise<void>;
+  setTimeSignatureOverride: (
+    override: TimeSignature | null,
+    applyImmediately?: boolean,
+  ) => Promise<void>;
   requantizeUnlockedMeasures: () => Promise<void>;
 
   // M5 Copilot & Settings
@@ -746,11 +760,262 @@ export const useStudioStore = create<StudioState>()(
       state.executeCommand(cmd);
     },
 
+    setKeySignatureOverride: async (override, applyImmediately = false) => {
+      const state = get();
+      const projectId = state.activeProject.manifest.projectId;
+      const beforeScore = structuredClone(state.activeProject.score);
+      const beforeMusicality = structuredClone(state.activeProject.musicality);
+      const prevMetadata = structuredClone(state.activeProject.score.metadata);
+      const keyLabel = override
+        ? formatKeySignature(override.fifths, override.mode)
+        : 'Auto-Detect';
+
+      // Immediate responsive local update (Layer 2 param + Layer 3 key signature & enharmonic respelling)
+      set((s) => {
+        if (s.activeProject.musicality) {
+          s.activeProject.musicality.params.keySigOverride = override ? { ...override } : null;
+        }
+        if (override && s.activeProject.score.measures.length > 0) {
+          s.activeProject.score.measures[0].keySignature = { ...override };
+          for (const m of s.activeProject.score.measures) {
+            if (m.userPinned) continue;
+            for (const n of m.notes) {
+              if (n.userPinned) continue;
+              n.pitch = respellPitchForKeySignature(n.pitch, override.fifths);
+            }
+          }
+        }
+        s.activeProject.manifest.updatedAtIso = new Date().toISOString();
+        s.projectCache[projectId] = s.activeProject;
+      });
+
+      const canBackendRequantize =
+        applyImmediately &&
+        state.backendConnected &&
+        state.activeProject.performance !== null &&
+        get().activeProject.musicality !== null;
+
+      if (canBackendRequantize) {
+        const params = get().activeProject.musicality!.params;
+        const pinnedCount = get().activeProject.pinnedOverrides.pinnedMeasureNumbers.length;
+        set((s) => {
+          s.isRequantizing = true;
+        });
+        try {
+          const updated = await requantizeProjectApi(projectId, {
+            params,
+            beatAnchors: get().activeProject.musicality?.tempoMap.anchors ?? [],
+            pinnedOverrides: get().activeProject.pinnedOverrides,
+          });
+          // Defensively preserve user-edited metadata fields across backend re-quantize
+          updated.score.metadata = {
+            ...updated.score.metadata,
+            title: prevMetadata.title || updated.score.metadata.title,
+            subtitle: prevMetadata.subtitle ?? updated.score.metadata.subtitle,
+            composer: prevMetadata.composer ?? updated.score.metadata.composer,
+            arranger: prevMetadata.arranger ?? updated.score.metadata.arranger,
+            copyright: prevMetadata.copyright ?? updated.score.metadata.copyright,
+          };
+          const afterScore = structuredClone(updated.score);
+          const afterMusicality = structuredClone(updated.musicality);
+          const cmd: StudioCommand = {
+            id: `cmd_keysig_${Date.now().toString(36)}`,
+            type: 'update_musicality_params',
+            description: `Set key signature to ${keyLabel}`,
+            timestampIso: new Date().toISOString(),
+            apply(b) {
+              b.score = structuredClone(afterScore);
+              b.musicality = structuredClone(afterMusicality);
+            },
+            invert(b) {
+              b.score = structuredClone(beforeScore);
+              b.musicality = structuredClone(beforeMusicality);
+            },
+          };
+          set((s) => {
+            s.activeProject = updated;
+            s.projectCache[projectId] = updated;
+            s.lastSavedIso = updated.manifest.updatedAtIso;
+            s.isRequantizing = false;
+            s.undoStack.push(cmd);
+            if (s.undoStack.length > 100) s.undoStack.shift();
+            s.redoStack = [];
+          });
+          get().pushToast(
+            'success',
+            `Key signature: ${keyLabel}`,
+            `Re-spelled unlocked bars (${pinnedCount} pinned preserved)`,
+          );
+          return;
+        } catch {
+          set((s) => {
+            s.isRequantizing = false;
+          });
+          // Keep the local responsive update below
+        }
+      }
+
+      const afterScore = structuredClone(get().activeProject.score);
+      const afterMusicality = structuredClone(get().activeProject.musicality);
+      const cmd: StudioCommand = {
+        id: `cmd_keysig_${Date.now().toString(36)}`,
+        type: 'update_musicality_params',
+        description: `Set key signature to ${keyLabel}`,
+        timestampIso: new Date().toISOString(),
+        apply(b) {
+          b.score = structuredClone(afterScore);
+          b.musicality = structuredClone(afterMusicality);
+        },
+        invert(b) {
+          b.score = structuredClone(beforeScore);
+          b.musicality = structuredClone(beforeMusicality);
+        },
+      };
+      set((s) => {
+        s.undoStack.push(cmd);
+        if (s.undoStack.length > 100) s.undoStack.shift();
+        s.redoStack = [];
+      });
+      if (get().backendConnected) {
+        void get().saveActiveProjectToBackend();
+      }
+      if (applyImmediately) {
+        get().pushToast('success', `Key signature: ${keyLabel}`);
+      }
+    },
+
+    setTimeSignatureOverride: async (override, applyImmediately = false) => {
+      const state = get();
+      const projectId = state.activeProject.manifest.projectId;
+      const beforeScore = structuredClone(state.activeProject.score);
+      const beforeMusicality = structuredClone(state.activeProject.musicality);
+      const prevMetadata = structuredClone(state.activeProject.score.metadata);
+      const meterLabel = override ? `${override.numerator}/${override.denominator}` : 'Auto-Detect';
+
+      // Immediate responsive local update (Layer 2 param + Layer 3 time signature)
+      set((s) => {
+        if (s.activeProject.musicality) {
+          s.activeProject.musicality.params.timeSigOverride = override ? { ...override } : null;
+        }
+        if (override && s.activeProject.score.measures.length > 0) {
+          s.activeProject.score.measures[0].timeSignature = { ...override };
+          const targetTicks = computeMeasureDurationTicks(override, s.activeProject.score.ppq);
+          for (const m of s.activeProject.score.measures) {
+            if (m.userPinned) continue;
+            const maxNoteEnd = m.notes.reduce(
+              (acc, n) => Math.max(acc, n.onsetTick + n.durationTicks),
+              0,
+            );
+            if (maxNoteEnd <= targetTicks) {
+              m.durationTicks = targetTicks;
+            }
+          }
+        }
+        s.activeProject.manifest.updatedAtIso = new Date().toISOString();
+        s.projectCache[projectId] = s.activeProject;
+      });
+
+      const canBackendRequantize =
+        applyImmediately &&
+        state.backendConnected &&
+        state.activeProject.performance !== null &&
+        get().activeProject.musicality !== null;
+
+      if (canBackendRequantize) {
+        const params = get().activeProject.musicality!.params;
+        const pinnedCount = get().activeProject.pinnedOverrides.pinnedMeasureNumbers.length;
+        set((s) => {
+          s.isRequantizing = true;
+        });
+        try {
+          const updated = await requantizeProjectApi(projectId, {
+            params,
+            beatAnchors: get().activeProject.musicality?.tempoMap.anchors ?? [],
+            pinnedOverrides: get().activeProject.pinnedOverrides,
+          });
+          updated.score.metadata = {
+            ...updated.score.metadata,
+            title: prevMetadata.title || updated.score.metadata.title,
+            subtitle: prevMetadata.subtitle ?? updated.score.metadata.subtitle,
+            composer: prevMetadata.composer ?? updated.score.metadata.composer,
+            arranger: prevMetadata.arranger ?? updated.score.metadata.arranger,
+            copyright: prevMetadata.copyright ?? updated.score.metadata.copyright,
+          };
+          const afterScore = structuredClone(updated.score);
+          const afterMusicality = structuredClone(updated.musicality);
+          const cmd: StudioCommand = {
+            id: `cmd_timesig_${Date.now().toString(36)}`,
+            type: 'update_musicality_params',
+            description: `Set time signature to ${meterLabel}`,
+            timestampIso: new Date().toISOString(),
+            apply(b) {
+              b.score = structuredClone(afterScore);
+              b.musicality = structuredClone(afterMusicality);
+            },
+            invert(b) {
+              b.score = structuredClone(beforeScore);
+              b.musicality = structuredClone(beforeMusicality);
+            },
+          };
+          set((s) => {
+            s.activeProject = updated;
+            s.projectCache[projectId] = updated;
+            s.lastSavedIso = updated.manifest.updatedAtIso;
+            s.isRequantizing = false;
+            s.undoStack.push(cmd);
+            if (s.undoStack.length > 100) s.undoStack.shift();
+            s.redoStack = [];
+          });
+          get().pushToast(
+            'success',
+            `Time signature: ${meterLabel}`,
+            `Re-barred unlocked measures (${pinnedCount} pinned preserved)`,
+          );
+          return;
+        } catch {
+          set((s) => {
+            s.isRequantizing = false;
+          });
+          // Keep local update below
+        }
+      }
+
+      const afterScore = structuredClone(get().activeProject.score);
+      const afterMusicality = structuredClone(get().activeProject.musicality);
+      const cmd: StudioCommand = {
+        id: `cmd_timesig_${Date.now().toString(36)}`,
+        type: 'update_musicality_params',
+        description: `Set time signature to ${meterLabel}`,
+        timestampIso: new Date().toISOString(),
+        apply(b) {
+          b.score = structuredClone(afterScore);
+          b.musicality = structuredClone(afterMusicality);
+        },
+        invert(b) {
+          b.score = structuredClone(beforeScore);
+          b.musicality = structuredClone(beforeMusicality);
+        },
+      };
+      set((s) => {
+        s.undoStack.push(cmd);
+        if (s.undoStack.length > 100) s.undoStack.shift();
+        s.redoStack = [];
+      });
+      if (get().backendConnected) {
+        void get().saveActiveProjectToBackend();
+      }
+      if (applyImmediately) {
+        get().pushToast('success', `Time signature: ${meterLabel}`);
+      }
+    },
+
     requantizeUnlockedMeasures: async () => {
       const state = get();
       const projectId = state.activeProject.manifest.projectId;
       const params = state.activeProject.musicality?.params;
       if (!params) return;
+
+      const prevMetadata = structuredClone(state.activeProject.score.metadata);
 
       set((s) => {
         s.isRequantizing = true;
@@ -765,6 +1030,14 @@ export const useStudioStore = create<StudioState>()(
             beatAnchors: state.activeProject.musicality?.tempoMap.anchors ?? [],
             pinnedOverrides: state.activeProject.pinnedOverrides,
           });
+          updated.score.metadata = {
+            ...updated.score.metadata,
+            title: prevMetadata.title || updated.score.metadata.title,
+            subtitle: prevMetadata.subtitle ?? updated.score.metadata.subtitle,
+            composer: prevMetadata.composer ?? updated.score.metadata.composer,
+            arranger: prevMetadata.arranger ?? updated.score.metadata.arranger,
+            copyright: prevMetadata.copyright ?? updated.score.metadata.copyright,
+          };
           set((s) => {
             s.activeProject = updated;
             s.projectCache[projectId] = updated;
@@ -792,8 +1065,20 @@ export const useStudioStore = create<StudioState>()(
         (bundle) => {
           const p = bundle.musicality?.params;
           if (!p) return;
+          if (p.keySigOverride && bundle.score.measures.length > 0) {
+            bundle.score.measures[0].keySignature = { ...p.keySigOverride };
+          }
+          if (p.timeSigOverride && bundle.score.measures.length > 0) {
+            bundle.score.measures[0].timeSignature = { ...p.timeSigOverride };
+          }
           for (const m of bundle.score.measures) {
             if (m.userPinned) continue;
+            if (p.keySigOverride) {
+              for (const n of m.notes) {
+                if (n.userPinned) continue;
+                n.pitch = respellPitchForKeySignature(n.pitch, p.keySigOverride.fifths);
+              }
+            }
             if (p.handSplitStrategy === 'fixed_split') {
               for (const n of m.notes) {
                 if (n.userPinned) continue;

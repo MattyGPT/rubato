@@ -706,11 +706,11 @@ export const RubatoStudioApp: React.FC = () => {
       {/* M5 Engine, Tailscale GPU & Optional LLM Copilot Settings Modal */}
       <SettingsModal open={settingsModalOpen} onClose={() => setSettingsModalOpen(false)} />
 
-      {/* Studio Notification Toast (bottom-right, clear of Piano Roll keyboard gutter & TransportBar) */}
+      {/* Studio Notification Toast (bottom-center, non-blocking, clear of Piano Roll gutter & Inspector buttons) */}
       {toast && (
         <div
           data-testid="export-toast"
-          className={`no-print fixed bottom-4 right-4 z-50 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 shadow-xl ${
+          className={`no-print pointer-events-none fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 shadow-xl ${
             toast.kind === 'error'
               ? 'border-[#E05263]/50 bg-[#1F1519] text-[#F8B4BD]'
               : 'border-[#3DB8A8]/45 bg-[#171A21] text-[#FCFBF7]'
@@ -733,7 +733,7 @@ export const RubatoStudioApp: React.FC = () => {
             type="button"
             aria-label="Dismiss notification"
             onClick={dismissToast}
-            className="ml-2 text-[#7D8599] hover:text-[#FCFBF7] cursor-pointer"
+            className="pointer-events-auto ml-2 text-[#7D8599] hover:text-[#FCFBF7] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />
           </button>

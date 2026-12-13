@@ -122,13 +122,32 @@ function formatTstamp(onsetTick: number, ppq: number, timeSig: TimeSignature): s
 }
 
 function getBeatGroupTicks(ppq: number, timeSig: TimeSignature): number {
-  // Compound meters (6/8, 9/8, 12/8) group in dotted-quarter (3 eighth notes = 1.5 * ppq)
-  if (timeSig.denominator === 8 && timeSig.numerator % 3 === 0 && timeSig.numerator >= 6) {
-    return Math.round(ppq * 1.5);
-  }
-  // Standard meters group by quarter note (ppq) or half-measure for 2/2
-  if (timeSig.denominator === 2) {
+  const { numerator, denominator } = timeSig;
+  if (denominator === 1) {
     return ppq * 2;
+  }
+  if (denominator === 2) {
+    return ppq * 2;
+  }
+  if (denominator === 8) {
+    // Compound meters (6/8, 9/8, 12/8, etc.) group in dotted-quarter (3 eighths = 1.5 * ppq)
+    if (numerator % 3 === 0 && numerator >= 6) {
+      return Math.round(ppq * 1.5);
+    }
+    return ppq;
+  }
+  if (denominator === 16) {
+    // Compound 16th meters (6/16, 9/16, 12/16) group in 3 sixteenths; odd meters (e.g. 11/16) in 2 sixteenths
+    if (numerator % 3 === 0 && numerator >= 6) {
+      return Math.round(ppq * 0.75);
+    }
+    return Math.round(ppq * 0.5);
+  }
+  if (denominator === 32) {
+    if (numerator % 3 === 0 && numerator >= 6) {
+      return Math.round(ppq * 0.375);
+    }
+    return Math.round(ppq * 0.25);
   }
   return ppq;
 }
