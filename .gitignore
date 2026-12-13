@@ -1,0 +1,70 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Python / ML
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.coverage
+htmlcov/
+
+# Node / Frontend / Electron / Tauri
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+.eslintcache
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+desktop/out/
+desktop/dist/
+src-tauri/target/
+
+# Large Media, Model Weights, SoundFonts & Local Projects
+models/weights/
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.sf2
+*.sf3
+*.sfz
+*.wav
+*.flac
+*.mp3
+*.pscribe
+*.pscribe.zip
+!tests/fixtures/**/*.mid
+!tests/fixtures/**/*.musicxml
+!tests/fixtures/**/*.mei
+!tests/fixtures/**/*.json
+
+# Secrets & Environment
+.env
+.env.local
+.env.*.local
+
+# Logs & Scratch
+logs/
+*.log
+tmp/
+.tmp/
