@@ -16,7 +16,13 @@ Non-Hierarchical Transformer + Neural Semi-CRF + CC64 sustain pedal head):
 
 from __future__ import annotations
 
+import importlib.resources
 import math
+import os
+import threading
+import warnings
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +52,73 @@ TRANSKUN_SAMPLE_RATE = 44100
 TRANSKUN_WINDOW_SEC = 16.0
 TRANSKUN_HOP_SEC = 8.0
 TRANSKUN_FRAME_HOP_SEC = 0.020  # 50 Hz output frame / pedal curve rate
+TRANSKUN_DEFAULT_CPU_THREADS = 6
+TRANSKUN_PEDAL_SUSTAIN_PITCH = -64
+TRANSKUN_PEDAL_SOFT_PITCH = -67
+
+
+@dataclass(slots=True)
+class _DecodedTranskunEvent:
+    """Internal decoded Semi-CRF event (piano note or CC64/CC67 pedal interval)."""
+
+    start_sec: float
+    end_sec: float
+    pitch: int
+    velocity: int
+    has_onset: bool
+    has_offset: bool
+    onset_confidence: float
+    frame_confidence: float
+
+
+def _resolve_native_transkun_paths() -> tuple[Path, Path] | None:
+    """Locate bundled ``pretrained/2.0.conf`` and ``pretrained/2.0.pt`` via importlib.resources."""
+    try:
+        pkg_files = importlib.resources.files("transkun")
+        conf_path = Path(str(pkg_files.joinpath("pretrained/2.0.conf")))
+        weight_path = Path(str(pkg_files.joinpath("pretrained/2.0.pt")))
+        if conf_path.is_file() and weight_path.is_file():
+            return conf_path, weight_path
+    except Exception:
+        return None
+    return None
+
+
+def _apply_sustain_effective_offsets(
+    notes: list[PerformanceNote],
+    sustain_intervals_ms: list[tuple[float, float, float]],
+) -> list[PerformanceNote]:
+    """Extend ``effective_offset_ms`` for notes released while CC64 sustain is held."""
+    if not notes or not sustain_intervals_ms:
+        return notes
+
+    by_pitch: dict[int, list[float]] = defaultdict(list)
+    for n in notes:
+        by_pitch[n.pitch_midi].append(n.onset_ms)
+    for onsets in by_pitch.values():
+        onsets.sort()
+
+    updated: list[PerformanceNote] = []
+    for n in notes:
+        eff_end = n.effective_offset_ms
+        for ped_s, ped_e, _ in sustain_intervals_ms:
+            if ped_s <= n.offset_ms < ped_e:
+                eff_end = max(eff_end, ped_e)
+
+        # Cap effective sustain at the next onset of the same key so notes never overlap
+        if eff_end > n.offset_ms:
+            same_pitch_onsets = by_pitch[n.pitch_midi]
+            for next_onset in same_pitch_onsets:
+                if next_onset > n.onset_ms + 1.0:
+                    eff_end = min(eff_end, next_onset)
+                    break
+            eff_end = max(n.offset_ms, round(eff_end, 2))
+
+        if eff_end != n.effective_offset_ms:
+            updated.append(n.model_copy(update={"effective_offset_ms": eff_end}))
+        else:
+            updated.append(n)
+    return updated
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -194,6 +267,9 @@ class TranskunV2Provider:
         self.intra_op_threads = intra_op_threads
         self._forward_session: Any | None = None
         self._heads_session: Any | None = None
+        self._pytorch_model: Any | None = None
+        self._pytorch_device: str | None = None
+        self._pytorch_lock = threading.Lock()
 
     def _has_onnx_weights(self) -> bool:
         fwd = self.weight_manager.get_status("transkun_v2_forward")
@@ -202,10 +278,11 @@ class TranskunV2Provider:
     @staticmethod
     def _has_native_pytorch_transkun() -> bool:
         try:
+            import moduleconf  # type: ignore[import-not-found]  # noqa: F401
             import torch  # noqa: F401
             import transkun  # type: ignore[import-not-found]  # noqa: F401
 
-            return True
+            return _resolve_native_transkun_paths() is not None
         except Exception:
             return False
 
@@ -225,13 +302,23 @@ class TranskunV2Provider:
         if not available:
             fwd_path = self.weight_manager.artifact_path("transkun_v2_forward")
             reason = (
-                f"Transkun V2 ONNX weights not cached at {fwd_path}. "
-                "Download via Model Weight Manager or export with export_transkun_to_onnx()."
+                f"Transkun V2 weights not ready (install `transkun` package or cache ONNX at "
+                f"{fwd_path})."
             )
 
         active_eps = list(eps)
         if pt_ready:
-            active_eps.append("PyTorchTranskunNative")
+            try:
+                import torch
+
+                pt_ep = (
+                    "PyTorchCUDA (Transkun V2)"
+                    if (self.prefer_gpu and torch.cuda.is_available())
+                    else "PyTorchCPU (Transkun V2)"
+                )
+            except Exception:
+                pt_ep = "PyTorchCPU (Transkun V2)"
+            active_eps.insert(0, pt_ep)
 
         return ProviderInfo(
             id=self.id,
@@ -460,21 +547,279 @@ class TranskunV2Provider:
             low_confidence_regions=low_conf,
         )
 
+    def _load_pytorch_model(self) -> tuple[Any, str]:
+        """Lazily load and cache the official Transkun V2 PyTorch checkpoint."""
+        with self._pytorch_lock:
+            if self._pytorch_model is not None and self._pytorch_device is not None:
+                return self._pytorch_model, self._pytorch_device
+
+            import moduleconf  # type: ignore[import-not-found]
+            import torch
+
+            paths = _resolve_native_transkun_paths()
+            if paths is None:
+                raise FileNotFoundError(
+                    "Transkun V2 pretrained checkpoint (pretrained/2.0.pt & 2.0.conf) not found."
+                )
+            conf_path, weight_path = paths
+
+            device = "cuda" if (self.prefer_gpu and torch.cuda.is_available()) else "cpu"
+            if device == "cpu":
+                cpu_count = os.cpu_count() or 4
+                threads = self.intra_op_threads or min(TRANSKUN_DEFAULT_CPU_THREADS, cpu_count)
+                torch.set_num_threads(max(1, threads))
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                warnings.simplefilter("ignore", UserWarning)
+                conf_mgr = moduleconf.parseFromFile(str(conf_path))
+                transkun_cls = conf_mgr["Model"].module.TransKun
+                conf = conf_mgr["Model"].config
+                model = transkun_cls(conf=conf).to(device)
+                checkpoint = torch.load(
+                    str(weight_path), map_location=device, weights_only=False
+                )
+                state_dict = checkpoint.get("best_state_dict") or checkpoint.get("state_dict")
+                if state_dict is None:
+                    raise RuntimeError(
+                        f"Unexpected Transkun checkpoint at {weight_path}: missing state dict"
+                    )
+                model.load_state_dict(state_dict, strict=False)
+                model.eval()
+
+            self._pytorch_model = model
+            self._pytorch_device = device
+            return model, device
+
+    def _decode_pytorch_window_with_confidence(
+        self,
+        model: Any,
+        frames_batch: Any,
+        forced_start_pos: list[int],
+        last_frame_idx: int,
+    ) -> tuple[list[_DecodedTranskunEvent], list[int]]:
+        """Run one Transkun V2 window and extract exact Semi-CRF confidences per event."""
+        import torch
+        import torch.nn.functional as F  # noqa: N812
+
+        crf_batch, ctx_batch = model.processFramesBatch(frames_batch)
+        n_symbols = len(model.targetMIDIPitch)
+        path = crf_batch.decode(forcedStartPos=forced_start_pos, forward=False)
+
+        n_intervals = sum(len(iv) for iv in path)
+        if n_intervals == 0:
+            return [], [0] * n_symbols
+
+        ctx_a_all, ctx_b_all, _, _ = model.fetchIntervalFeaturesBatch(ctx_batch, [path])
+        attr_in = torch.cat([ctx_a_all, ctx_b_all, ctx_a_all * ctx_b_all], dim=-1)
+
+        logits_vel = model.velocityPredictor(attr_in)
+        p_vel = F.softmax(logits_vel, dim=-1)
+        velocity = torch.argmax(p_vel, dim=-1).cpu().detach().tolist()
+
+        of_value_logits, of_presence_logits = model.refinedOFPredictor(attr_in).chunk(2, dim=-1)
+        of_dist = torch.distributions.ContinuousBernoulli(logits=of_value_logits)
+        of_value = torch.clamp((of_dist.mean - 0.5) / 0.99, -0.5, 0.5).cpu().detach().tolist()
+        of_presence = (of_presence_logits > 0).cpu().detach().tolist()
+
+        crf_score = crf_batch.score.detach().cpu()
+        crf_noise = crf_batch.noiseScore.detach().cpu()
+        frame_dur = float(model.hopSize) / float(model.fs)
+
+        events: list[_DecodedTranskunEvent] = []
+        last_p: list[int] = []
+        idx_count = 0
+
+        for sym_idx, event_pitch in enumerate(model.targetMIDIPitch):
+            last_end = 0.0
+            cur_last_p = 0
+
+            for a_frame, b_frame in path[sym_idx]:
+                vel_i = int(velocity[idx_count])
+                off_a, off_b = of_value[idx_count]
+                pres_a, pres_b = of_presence[idx_count]
+
+                start_s = (a_frame + float(off_a)) * frame_dur
+                end_s = (b_frame + float(off_b)) * frame_dur
+                has_onset = (a_frame > 0) or bool(pres_a)
+                has_offset = (b_frame < last_frame_idx) or bool(pres_b)
+
+                start_s = max(start_s, last_end)
+                end_s = max(end_s, start_s + 1e-6)
+                last_end = end_s
+
+                # Exact Semi-CRF log-odds ratio margin: score[b, a] - sum(noise[a:b])
+                s_ab = float(crf_score[b_frame, a_frame, sym_idx])
+                skip_sum = (
+                    float(crf_noise[a_frame:b_frame, sym_idx].sum()) if b_frame > a_frame else 0.0
+                )
+                margin = max(0.0, s_ab - skip_sum)
+                per_frame_margin = margin / max(1, b_frame - a_frame)
+
+                onset_conf = float(np.clip(1.0 / (1.0 + math.exp(-margin)), 0.50, 0.995))
+                frame_local = 1.0 / (1.0 + math.exp(-3.0 * per_frame_margin))
+                frame_conf = float(
+                    np.clip(0.55 * onset_conf + 0.45 * frame_local, 0.50, 0.995)
+                )
+
+                events.append(
+                    _DecodedTranskunEvent(
+                        start_sec=start_s,
+                        end_sec=end_s,
+                        pitch=int(event_pitch),
+                        velocity=vel_i,
+                        has_onset=has_onset,
+                        has_offset=has_offset,
+                        onset_confidence=onset_conf,
+                        frame_confidence=frame_conf,
+                    )
+                )
+
+                if has_offset:
+                    cur_last_p = b_frame
+                idx_count += 1
+
+            last_p.append(cur_last_p)
+
+        events.sort(key=lambda e: (e.start_sec, e.end_sec, e.pitch))
+        return events, last_p
+
+    def _run_pytorch_sliding_windows(
+        self,
+        model: Any,
+        x_stereo: Any,
+        progress_cb: ProgressCallback | None,
+    ) -> list[_DecodedTranskunEvent]:
+        """Run Transkun V2 sliding windows (16s window / 8s hop) without wasted tail passes."""
+        import torch
+        import torch.nn.functional as F  # noqa: N812
+        from transkun.Util import makeFrame  # type: ignore[import-not-found]
+
+        step_sec = float(getattr(model, "segmentHopSizeInSecond", TRANSKUN_HOP_SEC))
+        seg_sec = float(getattr(model, "segmentSizeInSecond", TRANSKUN_WINDOW_SEC))
+        fs = int(model.fs)
+        hop_size = int(model.hopSize)
+        win_size = int(model.windowSize)
+
+        orig_samples = int(x_stereo.shape[0])
+        orig_dur_sec = orig_samples / float(fs)
+
+        # Transpose to [channels, samples] and pad symmetrically by (seg - step)
+        x = x_stereo.transpose(-1, -2)
+        pad_time_begin = seg_sec - step_sec
+        pad_samples = math.ceil(pad_time_begin * fs)
+        x = F.pad(x, (pad_samples, pad_samples))
+        n_padded = int(x.shape[-1])
+
+        step_samples = math.ceil(step_sec * fs / hop_size) * hop_size
+        seg_samples = math.ceil(seg_sec * fs)
+
+        # Compute only windows that actually intersect the real audio [0, orig_dur_sec)
+        starts: list[int] = []
+        for i in range(0, n_padded, step_samples):
+            begin_time = (i / float(fs)) - pad_time_begin
+            if begin_time >= orig_dur_sec and starts:
+                break
+            starts.append(i)
+
+        start_frame_idx = math.floor(pad_time_begin * fs / hop_size)
+        start_pos = [start_frame_idx] * len(model.targetMIDIPitch)
+        last_frame_idx = round(seg_samples / hop_size)
+        events_by_pitch: dict[int, list[_DecodedTranskunEvent]] = defaultdict(list)
+
+        with torch.no_grad(), warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            warnings.simplefilter("ignore", FutureWarning)
+
+            for win_idx, i in enumerate(starts):
+                if progress_cb:
+                    frac = 0.18 + 0.68 * (win_idx / max(1, len(starts)))
+                    progress_cb(
+                        TranscriptionProgress(
+                            "inference",
+                            frac,
+                            f"Transkun V2 window {win_idx + 1}/{len(starts)}",
+                        )
+                    )
+
+                j = min(i + seg_samples, n_padded)
+                begin_time = (i / float(fs)) - pad_time_begin
+                cur_slice = x[:, i:j]
+                if cur_slice.shape[-1] < seg_samples:
+                    cur_slice = F.pad(cur_slice, (0, seg_samples - cur_slice.shape[-1]))
+
+                cur_frames = makeFrame(cur_slice, hop_size, win_size)
+                cur_events, last_p = self._decode_pytorch_window_with_confidence(
+                    model=model,
+                    frames_batch=cur_frames.unsqueeze(0),
+                    forced_start_pos=start_pos,
+                    last_frame_idx=last_frame_idx,
+                )
+
+                step_frames = int(step_samples // hop_size)
+                start_pos = [max(k - step_frames, 0) for k in last_p]
+
+                for ev in cur_events:
+                    ev.start_sec = max(0.0, ev.start_sec + begin_time)
+                    ev.end_sec = max(ev.start_sec, ev.end_sec + begin_time)
+
+                    # Drop phantom events completely beyond real audio end
+                    if ev.start_sec >= orig_dur_sec:
+                        continue
+                    ev.end_sec = min(ev.end_sec, orig_dur_sec + 0.05)
+
+                    bucket = events_by_pitch[ev.pitch]
+                    if bucket and ev.start_sec < bucket[-1].end_sec:
+                        last_ev = bucket[-1]
+                        if ev.has_onset:
+                            bucket[-1] = ev
+                        else:
+                            last_ev.has_offset = ev.has_offset
+                            last_ev.end_sec = max(ev.end_sec, last_ev.end_sec)
+                            last_ev.onset_confidence = max(
+                                last_ev.onset_confidence, ev.onset_confidence
+                            )
+                            last_ev.frame_confidence = max(
+                                last_ev.frame_confidence, ev.frame_confidence
+                            )
+                        continue
+
+                    if ev.has_onset:
+                        bucket.append(ev)
+
+        # Close any incomplete trailing events and resolve same-pitch overlaps
+        resolved: list[_DecodedTranskunEvent] = []
+        for bucket in events_by_pitch.values():
+            if not bucket:
+                continue
+            bucket[-1].has_offset = True
+            bucket.sort(key=lambda e: (e.start_sec, e.end_sec))
+            cleaned: list[_DecodedTranskunEvent] = []
+            for ev in bucket:
+                if not ev.has_offset or ev.end_sec <= ev.start_sec:
+                    continue
+                if cleaned and cleaned[-1].end_sec > ev.start_sec:
+                    cleaned[-1].end_sec = ev.start_sec
+                if cleaned and cleaned[-1].end_sec <= cleaned[-1].start_sec:
+                    cleaned.pop()
+                cleaned.append(ev)
+            resolved.extend(cleaned)
+
+        resolved.sort(key=lambda e: (e.start_sec, e.end_sec, e.pitch))
+        return resolved
+
     def _transcribe_pytorch_native(
         self,
         audio_path: Path,
         opts: TranscriptionOptions,
         progress_cb: ProgressCallback | None,
     ) -> PerformanceTranscription:
-        """Direct native Python ``transkun`` + PyTorch execution path when installed."""
-        import moduleconf  # type: ignore[import-not-found]
-        import pkg_resources  # type: ignore[import-untyped]
-        import torch  # type: ignore[import-not-found]
-        from transkun.ModelTransformer import TransKun  # type: ignore[import-not-found]
+        """Direct native Python ``transkun`` V2 + PyTorch CPU/GPU execution path."""
+        import torch
 
         if progress_cb:
             progress_cb(
-                TranscriptionProgress("conditioning", 0.1, "Conditioning audio at 44.1 kHz")
+                TranscriptionProgress("conditioning", 0.08, "Conditioning audio at 44.1 kHz")
             )
 
         samples, sr = load_audio_file(audio_path)
@@ -486,50 +831,134 @@ class TranskunV2Provider:
             pitch_norm_threshold_cents=opts.pitch_norm_threshold_cents,
         )
 
-        device = "cuda" if (self.prefer_gpu and torch.cuda.is_available()) else "cpu"
-        conf_path = pkg_resources.resource_filename("transkun", "pretrained/2.0.conf")
-        weight_path = pkg_resources.resource_filename("transkun", "pretrained/2.0.pt")
-
-        conf_mgr = moduleconf.parseFromFile(conf_path)
-        conf = conf_mgr["Model"].module.Config()
-        model = TransKun(conf=conf).to(device)
-        checkpoint = torch.load(weight_path, map_location=device)
-        model.load_state_dict(checkpoint["best_state_dict"], strict=False)
-        model.eval()
+        if conditioned.samples.shape[0] == 0:
+            return PerformanceTranscription(
+                run_id=opts.run_id or make_run_id(self.id),
+                provider_id=self.id,
+                provider_version=self.version,
+                created_at_iso=utc_now_iso(),
+                audio_timeline_hash=compute_audio_file_hash(audio_path),
+                a4_hz_used=conditioned.tuning.detected_a4_hz,
+                notes=[],
+                pedal_events=[],
+                raw_beats=[],
+                low_confidence_regions=[],
+            )
 
         if progress_cb:
-            progress_cb(TranscriptionProgress("inference", 0.5, f"Running Transkun V2 ({device})"))
+            progress_cb(TranscriptionProgress("loading", 0.14, "Loading Transkun V2 checkpoint"))
 
-        stereo = np.stack([conditioned.samples, conditioned.samples], axis=-1)
-        x = torch.from_numpy(stereo).float().to(device)
-        with torch.no_grad():
-            raw_notes = model.transcribe(
-                x, stepInSecond=TRANSKUN_HOP_SEC, segmentSizeInSecond=TRANSKUN_WINDOW_SEC
+        model, device = self._load_pytorch_model()
+
+        stereo = np.stack([conditioned.samples, conditioned.samples], axis=-1).astype(np.float32)
+        x_stereo = torch.from_numpy(stereo).to(device)
+        decoded_events = self._run_pytorch_sliding_windows(model, x_stereo, progress_cb)
+
+        if progress_cb:
+            progress_cb(
+                TranscriptionProgress("decoding", 0.92, "Building Layer 1 notes & pedal events")
             )
 
         notes: list[PerformanceNote] = []
-        for idx, n in enumerate(raw_notes, start=1):
-            onset_ms = round(conditioned.recover_timestamp_ms(float(n.start) * 1000.0), 2)
-            offset_ms = round(conditioned.recover_timestamp_ms(float(n.end) * 1000.0), 2)
-            vel = max(1, min(127, int(round(float(n.velocity)))))
+        sustain_intervals_ms: list[tuple[float, float, float]] = []
+        soft_intervals_ms: list[tuple[float, float, float]] = []
+        note_idx = 0
+
+        for ev in decoded_events:
+            start_ms = max(0.0, round(conditioned.recover_timestamp_ms(ev.start_sec * 1000.0), 2))
+            end_ms = round(conditioned.recover_timestamp_ms(ev.end_sec * 1000.0), 2)
+
+            if ev.pitch == TRANSKUN_PEDAL_SUSTAIN_PITCH:
+                if end_ms > start_ms + 10.0:
+                    sustain_intervals_ms.append((start_ms, end_ms, ev.onset_confidence))
+                continue
+
+            if ev.pitch == TRANSKUN_PEDAL_SOFT_PITCH:
+                if end_ms > start_ms + 10.0:
+                    soft_intervals_ms.append((start_ms, end_ms, ev.onset_confidence))
+                continue
+
+            if not (MIDI_MIN <= ev.pitch <= MIDI_MIN + NUM_PIANO_KEYS - 1):
+                continue
+
+            end_ms = max(start_ms + 10.0, end_ms)
+            if (end_ms - start_ms) < opts.min_note_duration_ms and ev.onset_confidence < 0.70:
+                continue
+
+            note_idx += 1
+            vel = max(1, min(127, int(round(ev.velocity))))
             notes.append(
                 PerformanceNote(
-                    perf_note_id=f"pn_{idx:06d}",
-                    onset_ms=max(0.0, onset_ms),
-                    offset_ms=max(onset_ms + 10.0, offset_ms),
-                    effective_offset_ms=max(onset_ms + 10.0, offset_ms),
-                    pitch_midi=max(21, min(108, int(n.pitch))),
+                    perf_note_id=f"pn_{note_idx:06d}",
+                    onset_ms=start_ms,
+                    offset_ms=end_ms,
+                    effective_offset_ms=end_ms,
+                    pitch_midi=ev.pitch,
                     velocity=vel,
-                    onset_confidence=0.92,
-                    frame_confidence=0.90,
+                    onset_confidence=round(ev.onset_confidence, 3),
+                    frame_confidence=round(ev.frame_confidence, 3),
                     pitch_deviation_cents=round(conditioned.tuning.cents_offset_from_440, 2),
                     source="ml_amt",
                 )
             )
 
         notes.sort(key=lambda n: (n.onset_ms, n.pitch_midi))
+        notes = _apply_sustain_effective_offsets(notes, sustain_intervals_ms)
+
+        pedal_events: list[PedalControlEvent] = []
+        ped_idx = 0
+        for p_start, p_end, p_conf in sorted(sustain_intervals_ms):
+            ped_idx += 1
+            pedal_events.append(
+                PedalControlEvent(
+                    event_id=f"ped_{ped_idx:05d}",
+                    pedal_type="sustain",
+                    time_ms=p_start,
+                    value=127,
+                    confidence=round(p_conf, 3),
+                )
+            )
+            ped_idx += 1
+            pedal_events.append(
+                PedalControlEvent(
+                    event_id=f"ped_{ped_idx:05d}",
+                    pedal_type="sustain",
+                    time_ms=p_end,
+                    value=0,
+                    confidence=round(p_conf, 3),
+                )
+            )
+        for p_start, p_end, p_conf in sorted(soft_intervals_ms):
+            ped_idx += 1
+            pedal_events.append(
+                PedalControlEvent(
+                    event_id=f"ped_{ped_idx:05d}",
+                    pedal_type="soft",
+                    time_ms=p_start,
+                    value=127,
+                    confidence=round(p_conf, 3),
+                )
+            )
+            ped_idx += 1
+            pedal_events.append(
+                PedalControlEvent(
+                    event_id=f"ped_{ped_idx:05d}",
+                    pedal_type="soft",
+                    time_ms=p_end,
+                    value=0,
+                    confidence=round(p_conf, 3),
+                )
+            )
+        pedal_events.sort(key=lambda p: (p.time_ms, p.pedal_type))
+
         if progress_cb:
-            progress_cb(TranscriptionProgress("complete", 1.0, f"Transcribed {len(notes)} notes"))
+            progress_cb(
+                TranscriptionProgress(
+                    "complete",
+                    1.0,
+                    f"Transcribed {len(notes)} notes ({len(sustain_intervals_ms)} pedal spans)",
+                )
+            )
 
         return PerformanceTranscription(
             run_id=opts.run_id or make_run_id(self.id),
@@ -539,7 +968,7 @@ class TranskunV2Provider:
             audio_timeline_hash=compute_audio_file_hash(audio_path),
             a4_hz_used=conditioned.tuning.detected_a4_hz,
             notes=notes,
-            pedal_events=[],
+            pedal_events=pedal_events,
             raw_beats=[],
             low_confidence_regions=compute_low_confidence_regions(notes),
         )
@@ -573,9 +1002,12 @@ def export_transkun_to_onnx(
     Writes ``transkun-v2-forward.onnx`` into the model cache directory.
     """
     import moduleconf  # type: ignore[import-not-found]
-    import pkg_resources  # type: ignore[import-untyped]
-    import torch  # type: ignore[import-not-found]
-    from transkun.ModelTransformer import TransKun  # type: ignore[import-not-found]
+    import torch
+
+    paths = _resolve_native_transkun_paths()
+    if paths is None:
+        raise FileNotFoundError("Installed `transkun` package checkpoint (2.0.pt) not found.")
+    conf_path, weight_path = paths
 
     mgr = get_weight_manager()
     out_path = (
@@ -585,13 +1017,13 @@ def export_transkun_to_onnx(
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    conf_path = pkg_resources.resource_filename("transkun", "pretrained/2.0.conf")
-    weight_path = pkg_resources.resource_filename("transkun", "pretrained/2.0.pt")
-    conf_mgr = moduleconf.parseFromFile(conf_path)
-    conf = conf_mgr["Model"].module.Config()
-    model = TransKun(conf=conf).eval()
-    ckpt = torch.load(weight_path, map_location="cpu")
-    model.load_state_dict(ckpt["best_state_dict"], strict=False)
+    conf_mgr = moduleconf.parseFromFile(str(conf_path))
+    transkun_cls = conf_mgr["Model"].module.TransKun
+    conf = conf_mgr["Model"].config
+    model = transkun_cls(conf=conf).eval()
+    ckpt = torch.load(str(weight_path), map_location="cpu", weights_only=False)
+    state_dict = ckpt.get("best_state_dict") or ckpt.get("state_dict")
+    model.load_state_dict(state_dict, strict=False)
 
     dummy_audio = torch.zeros(
         1, int(TRANSKUN_WINDOW_SEC * TRANSKUN_SAMPLE_RATE), 2, dtype=torch.float32

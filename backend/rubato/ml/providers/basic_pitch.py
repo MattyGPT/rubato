@@ -368,9 +368,19 @@ def _extract_bp_tensor(
     fallback_idx: int,
     optional: bool = False,
 ) -> np.ndarray | None:
+    # Official Spotify Basic Pitch tf2onnx output names:
+    #   StatefulPartitionedCall:0 -> contour (T, 264)
+    #   StatefulPartitionedCall:1 -> note    (T, 88)
+    #   StatefulPartitionedCall:2 -> onset   (T, 88)
+    tf2onnx_aliases = {
+        "contour": ("contour", "statefulpartitionedcall:0"),
+        "note": ("note", "statefulpartitionedcall:1"),
+        "onset": ("onset", "statefulpartitionedcall:2"),
+    }
+    aliases = tf2onnx_aliases.get(keyword, (keyword,))
     arr: np.ndarray | None = None
     for k, v in named.items():
-        if keyword in k:
+        if any(alias in k for alias in aliases):
             arr = v
             break
     if arr is None:

@@ -270,17 +270,22 @@ class TranscriptionProviderRegistry:
 
     def resolve_provider(
         self,
-        provider_id: str = "local_transkun_v2",
+        provider_id: str | None = "local_transkun_v2",
         allow_fallback: bool = True,
     ) -> TranscriptionProvider:
         """Resolve requested provider, optionally falling back to an available local provider."""
-        provider = self.get(provider_id)
+        target_id = (
+            "local_transkun_v2"
+            if not provider_id or provider_id == "auto"
+            else provider_id
+        )
+        provider = self.get(target_id)
         if provider.is_available():
             return provider
         if not allow_fallback:
             info = provider.get_info()
             raise RuntimeError(
-                f"Provider {provider_id!r} is unavailable: "
+                f"Provider {target_id!r} is unavailable: "
                 f"{info.status_reason or 'missing weights/config'}"
             )
         for candidate_id in self.FALLBACK_ORDER:
@@ -291,7 +296,7 @@ class TranscriptionProviderRegistry:
     def transcribe(
         self,
         audio_path: Path,
-        provider_id: str = "local_transkun_v2",
+        provider_id: str | None = "local_transkun_v2",
         options: TranscriptionOptions | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscriptionRunResult:
@@ -299,8 +304,13 @@ class TranscriptionProviderRegistry:
         from rubato.audio.importer import load_audio_file
         from rubato.audio.tuning import estimate_a4_tuning
 
+        requested_id = (
+            "local_transkun_v2"
+            if not provider_id or provider_id == "auto"
+            else provider_id
+        )
         opts = options or TranscriptionOptions()
-        provider = self.resolve_provider(provider_id, allow_fallback=opts.allow_fallback)
+        provider = self.resolve_provider(requested_id, allow_fallback=opts.allow_fallback)
 
         samples, sr = load_audio_file(Path(audio_path))
         audio_duration_ms = (samples.shape[0] / float(sr)) * 1000.0 if sr > 0 else 0.0
@@ -324,7 +334,7 @@ class TranscriptionProviderRegistry:
             detected_a4_hz=tuning.detected_a4_hz,
             cents_offset_from_440=tuning.cents_offset_from_440,
             pitch_normalized=pitch_norm,
-            requested_provider_id=provider_id,
+            requested_provider_id=requested_id,
             actual_provider_id=provider.id,
         )
 

@@ -10,6 +10,7 @@ or subject to the MAESTRO CC BY-NC-SA 4.0 research/personal caveat (Transkun V2)
 from __future__ import annotations
 
 import hashlib
+import importlib.resources
 import os
 import shutil
 import tempfile
@@ -24,7 +25,7 @@ WeightProgressCallback = Callable[[int, int | None, str], None]
 
 @dataclass(frozen=True, slots=True)
 class ModelArtifactSpec:
-    """Metadata describing a downloadable or exportable model weight file."""
+    """Metadata describing a downloadable, package-bundled, or exportable model weight file."""
 
     artifact_id: str
     provider_id: str
@@ -35,6 +36,7 @@ class ModelArtifactSpec:
     approx_size_mb: float
     download_url: str | None = None
     expected_sha256: str | None = None
+    package_resource: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,20 +62,34 @@ class ModelArtifactStatus:
 
 
 DEFAULT_MODEL_ARTIFACTS: dict[str, ModelArtifactSpec] = {
+    "transkun_v2_checkpoint": ModelArtifactSpec(
+        artifact_id="transkun_v2_checkpoint",
+        provider_id="local_transkun_v2",
+        filename="2.0.pt",
+        description=(
+            "Transkun V2 (ISMIR 2024) official pretrained PyTorch checkpoint "
+            "(Non-Hierarchical Transformer + Neural Semi-CRF + CC64 sustain pedal head, "
+            "bundled with the official `transkun` package)."
+        ),
+        license_id="Code: MIT; Pretrained MAESTRO v3 weights: CC BY-NC-SA 4.0",
+        commercial_clean=False,
+        approx_size_mb=53.8,
+        download_url=None,
+        expected_sha256=None,
+        package_resource=("transkun", "pretrained/2.0.pt"),
+    ),
     "transkun_v2_forward": ModelArtifactSpec(
         artifact_id="transkun_v2_forward",
         provider_id="local_transkun_v2",
         filename="transkun-v2-forward.onnx",
         description=(
-            "Transkun V2 (ISMIR 2024) Non-Hierarchical Transformer acoustic encoder "
-            "(ONNX FP32/INT8 for AVX-512/AVX2/NEON & GPU)."
+            "Optional locally-exported Transkun V2 ONNX encoder graph "
+            "(generate via export_transkun_to_onnx() if ONNX Runtime execution is preferred)."
         ),
         license_id="Code: MIT; Pretrained MAESTRO v3 weights: CC BY-NC-SA 4.0",
         commercial_clean=False,
         approx_size_mb=53.0,
-        download_url=(
-            "https://huggingface.co/Yujia-Yan/transkun-v2-onnx/resolve/main/transkun-v2-forward.onnx"
-        ),
+        download_url=None,
         expected_sha256=None,
     ),
     "transkun_v2_heads": ModelArtifactSpec(
@@ -81,14 +97,13 @@ DEFAULT_MODEL_ARTIFACTS: dict[str, ModelArtifactSpec] = {
         provider_id="local_transkun_v2",
         filename="transkun-v2-heads.onnx",
         description=(
-            "Transkun V2 Neural Semi-CRF interval, velocity & CC64 sustain pedal heads (ONNX)."
+            "Optional locally-exported Transkun V2 ONNX Neural Semi-CRF interval, "
+            "velocity & CC64 sustain pedal heads."
         ),
         license_id="Code: MIT; Pretrained MAESTRO v3 weights: CC BY-NC-SA 4.0",
         commercial_clean=False,
         approx_size_mb=3.4,
-        download_url=(
-            "https://huggingface.co/Yujia-Yan/transkun-v2-onnx/resolve/main/transkun-v2-heads.onnx"
-        ),
+        download_url=None,
         expected_sha256=None,
     ),
     "basic_pitch_onnx": ModelArtifactSpec(
@@ -98,7 +113,7 @@ DEFAULT_MODEL_ARTIFACTS: dict[str, ModelArtifactSpec] = {
         description="Spotify Basic Pitch (ICASSP 2022) Harmonic-CQT polyphonic AMT model (ONNX).",
         license_id="Apache-2.0 (code + weights)",
         commercial_clean=True,
-        approx_size_mb=1.9,
+        approx_size_mb=0.23,
         download_url=(
             "https://raw.githubusercontent.com/spotify/basic-pitch/main/"
             "basic_pitch/saved_models/icassp_2022/nmp.onnx"
@@ -106,6 +121,18 @@ DEFAULT_MODEL_ARTIFACTS: dict[str, ModelArtifactSpec] = {
         expected_sha256=None,
     ),
 }
+
+
+def resolve_package_resource_path(package: str, relative_path: str) -> Path | None:
+    """Resolve an installed Python package resource file path using importlib.resources."""
+    try:
+        res = importlib.resources.files(package).joinpath(relative_path)
+        candidate = Path(str(res))
+        if candidate.is_file():
+            return candidate
+    except Exception:
+        return None
+    return None
 
 
 def compute_sha256(path: Path) -> str:
@@ -132,14 +159,21 @@ class ModelWeightManager:
         self,
         cache_dir: Path | str | None = None,
         artifacts: dict[str, ModelArtifactSpec] | None = None,
+        include_installed_packages: bool | None = None,
     ) -> None:
         if cache_dir is None:
             env_dir = os.environ.get("RUBATO_MODEL_CACHE_DIR")
             self.cache_dir = (
                 Path(env_dir) if env_dir else (Path.home() / ".cache" / "rubato" / "models")
             )
+            self.include_installed_packages = (
+                True if include_installed_packages is None else include_installed_packages
+            )
         else:
             self.cache_dir = Path(cache_dir)
+            self.include_installed_packages = (
+                False if include_installed_packages is None else include_installed_packages
+            )
 
         self._specs: dict[str, ModelArtifactSpec] = dict(DEFAULT_MODEL_ARTIFACTS)
         if artifacts:
@@ -157,10 +191,20 @@ class ModelWeightManager:
         spec = self.get_spec(artifact_id)
         return self.cache_dir / spec.provider_id / spec.filename
 
+    def _resolve_existing_path(self, spec: ModelArtifactSpec) -> Path | None:
+        cache_path = self.cache_dir / spec.provider_id / spec.filename
+        if cache_path.is_file():
+            return cache_path
+        if self.include_installed_packages and spec.package_resource is not None:
+            pkg, rel = spec.package_resource
+            return resolve_package_resource_path(pkg, rel)
+        return None
+
     def get_status(self, artifact_id: str, compute_hash: bool = False) -> ModelArtifactStatus:
         spec = self.get_spec(artifact_id)
-        path = self.artifact_path(artifact_id)
-        if not path.is_file():
+        resolved = self._resolve_existing_path(spec)
+        if resolved is None:
+            path = self.artifact_path(artifact_id)
             return ModelArtifactStatus(
                 artifact_id=spec.artifact_id,
                 provider_id=spec.provider_id,
@@ -177,18 +221,18 @@ class ModelWeightManager:
                 description=spec.description,
             )
 
-        size_bytes = path.stat().st_size
+        size_bytes = resolved.stat().st_size
         actual_sha: str | None = None
         verified = size_bytes > 0
         if compute_hash or spec.expected_sha256 is not None:
-            verified, actual_sha = verify_sha256(path, spec.expected_sha256)
+            verified, actual_sha = verify_sha256(resolved, spec.expected_sha256)
             verified = verified and size_bytes > 0
 
         return ModelArtifactStatus(
             artifact_id=spec.artifact_id,
             provider_id=spec.provider_id,
             filename=spec.filename,
-            local_path=str(path),
+            local_path=str(resolved),
             cached=True,
             size_bytes=size_bytes,
             expected_sha256=spec.expected_sha256,
@@ -254,15 +298,22 @@ class ModelWeightManager:
         spec = self.get_spec(artifact_id)
         dst = self.artifact_path(artifact_id)
 
-        if not force and dst.is_file() and dst.stat().st_size > 0:
-            ok, _ = verify_sha256(dst, spec.expected_sha256)
+        existing = self._resolve_existing_path(spec)
+        if not force and existing is not None and existing.stat().st_size > 0:
+            ok, _ = verify_sha256(existing, spec.expected_sha256)
             if ok:
                 if progress_cb:
-                    sz = dst.stat().st_size
+                    sz = existing.stat().st_size
                     progress_cb(sz, sz, f"{spec.filename} already cached and verified")
                 return self.get_status(artifact_id, compute_hash=True)
 
         if not spec.download_url:
+            if spec.package_resource is not None:
+                pkg, rel = spec.package_resource
+                raise ValueError(
+                    f"Artifact {artifact_id!r} is provided by Python package '{pkg}' ({rel}); "
+                    f"install '{pkg}' into the backend environment."
+                )
             raise ValueError(f"Artifact {artifact_id!r} has no configured download_url.")
 
         dst.parent.mkdir(parents=True, exist_ok=True)
