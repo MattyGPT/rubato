@@ -371,18 +371,29 @@ export class PianoSynth {
     const ctx = this.ensureAudioGraph();
     if (!ctx) return;
 
+    const trigger = () => {
+      if (this.disposed || !this.ctx || this.ctx.state === 'closed') return;
+      const clampedDur = Math.max(0.06, Math.min(4.0, durationSec));
+      const key = `audition_${++this.auditionCounter}_${pitchMidi}`;
+      const startSec = this.ctx.currentTime + 0.002;
+      this.noteOn(key, pitchMidi, velocity, hand, startSec);
+      // Audition release bypasses sustain pedal so dragging notes never sticks
+      this.noteOff(key, startSec + clampedDur, true);
+    };
+
     if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {
-        // Autoplay restriction handled gracefully
-      });
+      void ctx
+        .resume()
+        .then(() => {
+          trigger();
+        })
+        .catch(() => {
+          // Autoplay restriction handled gracefully
+        });
+      return;
     }
 
-    const clampedDur = Math.max(0.06, Math.min(4.0, durationSec));
-    const key = `audition_${++this.auditionCounter}_${pitchMidi}`;
-    const startSec = ctx.currentTime + 0.002;
-    this.noteOn(key, pitchMidi, velocity, hand, startSec);
-    // Audition release bypasses sustain pedal so dragging notes never sticks
-    this.noteOff(key, startSec + clampedDur, true);
+    trigger();
   }
 
   /**

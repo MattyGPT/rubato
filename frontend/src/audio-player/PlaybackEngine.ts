@@ -104,7 +104,12 @@ export class PlaybackEngine {
   private customA4Hz: number | null = null;
 
   private anchorTimeSec = 0;
+  private anchorWallSec = 0;
   private anchorPosMs = 0;
+  private clockMode: 'audio' | 'wall' = 'wall';
+  private playGeneration = 0;
+  private loadedProjectId: string | null = null;
+  private loadedTakeId: string | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private lastScheduledMs = -1;
   private scheduledVoiceKeys = new Set<string>();
@@ -113,12 +118,16 @@ export class PlaybackEngine {
   private disposed = false;
 
   constructor(audioContext?: AudioContext | null) {
-    this.ctx = audioContext ?? this.tryCreateAudioContext();
+    this.ctx = audioContext === undefined ? this.tryCreateAudioContext() : audioContext;
     this.synth = new PianoSynth(this.ctx);
     this.stretchPlayer = new TimeStretchPlayer(this.ctx);
     this.connectMixerGraph();
     this.applyCrossfadeGains();
     this.applyTuning();
+  }
+
+  public isDisposed(): boolean {
+    return this.disposed;
   }
 
   private tryCreateAudioContext(): AudioContext | null {
@@ -163,19 +172,33 @@ export class PlaybackEngine {
    * detected A4 tuning, and duration cleanly without interrupting user settings.
    */
   public loadProject(bundle: ProjectBundle): void {
+    if (this.disposed) return;
     const wasPlaying = this.isPlaying;
     const prevTimeMs = this.getCurrentTimeMs();
     if (wasPlaying) {
       this.pause();
     }
 
-    this.timeMap = TimeMap.fromScore(bundle.score, bundle.musicality?.tempoMap ?? null);
-
-    // Extract detected A4 tuning from active take or performance run
+    const nextProjectId = bundle.manifest.projectId;
     const activeTake =
       bundle.audioMeta.takes.find((t) => t.takeId === bundle.audioMeta.activeTakeId) ??
       bundle.audioMeta.takes[0] ??
       null;
+    const nextTakeId = activeTake?.takeId ?? null;
+
+    // Clear stale Layer 0 audio buffer when switching to a different project or take
+    if (
+      (this.loadedProjectId !== null && this.loadedProjectId !== nextProjectId) ||
+      (this.loadedTakeId !== null && this.loadedTakeId !== nextTakeId)
+    ) {
+      this.stretchPlayer.clearAudio();
+    }
+    this.loadedProjectId = nextProjectId;
+    this.loadedTakeId = nextTakeId;
+
+    this.timeMap = TimeMap.fromScore(bundle.score, bundle.musicality?.tempoMap ?? null);
+
+    // Extract detected A4 tuning from active take or performance run
     const takeA4 =
       activeTake?.tuningAnalysis.userOverrideA4Hz ?? activeTake?.tuningAnalysis.detectedA4Hz;
     const perfA4 = bundle.performance?.a4HzUsed;
@@ -253,6 +276,7 @@ export class PlaybackEngine {
       this.loopEndMs = Math.min(this.durationMs, 8000);
     }
     this.anchorPosMs = Math.min(prevTimeMs, this.durationMs);
+    this.applyCrossfadeGains();
     this.emitState();
   }
 
@@ -290,14 +314,39 @@ export class PlaybackEngine {
   }
 
   public async loadAudioBuffer(buffer: AudioBuffer): Promise<void> {
+    if (this.disposed) return;
     await this.stretchPlayer.loadAudioBuffer(buffer);
+    if (this.disposed) return;
     this.durationMs = Math.max(this.durationMs, this.stretchPlayer.getDurationMs());
+    this.applyCrossfadeGains();
+    if (this.isPlaying && (!this.ctx || this.ctx.state === 'running')) {
+      this.stretchPlayer.setPlaybackRate(this.playbackRate);
+      this.stretchPlayer.setLoop(this.loopEnabled, this.loopStartMs, this.loopEndMs);
+      this.stretchPlayer.start(this.getCurrentTimeMs(), this.ctx ? this.ctx.currentTime : undefined);
+    }
     this.emitState();
   }
 
   public async loadAudioUrl(url: string, headers?: Record<string, string>): Promise<void> {
-    await this.stretchPlayer.loadFromUrl(url, headers);
+    if (this.disposed) return;
+    try {
+      await this.stretchPlayer.loadFromUrl(url, headers);
+    } catch (err) {
+      if (!this.disposed) {
+        console.warn('[PlaybackEngine] Failed to load/decode original audio; using Grand Piano Synth:', err);
+        this.applyCrossfadeGains();
+        this.emitState();
+      }
+      throw err;
+    }
+    if (this.disposed) return;
     this.durationMs = Math.max(this.durationMs, this.stretchPlayer.getDurationMs());
+    this.applyCrossfadeGains();
+    if (this.isPlaying && (!this.ctx || this.ctx.state === 'running')) {
+      this.stretchPlayer.setPlaybackRate(this.playbackRate);
+      this.stretchPlayer.setLoop(this.loopEnabled, this.loopStartMs, this.loopEndMs);
+      this.stretchPlayer.start(this.getCurrentTimeMs(), this.ctx ? this.ctx.currentTime : undefined);
+    }
     this.emitState();
   }
 
@@ -332,17 +381,72 @@ export class PlaybackEngine {
 
   public play(): void {
     if (this.disposed || this.isPlaying) return;
-    this.resumeContextIfNeeded();
+    const gen = ++this.playGeneration;
 
     if (this.durationMs > 0 && this.anchorPosMs >= this.durationMs - 20) {
       this.anchorPosMs = this.loopEnabled ? this.loopStartMs : 0;
     }
 
-    const startSec = this.nowSec();
-    this.anchorTimeSec = startSec;
     this.isPlaying = true;
     this.lastScheduledMs = this.anchorPosMs - 0.001;
     this.scheduledVoiceKeys.clear();
+    this.anchorWallSec = this.wallNowSec();
+    this.applyCrossfadeGains();
+
+    if (this.ctx && this.ctx.state === 'suspended') {
+      // Browser autoplay policy starts new AudioContexts suspended until a user gesture calls resume().
+      // Immediately reflect playing state and re-anchor on hardware AudioContext clock once resumed.
+      this.clockMode = 'wall';
+      this.anchorTimeSec = this.ctx.currentTime;
+      this.startSchedulerLoop();
+      this.emitState();
+
+      void this.ctx
+        .resume()
+        .then(() => {
+          if (
+            this.disposed ||
+            !this.isPlaying ||
+            this.playGeneration !== gen ||
+            !this.ctx ||
+            this.ctx.state !== 'running'
+          ) {
+            return;
+          }
+          const wallElapsedSec = Math.max(0, this.wallNowSec() - this.anchorWallSec);
+          if (wallElapsedSec >= 0.15) {
+            this.anchorPosMs = this.getCurrentTimeMs();
+          }
+          const resumedSec = this.ctx.currentTime;
+          this.anchorTimeSec = resumedSec;
+          this.anchorWallSec = this.wallNowSec();
+          this.clockMode = 'audio';
+          this.lastScheduledMs = this.anchorPosMs - 0.001;
+          this.scheduledVoiceKeys.clear();
+          this.applyCrossfadeGains();
+
+          const pedalVal = this.getSustainValueAtMs(this.anchorPosMs);
+          this.synth.setSustainPedal(pedalVal, resumedSec);
+
+          if (this.stretchPlayer.hasAudio()) {
+            this.stretchPlayer.setPlaybackRate(this.playbackRate);
+            this.stretchPlayer.setLoop(this.loopEnabled, this.loopStartMs, this.loopEndMs);
+            this.stretchPlayer.start(this.anchorPosMs, resumedSec);
+          }
+
+          this.runSchedulerTick();
+          this.emitState();
+        })
+        .catch((err) => {
+          console.warn('[PlaybackEngine] AudioContext.resume() blocked or failed:', err);
+        });
+      return;
+    }
+
+    const useAudioClock = Boolean(this.ctx && this.ctx.state === 'running');
+    this.clockMode = useAudioClock ? 'audio' : 'wall';
+    const startSec = useAudioClock && this.ctx ? this.ctx.currentTime : this.anchorWallSec;
+    this.anchorTimeSec = startSec;
 
     // Restore current CC64 sustain state at playhead
     const pedalVal = this.getSustainValueAtMs(this.anchorPosMs);
@@ -361,10 +465,12 @@ export class PlaybackEngine {
 
   public pause(): void {
     if (!this.isPlaying) return;
+    this.playGeneration++;
     const pos = this.getCurrentTimeMs();
     this.isPlaying = false;
     this.anchorPosMs = pos;
     this.anchorTimeSec = this.nowSec();
+    this.anchorWallSec = this.wallNowSec();
 
     this.stopSchedulerLoop();
     this.stretchPlayer.stop();
@@ -375,9 +481,11 @@ export class PlaybackEngine {
   }
 
   public stop(): void {
+    this.playGeneration++;
     this.isPlaying = false;
     this.anchorPosMs = this.loopEnabled ? this.loopStartMs : 0;
     this.anchorTimeSec = this.nowSec();
+    this.anchorWallSec = this.wallNowSec();
 
     this.stopSchedulerLoop();
     this.stretchPlayer.stop();
@@ -400,6 +508,7 @@ export class PlaybackEngine {
     const now = this.nowSec();
     this.anchorPosMs = clamped;
     this.anchorTimeSec = now;
+    this.anchorWallSec = this.wallNowSec();
     this.lastScheduledMs = clamped - 0.001;
 
     if (this.isPlaying) {
@@ -408,7 +517,7 @@ export class PlaybackEngine {
       this.scheduledVoiceKeys.clear();
       const pedalVal = this.getSustainValueAtMs(clamped);
       this.synth.setSustainPedal(pedalVal, now + 0.005);
-      if (this.stretchPlayer.hasAudio()) {
+      if (this.stretchPlayer.hasAudio() && (!this.ctx || this.ctx.state === 'running')) {
         this.stretchPlayer.seek(clamped);
       }
       this.runSchedulerTick();
@@ -430,6 +539,7 @@ export class PlaybackEngine {
     const now = this.nowSec();
     this.anchorPosMs = currentMs;
     this.anchorTimeSec = now;
+    this.anchorWallSec = this.wallNowSec();
     this.playbackRate = clamped;
 
     this.stretchPlayer.setPlaybackRate(clamped);
@@ -532,7 +642,7 @@ export class PlaybackEngine {
     if (!this.isPlaying) {
       return this.anchorPosMs;
     }
-    const elapsedSec = Math.max(0, this.nowSec() - this.anchorTimeSec);
+    const elapsedSec = this.getElapsedPlaySec();
     let pos = this.anchorPosMs + elapsedSec * 1000 * this.playbackRate;
 
     if (this.loopEnabled && this.loopEndMs > this.loopStartMs + 50 && pos >= this.loopEndMs) {
@@ -613,8 +723,20 @@ export class PlaybackEngine {
     }
   }
 
+  /**
+   * Effective mixer gains applied to Original Audio and Grand Piano Synth buses.
+   * When no Layer 0 original audio buffer is loaded, keeps Synth audible even at abBlend = 0.0
+   * so pressing B or sliding to Mic never produces silent playback.
+   */
+  public getEffectiveGains(): { originalGain: number; synthGain: number } {
+    if (!this.stretchPlayer.hasAudio()) {
+      return { originalGain: 0, synthGain: 1 };
+    }
+    return computeConstantPowerGains(this.abBlend);
+  }
+
   private applyCrossfadeGains(): void {
-    const { originalGain, synthGain } = computeConstantPowerGains(this.abBlend);
+    const { originalGain, synthGain } = this.getEffectiveGains();
     const ctx = this.ctx;
     if (!ctx || !this.originalGainNode || !this.synthGainNode) return;
     const now = ctx.currentTime;
@@ -652,7 +774,7 @@ export class PlaybackEngine {
     if (!this.isPlaying || this.disposed) return;
 
     const nowSec = this.nowSec();
-    const rawPosMs = this.anchorPosMs + Math.max(0, nowSec - this.anchorTimeSec) * 1000 * this.playbackRate;
+    const rawPosMs = this.anchorPosMs + this.getElapsedPlaySec() * 1000 * this.playbackRate;
 
     // Handle loop wrap cleanly
     if (this.loopEnabled && this.loopEndMs > this.loopStartMs + 50 && rawPosMs >= this.loopEndMs) {
@@ -660,11 +782,12 @@ export class PlaybackEngine {
       const wrappedMs = this.loopStartMs + ((rawPosMs - this.loopStartMs) % span);
       this.anchorPosMs = wrappedMs;
       this.anchorTimeSec = nowSec;
+      this.anchorWallSec = this.wallNowSec();
       this.lastScheduledMs = wrappedMs - 0.001;
       this.synth.setSustainPedal(0, nowSec);
       this.synth.allNotesOff(false);
       this.scheduledVoiceKeys.clear();
-      if (this.stretchPlayer.hasAudio()) {
+      if (this.stretchPlayer.hasAudio() && (!this.ctx || this.ctx.state === 'running')) {
         this.stretchPlayer.seek(wrappedMs);
       }
       this.emitState();
@@ -678,6 +801,11 @@ export class PlaybackEngine {
       return;
     }
 
+    // Wait for AudioContext.resume() before scheduling Web Audio synth nodes so initial notes don't pile up at t=0
+    if (this.ctx && this.ctx.state === 'suspended') {
+      return;
+    }
+
     const currentMs = this.getCurrentTimeMs();
     const windowEndMs = currentMs + LOOKAHEAD_SEC * 1000 * this.playbackRate;
     const effectiveEndMs =
@@ -687,16 +815,17 @@ export class PlaybackEngine {
 
     // Algorithmic latency compensation: delay synth events by TimeStretchPlayer WSOLA latency
     const latencyCompSec = this.stretchPlayer.getLatencyMs() / 1000;
+    const audioNowSec = this.ctx ? this.ctx.currentTime : nowSec;
 
     // Schedule CC64 sustain pedal transitions inside lookahead window
     for (const ev of this.pedalEvents) {
       if (ev.timeMs <= this.lastScheduledMs) continue;
       if (ev.timeMs > effectiveEndMs) break;
       const targetTimeSec =
-        this.anchorTimeSec +
-        (ev.timeMs - this.anchorPosMs) / (1000 * this.playbackRate) +
+        audioNowSec +
+        (ev.timeMs - currentMs) / (1000 * this.playbackRate) +
         latencyCompSec;
-      this.synth.setSustainPedal(ev.value, Math.max(nowSec, targetTimeSec));
+      this.synth.setSustainPedal(ev.value, Math.max(audioNowSec, targetTimeSec));
     }
 
     // Schedule PianoSynth note-on & note-off events inside lookahead window
@@ -705,22 +834,22 @@ export class PlaybackEngine {
       if (note.onsetMs > effectiveEndMs) break;
 
       const onSec =
-        this.anchorTimeSec +
-        (note.onsetMs - this.anchorPosMs) / (1000 * this.playbackRate) +
+        audioNowSec +
+        (note.onsetMs - currentMs) / (1000 * this.playbackRate) +
         latencyCompSec;
       const offMs =
         this.loopEnabled && this.loopEndMs > this.loopStartMs + 50
           ? Math.min(note.offsetMs, this.loopEndMs)
           : note.offsetMs;
       const offSec =
-        this.anchorTimeSec +
-        (offMs - this.anchorPosMs) / (1000 * this.playbackRate) +
+        audioNowSec +
+        (offMs - currentMs) / (1000 * this.playbackRate) +
         latencyCompSec;
 
       const voiceKey = `${note.id}_${Math.round(note.onsetMs)}`;
       if (!this.scheduledVoiceKeys.has(voiceKey)) {
         this.scheduledVoiceKeys.add(voiceKey);
-        const safeOnSec = Math.max(nowSec, onSec);
+        const safeOnSec = Math.max(audioNowSec, onSec);
         const safeOffSec = Math.max(safeOnSec + 0.03, offSec);
         this.synth.noteOn(voiceKey, note.pitchMidi, note.velocity, note.hand, safeOnSec);
         this.synth.noteOff(voiceKey, safeOffSec);
@@ -739,15 +868,34 @@ export class PlaybackEngine {
     return val;
   }
 
+  private wallNowSec(): number {
+    return typeof performance !== 'undefined' ? performance.now() / 1000 : Date.now() / 1000;
+  }
+
+  private getElapsedPlaySec(): number {
+    if (this.ctx && this.ctx.state === 'running' && this.clockMode === 'audio') {
+      const ctxDelta = Math.max(0, this.ctx.currentTime - this.anchorTimeSec);
+      if (ctxDelta > 0) {
+        return ctxDelta;
+      }
+      // Headless browser / null audio device fallback when ctx.currentTime stays frozen at 0
+      const wallDelta = Math.max(0, this.wallNowSec() - this.anchorWallSec);
+      return wallDelta > 0.15 ? wallDelta : 0;
+    }
+    return Math.max(0, this.wallNowSec() - this.anchorWallSec);
+  }
+
   private nowSec(): number {
-    if (this.ctx) {
+    if (this.ctx && this.ctx.state === 'running') {
       return this.ctx.currentTime;
     }
-    return typeof performance !== 'undefined' ? performance.now() / 1000 : Date.now() / 1000;
+    return this.wallNowSec();
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.playGeneration++;
+    this.isPlaying = false;
     this.stopSchedulerLoop();
     this.stretchPlayer.dispose();
     this.synth.dispose();

@@ -82,6 +82,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           <button
             type="button"
             data-testid="transport-play-btn"
+            data-playing={isPlaying ? 'true' : 'false'}
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+            aria-pressed={isPlaying}
             onClick={onTogglePlay}
             title="Play / Pause (Space)"
             className={`flex h-7 w-8 items-center justify-center rounded transition-colors cursor-pointer ${
@@ -121,7 +124,9 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           className="flex items-center gap-2 rounded-md border border-[#2A2F3D] bg-[#0B0D11] px-2.5 py-1 font-mono-tabular text-[11px]"
           data-testid="transport-readout"
         >
-          <span className="text-[#FCFBF7]">{formatTimecode(currentTimeMs)}</span>
+          <span className="text-[#FCFBF7]" data-testid="transport-timecode">
+            {formatTimecode(currentTimeMs)}
+          </span>
           <span className="text-[#2A2F3D]">|</span>
           <span className="text-[#E5A93C]">
             Bar {measureNumber}:{beatInMeasure.toFixed(1)}

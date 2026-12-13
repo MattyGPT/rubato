@@ -242,6 +242,35 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
       .poll(async () => await page1.locator('g.note[id]').count(), { timeout: 15_000 })
       .toBeGreaterThan(0);
 
+    // 3b. Verify Transport Play/Pause/Stop & Spacebar under React 19 <StrictMode> on transcribed score
+    const playBtn = page.getByTestId('transport-play-btn');
+    const stopBtn = page.getByTestId('transport-stop-btn');
+    const timecodeEl = page.getByTestId('transport-timecode');
+    await expect(playBtn).toHaveAttribute('data-playing', 'false');
+
+    await playBtn.click();
+    await expect(playBtn).toHaveAttribute('data-playing', 'true');
+    await page.waitForTimeout(650);
+
+    const timecodeStr = (await timecodeEl.innerText()).trim();
+    const tcMatch = timecodeStr.match(/^(\d+):(\d+)\.(\d+)$/);
+    expect(tcMatch).not.toBeNull();
+    const elapsedSec =
+      Number(tcMatch![1]) * 60 + Number(tcMatch![2]) + Number(tcMatch![3]) / 10;
+    expect(elapsedSec).toBeGreaterThan(0.3);
+
+    await stopBtn.click();
+    await expect(playBtn).toHaveAttribute('data-playing', 'false');
+    await expect(timecodeEl).toHaveText('00:00.0');
+
+    // Verify Space shortcut toggles playback cleanly as well
+    await page.keyboard.press('Space');
+    await expect(playBtn).toHaveAttribute('data-playing', 'true');
+    await page.keyboard.press('Space');
+    await expect(playBtn).toHaveAttribute('data-playing', 'false');
+    await stopBtn.click();
+    await expect(timecodeEl).toHaveText('00:00.0');
+
     // 4. Verify real FLAC audio streaming & RBPK peaks endpoints on the newly attached Layer 0 take
     const projRes = await fetch(`http://127.0.0.1:${apiPort}/api/projects/nocturne-c-minor-sample`, {
       headers: { Authorization: `Bearer ${authToken}` },

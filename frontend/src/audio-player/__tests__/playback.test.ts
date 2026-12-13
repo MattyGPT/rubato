@@ -292,4 +292,175 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     }
     expect(maxPeak).toBeGreaterThan(0.8);
   });
+
+  it('recovers cleanly across React 19 StrictMode mount -> unmount (dispose) -> remount lifecycle', async () => {
+    const bundle = getBundledNocturneBundle();
+    let engineRef: PlaybackEngine | null = null;
+    let observedPlaying = false;
+
+    const mountEffect = () => {
+      const engine = new PlaybackEngine(null);
+      engineRef = engine;
+      engine.loadProject(bundle);
+      const unsub = engine.subscribe((st) => {
+        observedPlaying = st.isPlaying;
+      });
+      return () => {
+        unsub();
+        engine.dispose();
+        if (engineRef === engine) {
+          engineRef = null;
+        }
+      };
+    };
+
+    // Simulated StrictMode mount #1 -> unmount #1
+    const cleanup1 = mountEffect();
+    const firstEngine = engineRef!;
+    expect(firstEngine.isDisposed()).toBe(false);
+    cleanup1();
+    expect(firstEngine.isDisposed()).toBe(true);
+    expect(engineRef).toBeNull();
+
+    // Disposed engine must ignore play()
+    firstEngine.play();
+    expect(firstEngine.getState().isPlaying).toBe(false);
+
+    // Simulated StrictMode remount #2
+    const cleanup2 = mountEffect();
+    const liveEngine = engineRef!;
+    expect(liveEngine).not.toBe(firstEngine);
+    expect(liveEngine.isDisposed()).toBe(false);
+
+    liveEngine.play();
+    expect(liveEngine.getState().isPlaying).toBe(true);
+    expect(observedPlaying).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(liveEngine.getCurrentTimeMs()).toBeGreaterThan(30);
+
+    liveEngine.stop();
+    expect(liveEngine.getState().isPlaying).toBe(false);
+    expect(liveEngine.getCurrentTimeMs()).toBe(0);
+    cleanup2();
+  });
+
+  it('resumes a suspended AudioContext on play(), re-anchors to hardware clock, and keeps synth audible without FLAC', async () => {
+    const bundle = getBundledNocturneBundle();
+
+    // Minimal mock AudioContext starting in browser autoplay-suspended state
+    let ctxState: AudioContextState = 'suspended';
+    let ctxTime = 0;
+    let resumeResolve: (() => void) | null = null;
+    let resumeCalls = 0;
+
+    const makeParam = (initial = 1) => ({
+      value: initial,
+      setValueAtTime: () => {},
+      setTargetAtTime: () => {},
+      linearRampToValueAtTime: () => {},
+      exponentialRampToValueAtTime: () => {},
+      cancelScheduledValues: () => {},
+    });
+    const makeNode = () => ({
+      connect: () => {},
+      disconnect: () => {},
+    });
+
+    const mockCtx = {
+      get state() {
+        return ctxState;
+      },
+      get currentTime() {
+        return ctxTime;
+      },
+      sampleRate: 48000,
+      destination: makeNode(),
+      resume: () => {
+        resumeCalls++;
+        return new Promise<void>((resolve) => {
+          resumeResolve = () => {
+            ctxState = 'running';
+            ctxTime = 0.05;
+            resolve();
+          };
+        });
+      },
+      close: () => {
+        ctxState = 'closed';
+        return Promise.resolve();
+      },
+      createGain: () => ({ ...makeNode(), gain: makeParam(1) }),
+      createBiquadFilter: () => ({
+        ...makeNode(),
+        type: 'lowpass',
+        frequency: makeParam(1000),
+        Q: makeParam(1),
+        gain: makeParam(0),
+      }),
+      createDynamicsCompressor: () => ({
+        ...makeNode(),
+        threshold: makeParam(-10),
+        knee: makeParam(14),
+        ratio: makeParam(3.5),
+        attack: makeParam(0.004),
+        release: makeParam(0.14),
+      }),
+      createStereoPanner: () => ({ ...makeNode(), pan: makeParam(0) }),
+      createConvolver: () => ({ ...makeNode(), buffer: null }),
+      createPeriodicWave: () => ({}),
+      createBuffer: (ch: number, len: number, sr: number) => ({
+        numberOfChannels: ch,
+        length: len,
+        sampleRate: sr,
+        duration: len / sr,
+        getChannelData: () => new Float32Array(len),
+      }),
+      createBufferSource: () => ({
+        ...makeNode(),
+        buffer: null,
+        playbackRate: makeParam(1),
+        loop: false,
+        loopStart: 0,
+        loopEnd: 0,
+        start: () => {},
+        stop: () => {},
+      }),
+      createOscillator: () => ({
+        ...makeNode(),
+        type: 'sine',
+        frequency: makeParam(440),
+        detune: makeParam(0),
+        setPeriodicWave: () => {},
+        start: () => {},
+        stop: () => {},
+      }),
+    } as unknown as AudioContext;
+
+    const engine = new PlaybackEngine(mockCtx);
+    engine.loadProject(bundle);
+
+    // Without original FLAC loaded, flipping A/B to 0.0 must still keep Synth audible
+    engine.setAbBlend(0.0);
+    expect(engine.getState().hasOriginalAudio).toBe(false);
+    expect(engine.getEffectiveGains()).toEqual({ originalGain: 0, synthGain: 1 });
+
+    // Play while AudioContext is suspended
+    engine.play();
+    expect(resumeCalls).toBe(1);
+    expect(engine.getState().isPlaying).toBe(true);
+
+    // Simulate browser resolving AudioContext.resume() and hardware clock advancing 0.6s
+    resumeResolve!();
+    await Promise.resolve();
+    await Promise.resolve();
+    ctxTime = 0.65;
+
+    expect(engine.getCurrentTimeMs()).toBeCloseTo(600, 0);
+
+    engine.stop();
+    expect(engine.getState().isPlaying).toBe(false);
+    expect(engine.getCurrentTimeMs()).toBe(0);
+    engine.dispose();
+  });
 });

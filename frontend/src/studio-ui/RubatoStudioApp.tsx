@@ -102,11 +102,21 @@ export const RubatoStudioApp: React.FC = () => {
     pxPerSec: 96,
   });
 
-  // Single hardware-clock PlaybackEngine synchronizing Original Audio + Grand Piano Synth
+  // Single hardware-clock PlaybackEngine synchronizing Original Audio + Grand Piano Synth.
+  // Created & disposed inside useEffect (before dependent effects) so React 19 <StrictMode>
+  // mount -> unmount -> remount always leaves engineRef.current pointing at a live engine.
   const engineRef = useRef<PlaybackEngine | null>(null);
-  if (!engineRef.current) {
-    engineRef.current = new PlaybackEngine();
-  }
+
+  useEffect(() => {
+    const engine = new PlaybackEngine();
+    engineRef.current = engine;
+    return () => {
+      engine.dispose();
+      if (engineRef.current === engine) {
+        engineRef.current = null;
+      }
+    };
+  }, []);
 
   // Non-blocking sync with local FastAPI backend if running
   useEffect(() => {
@@ -119,7 +129,7 @@ export const RubatoStudioApp: React.FC = () => {
   // Reload PlaybackEngine whenever canonical project changes
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine || engine.isDisposed()) return;
     engine.loadProject(activeProject);
   }, [activeProject]);
 
@@ -129,12 +139,15 @@ export const RubatoStudioApp: React.FC = () => {
       setRealPeaks(null);
       return;
     }
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+
     let cancelled = false;
     const projectId = activeProject.manifest.projectId;
     const audioUrl = buildProjectAudioUrl(projectId, activeTakeId);
 
-    void engineRef.current?.loadAudioUrl(audioUrl).catch(() => {
-      // Metadata-only fixtures without raw FLAC gracefully stay in Synth playback mode
+    void engine.loadAudioUrl(audioUrl).catch(() => {
+      // Metadata-only fixtures without raw FLAC (or decode fallback) stay in Synth playback mode
     });
 
     fetchProjectPeaksApi(projectId, activeTakeId, 900)
@@ -150,17 +163,10 @@ export const RubatoStudioApp: React.FC = () => {
     };
   }, [backendConnected, activeProject.manifest.projectId, activeTakeId]);
 
-  // Dispose PlaybackEngine on unmount
-  useEffect(() => {
-    return () => {
-      engineRef.current?.dispose();
-    };
-  }, []);
-
   // Push transport / mixer settings to PlaybackEngine
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine || engine.isDisposed()) return;
     engine.setPlaybackRate(playbackRate);
     engine.setAbBlend(abBlend);
     engine.setLoop(loopEnabled, loopStartMs, loopEndMs);
@@ -185,7 +191,7 @@ export const RubatoStudioApp: React.FC = () => {
   // Subscribe to PlaybackEngine state + drive 60fps rAF playhead cursor across all 3 views
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine || engine.isDisposed()) return;
     const unsub = engine.subscribe((st) => {
       setIsPlaying(st.isPlaying);
     });
@@ -700,11 +706,11 @@ export const RubatoStudioApp: React.FC = () => {
       {/* M5 Engine, Tailscale GPU & Optional LLM Copilot Settings Modal */}
       <SettingsModal open={settingsModalOpen} onClose={() => setSettingsModalOpen(false)} />
 
-      {/* Studio Notification Toast */}
+      {/* Studio Notification Toast (bottom-right, clear of Piano Roll keyboard gutter & TransportBar) */}
       {toast && (
         <div
           data-testid="export-toast"
-          className={`no-print fixed bottom-4 left-4 z-50 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 shadow-xl ${
+          className={`no-print fixed bottom-4 right-4 z-50 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 shadow-xl ${
             toast.kind === 'error'
               ? 'border-[#E05263]/50 bg-[#1F1519] text-[#F8B4BD]'
               : 'border-[#3DB8A8]/45 bg-[#171A21] text-[#FCFBF7]'

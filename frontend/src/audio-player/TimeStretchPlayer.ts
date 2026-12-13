@@ -286,7 +286,7 @@ export class TimeStretchPlayer {
    * 0 ms in direct fallback or when no audio buffer is loaded).
    */
   public getLatencyMs(): number {
-    if (!this.hasAudio()) return 0;
+    if (!this.hasAudio() || !this.shouldUseWorklet()) return 0;
     return this.latencyMs;
   }
 
@@ -295,7 +295,35 @@ export class TimeStretchPlayer {
   }
 
   public isUsingWorklet(): boolean {
-    return this.workletReady && this.workletNode !== null;
+    return this.shouldUseWorklet();
+  }
+
+  private shouldUseWorklet(): boolean {
+    // At unity playback rate (1.0x), direct AudioBufferSourceNode provides bit-exact,
+    // zero-latency playback without WSOLA overlap-add overhead or Blob worklet latency.
+    return (
+      Math.abs(this.playbackRate - 1.0) >= 1e-4 &&
+      this.workletReady &&
+      this.workletNode !== null
+    );
+  }
+
+  /**
+   * Clear the currently loaded Layer 0 audio buffer (e.g., when switching projects or takes).
+   */
+  public clearAudio(): void {
+    this.stop();
+    this.audioBuffer = null;
+    this.durationMs = 0;
+    this.latencyMs = 0;
+    this.anchorPosMs = 0;
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.postMessage({ type: 'load', channels: [] });
+      } catch {
+        // Ignore worklet port error during teardown
+      }
+    }
   }
 
   /**
@@ -360,12 +388,16 @@ export class TimeStretchPlayer {
    * Load a decoded AudioBuffer for Layer 0 playback.
    */
   public async loadAudioBuffer(buffer: AudioBuffer): Promise<void> {
+    if (this.disposed) return;
     this.stop();
     this.audioBuffer = buffer;
     this.sampleRateHz = buffer.sampleRate;
     this.durationMs = (buffer.length / buffer.sampleRate) * 1000;
+    this.latencyMs = 0;
 
     const ready = await this.ensureWorkletReady();
+    if (this.disposed || this.audioBuffer !== buffer) return;
+
     if (ready && this.workletNode) {
       this.latencyMs = computeWsolaLatencyMs(buffer.sampleRate, WSOLA_WINDOW_SIZE);
       this.pushBufferToWorklet(buffer);
@@ -379,10 +411,11 @@ export class TimeStretchPlayer {
    * Decode an ArrayBuffer (WAV/FLAC/MP3/OGG) using the shared AudioContext.
    */
   public async loadFromArrayBuffer(data: ArrayBuffer): Promise<void> {
-    if (!this.ctx) {
-      throw new Error('Cannot decode ArrayBuffer without an AudioContext');
+    if (this.disposed || !this.ctx || this.ctx.state === 'closed') {
+      throw new Error('Cannot decode ArrayBuffer without an active AudioContext');
     }
     const decoded = await this.ctx.decodeAudioData(data.slice(0));
+    if (this.disposed) return;
     await this.loadAudioBuffer(decoded);
   }
 
@@ -431,11 +464,25 @@ export class TimeStretchPlayer {
     if (Math.abs(clamped - this.playbackRate) < 1e-6) return;
 
     const currentPosMs = this.getCurrentPositionMs();
+    const wasUsingWorklet = this.shouldUseWorklet();
     this.playbackRate = clamped;
     this.anchorPosMs = currentPosMs;
     this.anchorTimeSec = this.nowSec();
+    const nowUsingWorklet = this.shouldUseWorklet();
 
-    if (this.workletNode) {
+    if (this.audioBuffer && this.workletReady && this.workletNode) {
+      this.latencyMs = computeWsolaLatencyMs(this.audioBuffer.sampleRate, WSOLA_WINDOW_SIZE);
+    } else {
+      this.latencyMs = 0;
+    }
+
+    if (this.isPlaying && wasUsingWorklet !== nowUsingWorklet) {
+      // Seamlessly hand off between direct 1.0x AudioBufferSourceNode and WSOLA AudioWorklet
+      this.start(currentPosMs);
+      return;
+    }
+
+    if (nowUsingWorklet && this.workletNode) {
       this.workletNode.port.postMessage({ type: 'rate', rate: clamped });
     } else if (this.fallbackSource && this.ctx) {
       this.fallbackSource.playbackRate.setValueAtTime(clamped, this.ctx.currentTime);
@@ -449,24 +496,32 @@ export class TimeStretchPlayer {
 
     if (this.workletNode) {
       this.postLoopToWorklet();
-    } else if (this.fallbackSource) {
+    }
+    if (this.fallbackSource) {
       this.fallbackSource.loop = enabled && this.loopEndMs > this.loopStartMs + 50;
       this.fallbackSource.loopStart = this.loopStartMs / 1000;
-      this.fallbackSource.loopEnd = this.loopEndMs / 1000;
+      this.fallbackSource.loopEnd = Math.min(this.durationMs, this.loopEndMs) / 1000;
     }
   }
 
   public start(positionMs: number, atAudioTimeSec?: number): void {
+    if (this.disposed) return;
     const safePosMs = Math.max(0, Math.min(this.durationMs || Number.MAX_SAFE_INTEGER, positionMs));
     this.anchorPosMs = safePosMs;
     this.anchorTimeSec = atAudioTimeSec ?? this.nowSec();
     this.isPlaying = true;
 
+    // Ensure the inactive playback path is silenced before starting the chosen path
+    this.stopFallbackSource();
+    if (this.workletNode) {
+      this.workletNode.port.postMessage({ type: 'stop' });
+    }
+
     if (!this.audioBuffer || !this.ctx || !this.outputNode) {
       return;
     }
 
-    if (this.workletReady && this.workletNode) {
+    if (this.shouldUseWorklet() && this.workletNode) {
       const startSample = Math.floor((safePosMs / 1000) * this.audioBuffer.sampleRate);
       this.workletNode.port.postMessage({ type: 'rate', rate: this.playbackRate });
       this.postLoopToWorklet();
@@ -474,8 +529,7 @@ export class TimeStretchPlayer {
       return;
     }
 
-    // Direct AudioBufferSourceNode fallback when AudioWorklet isn't available
-    this.stopFallbackSource();
+    // Direct AudioBufferSourceNode for unity speed (1.0x) or when AudioWorklet isn't ready/available
     const src = this.ctx.createBufferSource();
     src.buffer = this.audioBuffer;
     src.playbackRate.value = this.playbackRate;
@@ -496,7 +550,7 @@ export class TimeStretchPlayer {
     this.anchorPosMs = safePosMs;
     this.anchorTimeSec = this.nowSec();
 
-    if (this.workletReady && this.workletNode && this.audioBuffer) {
+    if (this.shouldUseWorklet() && this.workletNode && this.audioBuffer) {
       const sample = Math.floor((safePosMs / 1000) * this.audioBuffer.sampleRate);
       this.workletNode.port.postMessage({ type: 'seek', sample });
       return;
