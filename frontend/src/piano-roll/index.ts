@@ -1,0 +1,32 @@
+export {
+  PianoRollCanvas,
+  type PianoRollCanvasProps,
+  type PianoRollNoteSelection,
+  type PianoRollPitchChange,
+} from './PianoRollCanvas';
+
+export {
+  DEFAULT_KEYBOARD_WIDTH,
+  DEFAULT_LANE_HEIGHT,
+  DEFAULT_RULER_HEIGHT,
+  MAX_MIDI,
+  MIN_MIDI,
+  TOTAL_KEYS,
+  buildPianoRollNotes,
+  getNoteRect,
+  hitTestKeyboard,
+  hitTestNote,
+  hitTestRuler,
+  isBlackKey,
+  midiToNoteName,
+  midiToY,
+  msToX,
+  synthesizeCqtBackdrop,
+  xToMs,
+  yToMidi,
+  type BuildPianoRollNotesOptions,
+  type CqtSpectrogramData,
+  type NoteRect,
+  type PianoRollNoteItem,
+  type PianoRollViewport,
+} from './hitTest';

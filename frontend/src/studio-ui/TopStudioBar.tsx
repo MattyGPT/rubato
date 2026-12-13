@@ -9,6 +9,8 @@ import {
   Moon,
   Music2,
   Printer,
+  Settings,
+  Share2,
   Sun,
 } from 'lucide-react';
 import type { PaperSizePreset, SmuflFontName } from '@rubato/schema';
@@ -50,6 +52,8 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
   const setMusicFont = useStudioStore((s) => s.setMusicFont);
   const setPaperPreset = useStudioStore((s) => s.setPaperPreset);
   const setRastralUnit = useStudioStore((s) => s.setRastralUnit);
+  const setExportHubOpen = useStudioStore((s) => s.setExportHubOpen);
+  const setSettingsModalOpen = useStudioStore((s) => s.setSettingsModalOpen);
 
   const pageSetup = activeProject.score.pageSetup;
 
@@ -65,8 +69,8 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
       data-testid="top-studio-bar"
     >
       {/* Left: Brand + 4-Mode Navigation */}
-      <div className="flex items-center gap-4">
-        <div className="flex items-center gap-2.5 pr-2">
+      <div className="flex items-center gap-3.5">
+        <div className="flex items-center gap-2.5 pr-1">
           <div className="flex h-7 w-7 items-center justify-center rounded-md border border-[#E5A93C]/35 bg-[#E5A93C]/12 text-[#E5A93C]">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
@@ -101,7 +105,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
                 type="button"
                 data-testid={`mode-tab-${tab.id}`}
                 onClick={() => setMode(tab.id)}
-                className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                   active
                     ? 'bg-[#212530] text-[#FCFBF7] shadow-sm ring-1 ring-[#E5A93C]/40'
                     : 'text-[#8E96AA] hover:text-[#D5D9E4]'
@@ -127,8 +131,8 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
             aria-label="Active Project"
             data-testid="project-selector"
             value={activeProject.manifest.projectId}
-            onChange={(e) => selectProject(e.target.value)}
-            className="bg-transparent text-xs font-medium text-[#E8EAF0] focus:outline-none cursor-pointer"
+            onChange={(e) => void selectProject(e.target.value)}
+            className="max-w-[160px] truncate bg-transparent text-xs font-medium text-[#E8EAF0] focus:outline-none cursor-pointer"
           >
             {projects.map((p) => (
               <option key={p.projectId} value={p.projectId} className="bg-[#171A21] text-[#E8EAF0]">
@@ -139,11 +143,10 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
         </div>
       </div>
 
-      {/* Right: Quick Engraving Controls + Export Vector PDF */}
-      <div className="flex items-center gap-2">
-        {/* SMuFL Font Switcher */}
-        <label className="flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] text-[#8E96AA]">
-          <span className="hidden lg:inline">SMuFL</span>
+      {/* Right: Quick Engraving Controls + Export Hub + Settings + Export Vector PDF */}
+      <div className="flex items-center gap-1.5">
+        <label className="flex items-center gap-1 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] text-[#8E96AA]">
+          <span className="hidden 2xl:inline">SMuFL</span>
           <select
             aria-label="SMuFL Music Font"
             data-testid="smufl-font-select"
@@ -159,9 +162,8 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           </select>
         </label>
 
-        {/* Paper Size Switcher */}
-        <label className="flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] text-[#8E96AA]">
-          <span className="hidden lg:inline">Paper</span>
+        <label className="flex items-center gap-1 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] text-[#8E96AA]">
+          <span className="hidden 2xl:inline">Paper</span>
           <select
             aria-label="Paper Size"
             data-testid="paper-size-select"
@@ -183,13 +185,15 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           </select>
         </label>
 
-        {/* Rastral Gauge Switcher */}
-        <label className="hidden md:flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] text-[#8E96AA]">
-          <span className="hidden lg:inline">Rastral</span>
+        <label className="hidden lg:flex items-center gap-1 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] text-[#8E96AA]">
           <select
             aria-label="Rastral Size"
             data-testid="rastral-select"
-            value={pageSetup.verovioUnit}
+            value={
+              RASTRAL_PRESETS.some((r) => Math.abs(r.verovioUnit - pageSetup.verovioUnit) < 0.05)
+                ? pageSetup.verovioUnit
+                : 9.0
+            }
             onChange={(e) => setRastralUnit(Number(e.target.value))}
             className="bg-transparent font-mono-tabular font-medium text-[#FCFBF7] focus:outline-none cursor-pointer"
           >
@@ -205,13 +209,12 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           </select>
         </label>
 
-        {/* Paper Surface Theme Toggle */}
         <button
           type="button"
           data-testid="paper-surface-toggle"
           onClick={cycleSurface}
-          title={`Paper surface: ${paperSurface} (click to cycle Ivory / White / Midnight)`}
-          className="flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1 text-[11px] font-medium text-[#D5D9E4] hover:border-[#3E465B] hover:bg-[#212530] transition-colors"
+          title={`Paper surface: ${paperSurface}`}
+          className="flex items-center gap-1 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-[11px] font-medium text-[#D5D9E4] hover:border-[#3E465B] hover:bg-[#212530] transition-colors cursor-pointer"
         >
           {paperSurface === 'midnight' ? (
             <Moon className="h-3.5 w-3.5 text-[#8B7CF6]" />
@@ -220,7 +223,30 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           ) : (
             <BookOpen className="h-3.5 w-3.5 text-[#E5A93C]" />
           )}
-          <span className="hidden sm:inline capitalize">{paperSurface}</span>
+          <span className="hidden xl:inline capitalize">{paperSurface}</span>
+        </button>
+
+        {/* Export / Import Hub Button */}
+        <button
+          type="button"
+          data-testid="open-export-hub-btn"
+          onClick={() => setExportHubOpen(true)}
+          title="Export & Import Hub (PDF, MusicXML 4.0, MIDI, Audio, .pscribe)"
+          className="flex items-center gap-1 rounded-md border border-[#2A2F3D] bg-[#212530] px-2.5 py-1.5 text-[11px] font-medium text-[#FCFBF7] hover:border-[#3E465B] hover:bg-[#2A2F3D] transition-colors cursor-pointer"
+        >
+          <Share2 className="h-3.5 w-3.5 text-[#3DB8A8]" />
+          <span className="hidden md:inline">Export Hub</span>
+        </button>
+
+        {/* Settings Button (Copilot + Tailscale GPU) */}
+        <button
+          type="button"
+          data-testid="open-settings-btn"
+          onClick={() => setSettingsModalOpen(true)}
+          title="Engine & Optional Copilot Settings"
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-[#2A2F3D] bg-[#101217] text-[#8E96AA] hover:border-[#3E465B] hover:text-[#FCFBF7] transition-colors cursor-pointer"
+        >
+          <Settings className="h-3.5 w-3.5" />
         </button>
 
         {/* Primary Export Vector PDF Button */}

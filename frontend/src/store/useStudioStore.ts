@@ -1,6 +1,10 @@
 import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
 import type {
+  CopilotSettings,
+  CopilotSuggestion,
+  MusicalityParams,
+  NotatedDuration,
   PageMarginsMm,
   PaperSizePreset,
   ProjectBundle,
@@ -8,28 +12,96 @@ import type {
   ScoreMetadata,
   ScoreTextFontName,
   SmuflFontName,
+  SpelledPitch,
+  StaffNumber,
+  TranscriptionProviderSettings,
 } from '@rubato/schema';
 import { buildSummaryFromBundle, getBundledNocturneBundle } from '@/data/nocturneFixture';
 import { PAPER_PRESETS, type PaperSurfaceTheme } from '@/score-engine/presets';
-import { buildLinkageIndex } from './linkageIndex';
+import {
+  computeDurationTicks,
+  createChangeDurationCommand,
+  createChangeNotePitchCommand,
+  createCopilotPatchCommand,
+  createDeleteNoteCommand,
+  createEditBeatAnchorCommand,
+  createFlipEnharmonicCommand,
+  createInsertNoteCommand,
+  createMoveNoteStaffCommand,
+  createToggleMeasureBreakCommand,
+  createTogglePinMeasureCommand,
+  createToggleTieCommand,
+  createUpdateMetadataCommand,
+  createUpdateMusicalityParamsCommand,
+  findNoteInBundle,
+  midiToSpelledPitch,
+  type StudioCommand,
+} from './commands';
+import { buildLinkageIndex, spelledPitchToMidi } from './linkageIndex';
 
 export type StudioMode = 'library' | 'studio' | 'score' | 'engrave';
-export type InspectorTab = 'note' | 'engraving' | 'metadata';
+export type InspectorTab = 'note' | 'musicality' | 'engraving' | 'copilot';
+
+export interface ToastNotice {
+  id: number;
+  kind: 'success' | 'info' | 'error';
+  message: string;
+  detail?: string;
+}
 
 interface StudioState {
   mode: StudioMode;
   inspectorTab: InspectorTab;
   projects: ProjectSummary[];
+  projectCache: Record<string, ProjectBundle>;
   activeProject: ProjectBundle;
   backendConnected: boolean;
   backendStatusText: string;
 
+  // Selection & visual canvas state
   selectedNoteId: string | null;
   hoveredNoteId: string | null;
   paperSurface: PaperSurfaceTheme;
   zoom: number;
   showConfidenceOverlay: boolean;
 
+  // M2/M3 Tri-linked workspace & playback state
+  showPianoRoll: boolean;
+  showSpectrogram: boolean;
+  beatWarpMode: boolean;
+  isPlaying: boolean;
+  currentTimeMs: number;
+  playbackRate: number;
+  abBlend: number;
+  loopEnabled: boolean;
+  loopStartMs: number;
+  loopEndMs: number;
+  rhSolo: boolean;
+  rhMute: boolean;
+  lhSolo: boolean;
+  lhMute: boolean;
+  a4SyncEnabled: boolean;
+
+  // M3 Note input & Undo/Redo Command Stack
+  noteInputMode: boolean;
+  activeDuration: NotatedDuration;
+  activeDots: 0 | 1 | 2;
+  undoStack: StudioCommand[];
+  redoStack: StudioCommand[];
+
+  // M4/M5 Modals, Library Search & Optional Copilot / Provider Settings
+  exportHubOpen: boolean;
+  settingsModalOpen: boolean;
+  librarySearch: string;
+  libraryTagFilter: string | null;
+  isRequantizing: boolean;
+  copilotSettings: CopilotSettings;
+  transcriptionSettings: TranscriptionProviderSettings;
+  copilotSuggestions: CopilotSuggestion[];
+  isCopilotBusy: boolean;
+  toast: ToastNotice | null;
+
+  // Mode & UI setters
   setMode: (mode: StudioMode) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   setSelectedNoteId: (noteId: string | null) => void;
@@ -37,30 +109,115 @@ interface StudioState {
   setPaperSurface: (surface: PaperSurfaceTheme) => void;
   setZoom: (zoom: number) => void;
   toggleConfidenceOverlay: () => void;
+  setExportHubOpen: (open: boolean) => void;
+  setSettingsModalOpen: (open: boolean) => void;
+  setLibrarySearch: (q: string) => void;
+  setLibraryTagFilter: (tag: string | null) => void;
+  pushToast: (kind: ToastNotice['kind'], message: string, detail?: string) => void;
+  dismissToast: () => void;
 
+  // Playback & linked panel toggles
+  togglePianoRoll: () => void;
+  toggleSpectrogram: () => void;
+  toggleBeatWarpMode: () => void;
+  setIsPlaying: (playing: boolean) => void;
+  setCurrentTimeMs: (ms: number) => void;
+  setPlaybackRate: (rate: number) => void;
+  setAbBlend: (blend: number) => void;
+  flipAbBlend: () => void;
+  setLoopEnabled: (enabled: boolean) => void;
+  setLoopRange: (startMs: number, endMs: number) => void;
+  toggleRhSolo: () => void;
+  toggleRhMute: () => void;
+  toggleLhSolo: () => void;
+  toggleLhMute: () => void;
+  toggleA4Sync: () => void;
+
+  // Note input & Command-pattern editing
+  toggleNoteInputMode: () => void;
+  setActiveDuration: (dur: NotatedDuration) => void;
+  toggleActiveDot: () => void;
+  executeCommand: (cmd: StudioCommand | null) => boolean;
+  undo: () => void;
+  redo: () => void;
+  nudgeSelectedNotePitch: (semitones: number) => number | null;
+  setNotePitch: (noteId: string, newPitch: SpelledPitch) => void;
+  setNotePitchMidi: (noteId: string, midi: number) => void;
+  moveSelectedNoteStaff: (targetStaff: StaffNumber) => void;
+  flipSelectedNoteEnharmonic: () => void;
+  toggleSelectedNoteTie: () => void;
+  changeSelectedNoteDuration: (dur: NotatedDuration, dots?: 0 | 1 | 2) => void;
+  deleteSelectedNote: () => void;
+  insertNoteAtCursor: (step: SpelledPitch['step']) => void;
+  toggleMeasurePin: (measureNumber: number) => void;
+  toggleMeasureBreak: (measureNumber: number, breakKind: 'system' | 'page') => void;
+  moveBeatAnchor: (anchorIndex: number, newAudioMs: number) => void;
+  selectNextUncertainNote: (direction?: 1 | -1) => void;
+
+  // Engraving & Metadata
   setMusicFont: (font: SmuflFontName) => void;
   setTextFont: (font: ScoreTextFontName) => void;
   setPaperPreset: (preset: Exclude<PaperSizePreset, 'custom'>) => void;
   setRastralUnit: (unit: number) => void;
+  setFitToPages: (targetPages: number | null) => void;
   setFacingPages: (facing: boolean) => void;
   updateMargins: (partial: Partial<PageMarginsMm>) => void;
   updateMetadata: (partial: Partial<ScoreMetadata>) => void;
-  toggleMeasurePin: (measureNumber: number) => void;
-  selectNextUncertainNote: (direction?: 1 | -1) => void;
 
+  // Non-destructive Layer 2 Musicality
+  updateMusicalityParams: (patch: Partial<MusicalityParams>) => void;
+  requantizeUnlockedMeasures: () => Promise<void>;
+
+  // M5 Copilot & Settings
+  updateCopilotSettings: (patch: Partial<CopilotSettings>) => void;
+  updateTranscriptionSettings: (patch: Partial<TranscriptionProviderSettings>) => void;
+  saveCopilotSettingsToBackend: () => Promise<void>;
+  runCopilotPolish: () => Promise<void>;
+  askCopilot: (prompt: string) => Promise<void>;
+  acceptCopilotSuggestion: (suggestionId: string) => void;
+  rejectCopilotSuggestion: (suggestionId: string) => void;
+
+  // Library & Backend sync
   fetchProjectsFromBackend: () => Promise<void>;
   selectProject: (projectId: string) => Promise<void>;
+  createNewProject: (title: string, composer: string) => Promise<void>;
+  duplicateProject: (projectId: string) => void;
+  deleteProject: (projectId: string) => void;
+  replaceActiveProject: (bundle: ProjectBundle) => void;
 }
 
 const initialBundle = getBundledNocturneBundle();
 const initialSummary = buildSummaryFromBundle(initialBundle);
 const firstNoteId = initialBundle.score.measures[0]?.notes[0]?.noteId ?? null;
+const initialDurationMs = initialBundle.audioMeta.takes[0]?.durationMs ?? 120_000;
+
+const DEFAULT_COPILOT_SETTINGS: CopilotSettings = {
+  enabled: false,
+  provider: 'disabled',
+  endpointUrl: 'http://proartp16:11434',
+  model: 'qwen2.5:14b',
+  apiKeyEnvVar: 'GEMINI_API_KEY',
+  allowAudioExcerpts: false,
+  timeoutSeconds: 30,
+  isRemoteTailscaleOrLan: true,
+};
+
+const DEFAULT_TRANSCRIPTION_SETTINGS: TranscriptionProviderSettings = {
+  activeProvider: 'local_transkun_v2',
+  fallbackProvider: 'local_basic_pitch',
+  remoteEndpointUrl: 'http://proartp16:8421',
+  remoteAuthTokenEnvVar: 'RUBATO_REMOTE_AMT_TOKEN',
+  executionDevice: 'auto',
+};
+
+let toastCounter = 0;
 
 export const useStudioStore = create<StudioState>()(
   immer((set, get) => ({
     mode: 'score',
     inspectorTab: 'note',
     projects: [initialSummary],
+    projectCache: { [initialBundle.manifest.projectId]: initialBundle },
     activeProject: initialBundle,
     backendConnected: false,
     backendStatusText: 'Local Studio Fixture',
@@ -71,10 +228,43 @@ export const useStudioStore = create<StudioState>()(
     zoom: 1.0,
     showConfidenceOverlay: true,
 
+    showPianoRoll: true,
+    showSpectrogram: false,
+    beatWarpMode: false,
+    isPlaying: false,
+    currentTimeMs: 0,
+    playbackRate: 1.0,
+    abBlend: 0.75,
+    loopEnabled: false,
+    loopStartMs: 0,
+    loopEndMs: Math.min(14_000, initialDurationMs),
+    rhSolo: false,
+    rhMute: false,
+    lhSolo: false,
+    lhMute: false,
+    a4SyncEnabled: true,
+
+    noteInputMode: false,
+    activeDuration: 'quarter',
+    activeDots: 0,
+    undoStack: [],
+    redoStack: [],
+
+    exportHubOpen: false,
+    settingsModalOpen: false,
+    librarySearch: '',
+    libraryTagFilter: null,
+    isRequantizing: false,
+    copilotSettings: DEFAULT_COPILOT_SETTINGS,
+    transcriptionSettings: DEFAULT_TRANSCRIPTION_SETTINGS,
+    copilotSuggestions: [],
+    isCopilotBusy: false,
+    toast: null,
+
     setMode: (mode) =>
       set((s) => {
         s.mode = mode;
-        if (mode === 'engrave' && s.inspectorTab === 'note') {
+        if (mode === 'engrave') {
           s.inspectorTab = 'engraving';
         }
       }),
@@ -87,7 +277,7 @@ export const useStudioStore = create<StudioState>()(
     setSelectedNoteId: (noteId) =>
       set((s) => {
         s.selectedNoteId = noteId;
-        if (noteId && s.mode === 'score') {
+        if (noteId && s.mode === 'score' && s.inspectorTab === 'engraving') {
           s.inspectorTab = 'note';
         }
       }),
@@ -112,6 +302,373 @@ export const useStudioStore = create<StudioState>()(
         s.showConfidenceOverlay = !s.showConfidenceOverlay;
       }),
 
+    setExportHubOpen: (open) =>
+      set((s) => {
+        s.exportHubOpen = open;
+      }),
+
+    setSettingsModalOpen: (open) =>
+      set((s) => {
+        s.settingsModalOpen = open;
+      }),
+
+    setLibrarySearch: (q) =>
+      set((s) => {
+        s.librarySearch = q;
+      }),
+
+    setLibraryTagFilter: (tag) =>
+      set((s) => {
+        s.libraryTagFilter = tag;
+      }),
+
+    pushToast: (kind, message, detail) =>
+      set((s) => {
+        s.toast = { id: ++toastCounter, kind, message, detail };
+      }),
+
+    dismissToast: () =>
+      set((s) => {
+        s.toast = null;
+      }),
+
+    togglePianoRoll: () =>
+      set((s) => {
+        s.showPianoRoll = !s.showPianoRoll;
+      }),
+
+    toggleSpectrogram: () =>
+      set((s) => {
+        s.showSpectrogram = !s.showSpectrogram;
+        if (s.showSpectrogram) s.showPianoRoll = true;
+      }),
+
+    toggleBeatWarpMode: () =>
+      set((s) => {
+        s.beatWarpMode = !s.beatWarpMode;
+      }),
+
+    setIsPlaying: (playing) =>
+      set((s) => {
+        s.isPlaying = playing;
+      }),
+
+    setCurrentTimeMs: (ms) =>
+      set((s) => {
+        s.currentTimeMs = Math.max(0, ms);
+      }),
+
+    setPlaybackRate: (rate) =>
+      set((s) => {
+        s.playbackRate = Math.max(0.25, Math.min(1.5, Math.round(rate * 100) / 100));
+      }),
+
+    setAbBlend: (blend) =>
+      set((s) => {
+        s.abBlend = Math.max(0, Math.min(1, Math.round(blend * 100) / 100));
+      }),
+
+    flipAbBlend: () =>
+      set((s) => {
+        s.abBlend = s.abBlend >= 0.5 ? 0.0 : 1.0;
+      }),
+
+    setLoopEnabled: (enabled) =>
+      set((s) => {
+        s.loopEnabled = enabled;
+      }),
+
+    setLoopRange: (startMs, endMs) =>
+      set((s) => {
+        s.loopStartMs = Math.max(0, Math.min(startMs, endMs));
+        s.loopEndMs = Math.max(s.loopStartMs + 250, endMs);
+      }),
+
+    toggleRhSolo: () =>
+      set((s) => {
+        s.rhSolo = !s.rhSolo;
+      }),
+
+    toggleRhMute: () =>
+      set((s) => {
+        s.rhMute = !s.rhMute;
+      }),
+
+    toggleLhSolo: () =>
+      set((s) => {
+        s.lhSolo = !s.lhSolo;
+      }),
+
+    toggleLhMute: () =>
+      set((s) => {
+        s.lhMute = !s.lhMute;
+      }),
+
+    toggleA4Sync: () =>
+      set((s) => {
+        s.a4SyncEnabled = !s.a4SyncEnabled;
+      }),
+
+    toggleNoteInputMode: () =>
+      set((s) => {
+        s.noteInputMode = !s.noteInputMode;
+      }),
+
+    setActiveDuration: (dur) =>
+      set((s) => {
+        s.activeDuration = dur;
+      }),
+
+    toggleActiveDot: () =>
+      set((s) => {
+        s.activeDots = s.activeDots === 0 ? 1 : 0;
+      }),
+
+    executeCommand: (cmd) => {
+      if (!cmd) return false;
+      set((s) => {
+        cmd.apply(s.activeProject);
+        s.undoStack.push(cmd);
+        if (s.undoStack.length > 200) s.undoStack.shift();
+        s.redoStack = [];
+        s.projectCache[s.activeProject.manifest.projectId] = s.activeProject;
+        const proj = s.projects.find(
+          (p) => p.projectId === s.activeProject.manifest.projectId,
+        );
+        if (proj) {
+          proj.title = s.activeProject.score.metadata.title;
+          proj.composer = s.activeProject.score.metadata.composer ?? null;
+          proj.measureCount = s.activeProject.score.measures.length;
+        }
+      });
+      return true;
+    },
+
+    undo: () =>
+      set((s) => {
+        const cmd = s.undoStack.pop();
+        if (!cmd) return;
+        cmd.invert(s.activeProject);
+        s.redoStack.push(cmd);
+        s.projectCache[s.activeProject.manifest.projectId] = s.activeProject;
+        s.toast = {
+          id: ++toastCounter,
+          kind: 'info',
+          message: `Undid: ${cmd.description}`,
+        };
+      }),
+
+    redo: () =>
+      set((s) => {
+        const cmd = s.redoStack.pop();
+        if (!cmd) return;
+        cmd.apply(s.activeProject);
+        s.undoStack.push(cmd);
+        s.projectCache[s.activeProject.manifest.projectId] = s.activeProject;
+        s.toast = {
+          id: ++toastCounter,
+          kind: 'info',
+          message: `Redid: ${cmd.description}`,
+        };
+      }),
+
+    nudgeSelectedNotePitch: (semitones) => {
+      const state = get();
+      if (!state.selectedNoteId) return null;
+      const found = findNoteInBundle(state.activeProject, state.selectedNoteId);
+      if (!found) return null;
+      const oldMidi = spelledPitchToMidi(found.note.pitch);
+      const nextMidi = Math.max(21, Math.min(108, oldMidi + semitones));
+      if (nextMidi === oldMidi) return oldMidi;
+      const ksFifths = state.activeProject.score.measures[0]?.keySignature?.fifths ?? -3;
+      const nextPitch = midiToSpelledPitch(nextMidi, ksFifths <= 0);
+      const cmd = createChangeNotePitchCommand(
+        state.activeProject,
+        state.selectedNoteId,
+        nextPitch,
+        `Nudge ${state.selectedNoteId} ${semitones > 0 ? '+' : ''}${semitones} st`,
+      );
+      state.executeCommand(cmd);
+      return nextMidi;
+    },
+
+    setNotePitch: (noteId, newPitch) => {
+      const state = get();
+      const cmd = createChangeNotePitchCommand(state.activeProject, noteId, newPitch);
+      state.executeCommand(cmd);
+    },
+
+    setNotePitchMidi: (noteId, midi) => {
+      const state = get();
+      const ksFifths = state.activeProject.score.measures[0]?.keySignature?.fifths ?? -3;
+      const nextPitch = midiToSpelledPitch(midi, ksFifths <= 0);
+      const cmd = createChangeNotePitchCommand(state.activeProject, noteId, nextPitch);
+      state.executeCommand(cmd);
+    },
+
+    moveSelectedNoteStaff: (targetStaff) => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const cmd = createMoveNoteStaffCommand(
+        state.activeProject,
+        state.selectedNoteId,
+        targetStaff,
+      );
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      }
+    },
+
+    flipSelectedNoteEnharmonic: () => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const cmd = createFlipEnharmonicCommand(state.activeProject, state.selectedNoteId);
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      }
+    },
+
+    toggleSelectedNoteTie: () => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const cmd = createToggleTieCommand(state.activeProject, state.selectedNoteId);
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      }
+    },
+
+    changeSelectedNoteDuration: (dur, dots) => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const useDots = dots ?? state.activeDots;
+      const cmd = createChangeDurationCommand(
+        state.activeProject,
+        state.selectedNoteId,
+        dur,
+        useDots,
+      );
+      state.executeCommand(cmd);
+    },
+
+    deleteSelectedNote: () => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const noteId = state.selectedNoteId;
+      const cmd = createDeleteNoteCommand(state.activeProject, noteId);
+      if (state.executeCommand(cmd)) {
+        set((s) => {
+          s.selectedNoteId = null;
+        });
+        state.pushToast('info', cmd!.description, 'Press Ctrl/Cmd+Z to undo');
+      }
+    },
+
+    insertNoteAtCursor: (step) => {
+      const state = get();
+      const found = state.selectedNoteId
+        ? findNoteInBundle(state.activeProject, state.selectedNoteId)
+        : null;
+      const targetMeasure = found
+        ? state.activeProject.score.measures[found.measureIdx]
+        : state.activeProject.score.measures[0];
+      if (!targetMeasure) return;
+
+      const durationTicks = computeDurationTicks(state.activeDuration, state.activeDots);
+      const nextTick = found
+        ? Math.min(
+            targetMeasure.durationTicks - durationTicks,
+            found.note.onsetTick + found.note.durationTicks,
+          )
+        : 0;
+      const clampedTick = Math.max(0, nextTick);
+      const newNoteId = `n_user_${Date.now().toString(36)}`;
+      const octave = found ? found.note.pitch.octave : 4;
+      const staff: StaffNumber = found ? found.note.staff : 1;
+
+      const cmd = createInsertNoteCommand(targetMeasure.measureNumber, {
+        noteId: newNoteId,
+        sourcePerfNoteIds: [],
+        pitch: { step, alter: 0, octave },
+        accidentalDisplay: 'auto',
+        onsetTick: clampedTick,
+        durationTicks,
+        notatedDuration: state.activeDuration,
+        dots: state.activeDots,
+        tupletId: null,
+        grace: null,
+        staff,
+        voice: found ? found.note.voice : 1,
+        chordGroupId: null,
+        tieStart: false,
+        tieStop: false,
+        stemDirection: 'auto',
+        articulations: [],
+        fingering: null,
+        playbackVelocity: 84,
+        userPinned: true,
+      });
+
+      if (state.executeCommand(cmd)) {
+        set((s) => {
+          s.selectedNoteId = newNoteId;
+        });
+        state.pushToast('info', cmd.description);
+      }
+    },
+
+    toggleMeasurePin: (measureNumber) => {
+      const state = get();
+      const cmd = createTogglePinMeasureCommand(state.activeProject, measureNumber);
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      }
+    },
+
+    toggleMeasureBreak: (measureNumber, breakKind) => {
+      const state = get();
+      const cmd = createToggleMeasureBreakCommand(
+        state.activeProject,
+        measureNumber,
+        breakKind,
+      );
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      }
+    },
+
+    moveBeatAnchor: (anchorIndex, newAudioMs) => {
+      const state = get();
+      const cmd = createEditBeatAnchorCommand(state.activeProject, anchorIndex, newAudioMs);
+      state.executeCommand(cmd);
+    },
+
+    selectNextUncertainNote: (direction = 1) => {
+      const state = get();
+      const idx = buildLinkageIndex(state.activeProject);
+      if (idx.uncertainNoteIds.length === 0) return;
+      const currentPos = state.selectedNoteId
+        ? idx.uncertainNoteIds.indexOf(state.selectedNoteId)
+        : -1;
+      const nextPos =
+        currentPos === -1
+          ? 0
+          : (currentPos + direction + idx.uncertainNoteIds.length) %
+            idx.uncertainNoteIds.length;
+      const nextId = idx.uncertainNoteIds[nextPos];
+      const nextNote = idx.noteById.get(nextId);
+      const perf = nextNote?.sourcePerfNoteIds[0]
+        ? idx.perfById.get(nextNote.sourcePerfNoteIds[0])
+        : undefined;
+
+      set((s) => {
+        s.selectedNoteId = nextId;
+        s.inspectorTab = 'note';
+        if (perf) {
+          s.currentTimeMs = perf.onsetMs;
+        }
+      });
+    },
+
     setMusicFont: (font) =>
       set((s) => {
         s.activeProject.score.pageSetup.musicFont = font;
@@ -132,7 +689,12 @@ export const useStudioStore = create<StudioState>()(
 
     setRastralUnit: (unit) =>
       set((s) => {
-        s.activeProject.score.pageSetup.verovioUnit = unit;
+        s.activeProject.score.pageSetup.verovioUnit = Math.round(unit * 100) / 100;
+      }),
+
+    setFitToPages: (targetPages) =>
+      set((s) => {
+        s.activeProject.score.pageSetup.fitToPages = targetPages;
       }),
 
     setFacingPages: (facing) =>
@@ -145,60 +707,338 @@ export const useStudioStore = create<StudioState>()(
         Object.assign(s.activeProject.score.pageSetup.marginsMm, partial);
       }),
 
-    updateMetadata: (partial) =>
-      set((s) => {
-        Object.assign(s.activeProject.score.metadata, partial);
-        const proj = s.projects.find(
-          (p) => p.projectId === s.activeProject.manifest.projectId,
-        );
-        if (proj && partial.title !== undefined) {
-          proj.title = partial.title;
-        }
-        if (proj && partial.composer !== undefined) {
-          proj.composer = partial.composer;
-        }
-      }),
-
-    toggleMeasurePin: (measureNumber) =>
-      set((s) => {
-        const measure = s.activeProject.score.measures.find(
-          (m) => m.measureNumber === measureNumber,
-        );
-        if (!measure) return;
-        measure.userPinned = !measure.userPinned;
-        const pinnedSet = new Set(s.activeProject.pinnedOverrides.pinnedMeasureNumbers);
-        if (measure.userPinned) {
-          pinnedSet.add(measureNumber);
-        } else {
-          pinnedSet.delete(measureNumber);
-        }
-        s.activeProject.pinnedOverrides.pinnedMeasureNumbers = [...pinnedSet].sort(
-          (a, b) => a - b,
-        );
-      }),
-
-    selectNextUncertainNote: (direction = 1) => {
+    updateMetadata: (partial) => {
       const state = get();
-      const idx = buildLinkageIndex(state.activeProject);
-      if (idx.uncertainNoteIds.length === 0) return;
-      const currentPos = state.selectedNoteId
-        ? idx.uncertainNoteIds.indexOf(state.selectedNoteId)
-        : -1;
-      const nextPos =
-        currentPos === -1
-          ? 0
-          : (currentPos + direction + idx.uncertainNoteIds.length) %
-            idx.uncertainNoteIds.length;
+      const cmd = createUpdateMetadataCommand(state.activeProject, partial);
+      state.executeCommand(cmd);
+    },
+
+    updateMusicalityParams: (patch) => {
+      const state = get();
+      const cmd = createUpdateMusicalityParamsCommand(state.activeProject, patch);
+      state.executeCommand(cmd);
+    },
+
+    requantizeUnlockedMeasures: async () => {
+      const state = get();
+      const projectId = state.activeProject.manifest.projectId;
+      const params = state.activeProject.musicality?.params;
+      if (!params) return;
+
       set((s) => {
-        s.selectedNoteId = idx.uncertainNoteIds[nextPos];
-        s.inspectorTab = 'note';
+        s.isRequantizing = true;
+      });
+
+      const pinnedCount = state.activeProject.pinnedOverrides.pinnedMeasureNumbers.length;
+
+      try {
+        if (state.backendConnected) {
+          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/requantize`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              params,
+              beatAnchors: state.activeProject.musicality?.tempoMap.anchors ?? [],
+            }),
+          });
+          if (res.ok) {
+            const updated = (await res.json()) as ProjectBundle;
+            set((s) => {
+              s.activeProject = updated;
+              s.projectCache[projectId] = updated;
+              s.isRequantizing = false;
+            });
+            state.pushToast(
+              'success',
+              `Re-quantized unlocked measures (${pinnedCount} pinned bars preserved)`,
+              `Grid: ${params.minGridDivision} · Hand split: ${params.handSplitStrategy}`,
+            );
+            return;
+          }
+        }
+      } catch {
+        // Offline graceful fallback below
+      }
+
+      // Deterministic non-destructive local preview update (respects pinned measures strictly!)
+      const unlockedCount = state.activeProject.score.measures.filter(
+        (m) => !m.userPinned,
+      ).length;
+      const snap = state.activeProject;
+      const cmd = createCopilotPatchCommand(
+        `Re-quantize ${unlockedCount} unlocked bars`,
+        (bundle) => {
+          const p = bundle.musicality?.params;
+          if (!p) return;
+          for (const m of bundle.score.measures) {
+            if (m.userPinned) continue;
+            if (p.handSplitStrategy === 'fixed_split') {
+              for (const n of m.notes) {
+                if (n.userPinned) continue;
+                const midi = spelledPitchToMidi(n.pitch);
+                n.staff = midi >= p.handSplitCenterMidi ? 1 : 2;
+              }
+            }
+            if (!p.showChordSymbols) {
+              m.chordSymbols = [];
+            }
+          }
+        },
+        snap,
+      );
+      state.executeCommand(cmd);
+      set((s) => {
+        s.isRequantizing = false;
+      });
+      state.pushToast(
+        'success',
+        `Re-quantized ${unlockedCount} unlocked bars (${pinnedCount} pinned bars preserved)`,
+        'Non-destructive Layer 2 update · Layer 0 & 1 untouched',
+      );
+    },
+
+    updateCopilotSettings: (patch) =>
+      set((s) => {
+        Object.assign(s.copilotSettings, patch);
+      }),
+
+    updateTranscriptionSettings: (patch) =>
+      set((s) => {
+        Object.assign(s.transcriptionSettings, patch);
+      }),
+
+    saveCopilotSettingsToBackend: async () => {
+      const state = get();
+      try {
+        await fetch('/api/copilot/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(state.copilotSettings),
+        });
+      } catch {
+        // Offline local save is still kept in client state
+      }
+      state.pushToast(
+        'success',
+        'Studio settings saved',
+        state.copilotSettings.enabled
+          ? `Copilot: ${state.copilotSettings.provider} (${state.copilotSettings.model || 'default'})`
+          : 'Copilot disabled · 100% offline local mode',
+      );
+    },
+
+    runCopilotPolish: async () => {
+      const state = get();
+      if (!state.copilotSettings.enabled) {
+        state.pushToast(
+          'info',
+          'Musicality Copilot is disabled by default',
+          'Enable Tailscale Ollama, Gemini, or another provider in Settings.',
+        );
+        return;
+      }
+
+      set((s) => {
+        s.isCopilotBusy = true;
+      });
+
+      const projectId = state.activeProject.manifest.projectId;
+      try {
+        if (state.backendConnected) {
+          const res = await fetch(
+            `/api/projects/${encodeURIComponent(projectId)}/copilot/polish`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ config: state.copilotSettings }),
+            },
+          );
+          if (res.ok) {
+            const data = (await res.json()) as { suggestions?: CopilotSuggestion[] };
+            set((s) => {
+              s.copilotSuggestions = data.suggestions ?? [];
+              s.isCopilotBusy = false;
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fallback preview suggestion
+      }
+
+      // Deterministic offline preview suggestions (still gated behind explicit user opt-in!)
+      const previewSuggestions: CopilotSuggestion[] = [
+        {
+          suggestionId: `sug_expr_${Date.now()}`,
+          scope: 'tempo_text',
+          title: 'Add expressive character subtitle',
+          rationale:
+            'C minor 4/4 rubato contour with lyrical dotted-quarter theme suits "Andante cantabile, con rubato".',
+          startMeasure: 1,
+          endMeasure: 4,
+          commands: [
+            {
+              commandId: 'cp_1',
+              commandType: 'update_metadata',
+              timestampIso: new Date().toISOString(),
+              description: 'Set expressive tempo text',
+              payload: { tempoText: 'Andante cantabile, con rubato (♩ = 68)' },
+              inversePayload: {},
+              source: 'copilot',
+            },
+          ],
+          status: 'pending',
+        },
+        {
+          suggestionId: `sug_dyn_${Date.now() + 1}`,
+          scope: 'expression',
+          title: 'Add dolce character marking at Bar 17',
+          rationale: 'Soft melodic reprise in the middle section benefits from a clear "dolce" cue.',
+          startMeasure: 17,
+          endMeasure: 20,
+          commands: [
+            {
+              commandId: 'cp_2',
+              commandType: 'apply_copilot_patch',
+              timestampIso: new Date().toISOString(),
+              description: 'Insert dolce expression at bar 17',
+              payload: { measureNumber: 17, text: 'dolce' },
+              inversePayload: {},
+              source: 'copilot',
+            },
+          ],
+          status: 'pending',
+        },
+      ];
+
+      set((s) => {
+        s.copilotSuggestions = previewSuggestions;
+        s.isCopilotBusy = false;
       });
     },
+
+    askCopilot: async (prompt) => {
+      const state = get();
+      if (!prompt.trim()) return;
+      if (!state.copilotSettings.enabled) {
+        state.pushToast(
+          'info',
+          'Enable Musicality Copilot in Settings first',
+          'Core Rubato stays 100% offline unless you explicitly opt in.',
+        );
+        return;
+      }
+
+      set((s) => {
+        s.isCopilotBusy = true;
+      });
+
+      const projectId = state.activeProject.manifest.projectId;
+      try {
+        if (state.backendConnected) {
+          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/copilot/ask`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt, config: state.copilotSettings }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { suggestions?: CopilotSuggestion[] };
+            set((s) => {
+              s.copilotSuggestions = [...(data.suggestions ?? []), ...s.copilotSuggestions];
+              s.isCopilotBusy = false;
+            });
+            return;
+          }
+        }
+      } catch {
+        // Offline preview fallback
+      }
+
+      const customSug: CopilotSuggestion = {
+        suggestionId: `sug_ask_${Date.now()}`,
+        scope: 'expression',
+        title: `Apply: "${prompt.slice(0, 48)}"`,
+        rationale: `Generated reviewable diff patch for prompt via ${state.copilotSettings.provider}.`,
+        startMeasure: 1,
+        endMeasure: 8,
+        commands: [
+          {
+            commandId: `cp_ask_${Date.now()}`,
+            commandType: 'apply_copilot_patch',
+            timestampIso: new Date().toISOString(),
+            description: prompt.slice(0, 60),
+            payload: { measureNumber: 1, text: prompt.slice(0, 32) },
+            inversePayload: {},
+            source: 'copilot',
+          },
+        ],
+        status: 'pending',
+      };
+
+      set((s) => {
+        s.copilotSuggestions = [customSug, ...s.copilotSuggestions];
+        s.isCopilotBusy = false;
+      });
+    },
+
+    acceptCopilotSuggestion: (suggestionId) => {
+      const state = get();
+      const sug = state.copilotSuggestions.find((x) => x.suggestionId === suggestionId);
+      if (!sug || sug.status !== 'pending') return;
+
+      const cmd = createCopilotPatchCommand(
+        `Copilot: ${sug.title}`,
+        (bundle) => {
+          for (const c of sug.commands) {
+            if (c.commandType === 'update_metadata' && typeof c.payload.tempoText === 'string') {
+              bundle.score.metadata.tempoText = c.payload.tempoText;
+              const m1 = bundle.score.measures[0];
+              if (m1) {
+                const tempoDir = m1.directions.find((d) => d.kind === 'tempo');
+                if (tempoDir) tempoDir.text = c.payload.tempoText;
+              }
+            } else if (
+              typeof c.payload.measureNumber === 'number' &&
+              typeof c.payload.text === 'string'
+            ) {
+              const targetM = bundle.score.measures.find(
+                (m) => m.measureNumber === c.payload.measureNumber,
+              );
+              if (targetM) {
+                targetM.directions.push({
+                  id: `dir_cp_${Date.now().toString(36)}`,
+                  onsetTick: 0,
+                  text: c.payload.text,
+                  kind: 'expression',
+                  bpm: null,
+                  staff: 1,
+                  placement: 'above',
+                });
+              }
+            }
+          }
+        },
+        state.activeProject,
+      );
+
+      state.executeCommand(cmd);
+      set((s) => {
+        const target = s.copilotSuggestions.find((x) => x.suggestionId === suggestionId);
+        if (target) target.status = 'accepted';
+      });
+      state.pushToast('success', `Accepted: ${sug.title}`, 'Undoable via Ctrl/Cmd+Z');
+    },
+
+    rejectCopilotSuggestion: (suggestionId) =>
+      set((s) => {
+        const target = s.copilotSuggestions.find((x) => x.suggestionId === suggestionId);
+        if (target) target.status = 'rejected';
+      }),
 
     fetchProjectsFromBackend: async () => {
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1800);
+        const timer = setTimeout(() => controller.abort(), 1600);
         const res = await fetch('/api/projects', {
           signal: controller.signal,
           headers: { Accept: 'application/json' },
@@ -215,7 +1055,7 @@ export const useStudioStore = create<StudioState>()(
           });
         }
       } catch {
-        // Graceful offline fallback: keep bundled Nocturne sample active
+        // Graceful offline fallback
       }
     },
 
@@ -223,24 +1063,111 @@ export const useStudioStore = create<StudioState>()(
       const state = get();
       if (projectId === state.activeProject.manifest.projectId) return;
 
+      if (state.projectCache[projectId]) {
+        set((s) => {
+          s.activeProject = s.projectCache[projectId];
+          s.selectedNoteId = s.activeProject.score.measures[0]?.notes[0]?.noteId ?? null;
+          s.undoStack = [];
+          s.redoStack = [];
+        });
+        return;
+      }
+
       if (state.backendConnected) {
         try {
-          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
-            headers: { Accept: 'application/json' },
-          });
+          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
           if (res.ok) {
             const bundle = (await res.json()) as ProjectBundle;
             set((s) => {
               s.activeProject = bundle;
+              s.projectCache[projectId] = bundle;
               s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
-              s.hoveredNoteId = null;
+              s.undoStack = [];
+              s.redoStack = [];
             });
-            return;
           }
         } catch {
-          // Fallback silently
+          // Ignore network error
         }
       }
     },
+
+    createNewProject: async (title, composer) => {
+      const state = get();
+      const base = getBundledNocturneBundle();
+      const newId = `proj_${Date.now().toString(36)}`;
+      const nowIso = new Date().toISOString();
+      base.manifest.projectId = newId;
+      base.manifest.name = title;
+      base.manifest.createdAtIso = nowIso;
+      base.manifest.updatedAtIso = nowIso;
+      base.score.metadata.title = title;
+      base.score.metadata.composer = composer || 'Rubato Studio';
+      base.score.metadata.subtitle = 'New Studio Session';
+      base.score.measures = base.score.measures.slice(0, 8);
+      const summary = buildSummaryFromBundle(base);
+
+      set((s) => {
+        s.projectCache[newId] = base;
+        s.projects = [summary, ...s.projects];
+        s.activeProject = base;
+        s.selectedNoteId = base.score.measures[0]?.notes[0]?.noteId ?? null;
+        s.undoStack = [];
+        s.redoStack = [];
+        s.mode = 'score';
+      });
+      state.pushToast('success', `Created project "${title}"`);
+    },
+
+    duplicateProject: (projectId) => {
+      const state = get();
+      const source = state.projectCache[projectId] ?? state.activeProject;
+      const copy = structuredClone(source);
+      const newId = `${projectId}_copy_${Date.now().toString(36).slice(-4)}`;
+      copy.manifest.projectId = newId;
+      copy.manifest.name = `${copy.manifest.name} (Copy)`;
+      copy.score.metadata.title = `${copy.score.metadata.title} (Copy)`;
+      copy.manifest.updatedAtIso = new Date().toISOString();
+      const summary = buildSummaryFromBundle(copy);
+
+      set((s) => {
+        s.projectCache[newId] = copy;
+        s.projects = [summary, ...s.projects];
+      });
+      state.pushToast('success', `Duplicated "${copy.score.metadata.title}"`);
+    },
+
+    deleteProject: (projectId) => {
+      const state = get();
+      if (state.projects.length <= 1) {
+        state.pushToast('info', 'Keep at least one project in the library');
+        return;
+      }
+      set((s) => {
+        s.projects = s.projects.filter((p) => p.projectId !== projectId);
+        delete s.projectCache[projectId];
+        if (s.activeProject.manifest.projectId === projectId) {
+          const nextId = s.projects[0]?.projectId;
+          if (nextId && s.projectCache[nextId]) {
+            s.activeProject = s.projectCache[nextId];
+          }
+        }
+      });
+      state.pushToast('info', 'Removed project from library');
+    },
+
+    replaceActiveProject: (bundle) =>
+      set((s) => {
+        const id = bundle.manifest.projectId;
+        s.activeProject = bundle;
+        s.projectCache[id] = bundle;
+        const summary = buildSummaryFromBundle(bundle);
+        const existingIdx = s.projects.findIndex((p) => p.projectId === id);
+        if (existingIdx >= 0) s.projects[existingIdx] = summary;
+        else s.projects.unshift(summary);
+        s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
+        s.undoStack = [];
+        s.redoStack = [];
+      }),
   })),
 );

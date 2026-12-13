@@ -1,15 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { PerformanceNote, ScoreDocument, ScoreNote } from '@rubato/schema';
+import type { PerformanceNote, ScoreDocument, ScoreMetadata, ScoreNote } from '@rubato/schema';
+import { midiToSpelledPitch } from '@/store/commands';
+import { formatSpelledPitch, spelledPitchToMidi } from '@/store/linkageIndex';
 import { PAPER_SURFACES, type PaperSurfaceTheme } from './presets';
 
 export interface NoteHitBox {
   noteId: string;
-  /** Full note group bounding box in normalized 1000-unit overlay space */
+  measureNumber: number;
+  midi: number;
   hitX: number;
   hitY: number;
   hitW: number;
   hitH: number;
-  /** Tight notehead bounding box in normalized 1000-unit overlay space */
   headX: number;
   headY: number;
   headW: number;
@@ -21,6 +23,24 @@ export interface NoteHitBox {
   userPinned: boolean;
 }
 
+export interface MeasureBox {
+  measureId: string;
+  measureNumber: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  beatsPerMeasure: number;
+  userPinned: boolean;
+  hasBreak: boolean;
+}
+
+export interface PlayheadMeasurePos {
+  measureNumber: number;
+  /** 1-based beat inside the measure */
+  beat: number;
+}
+
 export interface InteractiveScoreViewProps {
   score: ScoreDocument;
   pages: string[];
@@ -29,30 +49,57 @@ export interface InteractiveScoreViewProps {
   zoom: number;
   facingPages: boolean;
   showConfidenceOverlay: boolean;
+  inlineMetadataEditing?: boolean;
   selectedNoteId: string | null;
   hoveredNoteId: string | null;
+  playheadPos?: PlayheadMeasurePos | null;
+  isPlaying?: boolean;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
   onSelectNote: (noteId: string | null) => void;
   onHoverNote: (noteId: string | null) => void;
+  onCommitNotePitch?: (noteId: string, newMidi: number) => void;
+  onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
+  onUpdateMetadata?: (patch: Partial<ScoreMetadata>) => void;
 }
 
 interface SingleScorePageProps {
   pageIndex: number;
   pageNumber: number;
   totalPages: number;
+  score: ScoreDocument;
   svgMarkup: string;
   paperSurface: PaperSurfaceTheme;
   zoom: number;
   showConfidenceOverlay: boolean;
+  inlineMetadataEditing: boolean;
   selectedNoteId: string | null;
   hoveredNoteId: string | null;
+  playheadPos?: PlayheadMeasurePos | null;
+  isPlaying: boolean;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
   onSelectNote: (noteId: string | null) => void;
   onHoverNote: (noteId: string | null) => void;
+  onCommitNotePitch?: (noteId: string, newMidi: number) => void;
+  onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
+  onUpdateMetadata?: (patch: Partial<ScoreMetadata>) => void;
+}
+
+interface DragPitchState {
+  noteId: string;
+  startClientY: number;
+  baseMidi: number;
+  currentMidi: number;
+  deltaOverlayY: number;
+  headCx: number;
+  headCy: number;
+  headW: number;
+  headH: number;
+  staff: 1 | 2;
+  hasMoved: boolean;
 }
 
 const OVERLAY_WIDTH = 1000;
@@ -61,29 +108,44 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
   ({
     pageNumber,
     totalPages,
+    score,
     svgMarkup,
     paperSurface,
     zoom,
     showConfidenceOverlay,
+    inlineMetadataEditing,
     selectedNoteId,
     hoveredNoteId,
+    playheadPos,
+    isPlaying,
     noteLookup,
     perfNoteLookup,
     linkedPartnerNoteIds,
     onSelectNote,
     onHoverNote,
+    onCommitNotePitch,
+    onAuditionPitch,
+    onUpdateMetadata,
   }) => {
     const svgHostRef = useRef<HTMLDivElement | null>(null);
+    const pageBoxRef = useRef<HTMLDivElement | null>(null);
     const [overlayHeight, setOverlayHeight] = useState<number>(1294);
     const [hitBoxes, setHitBoxes] = useState<NoteHitBox[]>([]);
+    const [measureBoxes, setMeasureBoxes] = useState<MeasureBox[]>([]);
+    const [dragState, setDragState] = useState<DragPitchState | null>(null);
+    const [editingField, setEditingField] = useState<'title' | 'subtitle' | 'composer' | null>(
+      null,
+    );
+    const [draftValue, setDraftValue] = useState('');
 
-    // Keep SVG DOM isolated from overlay re-renders so hover/selection runs at 60fps
-    // without touching Verovio's engraved SVG nodes.
     const memoizedSvgHtml = useMemo(() => ({ __html: svgMarkup }), [svgMarkup]);
 
-    // Extract pixel-accurate notehead & hit-target boxes mapped into normalized overlay space.
-    // Using getBoundingClientRect() relative to the outer SVG automatically accounts for
-    // Verovio's nested definition-scale SVG and page-margin translate transforms!
+    const measureById = useMemo(() => {
+      const m = new Map<string, ScoreDocument['measures'][number]>();
+      for (const meas of score.measures) m.set(meas.measureId, meas);
+      return m;
+    }, [score.measures]);
+
     useEffect(() => {
       const host = svgHostRef.current;
       if (!host) return;
@@ -101,6 +163,31 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         const scaleX = OVERLAY_WIDTH / svgRect.width;
         const scaleY = aspectHeight / svgRect.height;
 
+        // Extract measure bounding boxes for 60fps playhead interpolation & pin badges
+        const extractedMeasures: MeasureBox[] = [];
+        const measureNodes = outerSvg.querySelectorAll<SVGGElement>('g.measure[id]');
+        let runningBeats = score.measures[0]?.timeSignature?.numerator ?? 4;
+        measureNodes.forEach((mEl) => {
+          const mId = mEl.id;
+          const mData = measureById.get(mId);
+          if (mData?.timeSignature) runningBeats = mData.timeSignature.numerator;
+          const mRect = mEl.getBoundingClientRect();
+          if (mRect.width <= 0 || mRect.height <= 0) return;
+          extractedMeasures.push({
+            measureId: mId,
+            measureNumber: mData?.measureNumber ?? 0,
+            x: (mRect.left - svgRect.left) * scaleX,
+            y: (mRect.top - svgRect.top) * scaleY,
+            w: mRect.width * scaleX,
+            h: mRect.height * scaleY,
+            beatsPerMeasure: runningBeats,
+            userPinned: Boolean(mData?.userPinned),
+            hasBreak: Boolean(mData?.systemBreakBefore || mData?.pageBreakBefore),
+          });
+        });
+        setMeasureBoxes(extractedMeasures);
+
+        // Extract notehead & hit-target boxes
         const extracted: NoteHitBox[] = [];
         const noteNodes = outerSvg.querySelectorAll<SVGGElement>('g.note[id]');
 
@@ -126,6 +213,9 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
           const headH = Math.max(useRect.height * scaleY, 7);
 
           const scoreNote = noteLookup.get(noteId);
+          const parentMeas = el.closest('g.measure[id]');
+          const measData = parentMeas ? measureById.get(parentMeas.id) : undefined;
+
           let lowConfidence = false;
           if (scoreNote && scoreNote.sourcePerfNoteIds.length > 0) {
             const perf = perfNoteLookup.get(scoreNote.sourcePerfNoteIds[0]);
@@ -136,6 +226,8 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
 
           extracted.push({
             noteId,
+            measureNumber: measData?.measureNumber ?? 1,
+            midi: scoreNote ? spelledPitchToMidi(scoreNote.pitch) : 60,
             hitX,
             hitY,
             hitW,
@@ -156,7 +248,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       });
 
       return () => cancelAnimationFrame(rafId);
-    }, [svgMarkup, zoom, noteLookup, perfNoteLookup]);
+    }, [svgMarkup, zoom, noteLookup, perfNoteLookup, measureById, score.measures]);
 
     const hitBoxMap = useMemo(() => {
       const m = new Map<string, NoteHitBox>();
@@ -173,32 +265,120 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       return null;
     };
 
+    const handlePointerDown = useCallback(
+      (e: React.PointerEvent<HTMLDivElement>) => {
+        if (e.button !== 0) return;
+        const id = resolveNoteIdFromTarget(e.target);
+        if (!id) return;
+        const hb = hitBoxMap.get(id);
+        if (!hb) return;
+
+        onSelectNote(id);
+        onAuditionPitch?.(hb.midi, hb.staff === 1 ? 'RH' : 'LH');
+
+        setDragState({
+          noteId: id,
+          startClientY: e.clientY,
+          baseMidi: hb.midi,
+          currentMidi: hb.midi,
+          deltaOverlayY: 0,
+          headCx: hb.headCx,
+          headCy: hb.headCy,
+          headW: hb.headW,
+          headH: hb.headH,
+          staff: hb.staff,
+          hasMoved: false,
+        });
+      },
+      [hitBoxMap, onSelectNote, onAuditionPitch],
+    );
+
     const handlePointerMove = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
+        if (dragState) {
+          const dyPx = e.clientY - dragState.startClientY;
+          const moved = dragState.hasMoved || Math.abs(dyPx) > 5;
+          if (!moved) return;
+
+          // ~6px vertical drag per semitone for tactile pitch dragging
+          const semitoneDelta = Math.round(-dyPx / 6);
+          const nextMidi = Math.max(21, Math.min(108, dragState.baseMidi + semitoneDelta));
+          const svgRect = pageBoxRef.current?.getBoundingClientRect();
+          const scaleY = svgRect && svgRect.height > 0 ? overlayHeight / svgRect.height : 1.5;
+
+          if (nextMidi !== dragState.currentMidi) {
+            onAuditionPitch?.(nextMidi, dragState.staff === 1 ? 'RH' : 'LH');
+          }
+
+          setDragState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  hasMoved: true,
+                  currentMidi: nextMidi,
+                  deltaOverlayY: dyPx * scaleY,
+                }
+              : null,
+          );
+          return;
+        }
+
         const id = resolveNoteIdFromTarget(e.target);
         if (id !== hoveredNoteId) {
           onHoverNote(id);
         }
       },
-      [hoveredNoteId, onHoverNote],
+      [dragState, hoveredNoteId, onHoverNote, onAuditionPitch, overlayHeight],
     );
+
+    const handlePointerUp = useCallback(() => {
+      if (!dragState) return;
+      if (dragState.hasMoved && dragState.currentMidi !== dragState.baseMidi) {
+        onCommitNotePitch?.(dragState.noteId, dragState.currentMidi);
+      }
+      setDragState(null);
+    }, [dragState, onCommitNotePitch]);
 
     const handlePointerLeave = useCallback(() => {
       onHoverNote(null);
-    }, [onHoverNote]);
+      if (dragState) {
+        if (dragState.hasMoved && dragState.currentMidi !== dragState.baseMidi) {
+          onCommitNotePitch?.(dragState.noteId, dragState.currentMidi);
+        }
+        setDragState(null);
+      }
+    }, [onHoverNote, dragState, onCommitNotePitch]);
 
     const handleClick = useCallback(
       (e: React.MouseEvent<HTMLDivElement>) => {
+        if (dragState?.hasMoved) return;
         const id = resolveNoteIdFromTarget(e.target);
         if (id) {
           onSelectNote(id);
-        } else {
-          // Clicking empty paper margin deselects
+        } else if (!(e.target instanceof Element && e.target.closest('[data-inline-meta]'))) {
           onSelectNote(null);
         }
       },
-      [onSelectNote],
+      [dragState, onSelectNote],
     );
+
+    const startInlineEdit = (field: 'title' | 'subtitle' | 'composer') => {
+      if (!onUpdateMetadata) return;
+      setEditingField(field);
+      setDraftValue(
+        field === 'title'
+          ? score.metadata.title
+          : field === 'subtitle'
+            ? score.metadata.subtitle ?? ''
+            : score.metadata.composer ?? '',
+      );
+    };
+
+    const commitInlineEdit = () => {
+      if (!editingField || !onUpdateMetadata) return;
+      onUpdateMetadata({ [editingField]: draftValue.trim() });
+      setEditingField(null);
+    };
 
     const surface = PAPER_SURFACES[paperSurface];
     const basePageWidthPx = 760;
@@ -208,12 +388,34 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     const hoveredBox =
       hoveredNoteId && hoveredNoteId !== selectedNoteId ? hitBoxMap.get(hoveredNoteId) : undefined;
 
+    // Compute 60fps playhead line coordinates if active playhead falls on a measure on this page
+    const playheadCoords = useMemo(() => {
+      if (!playheadPos) return null;
+      const mBox = measureBoxes.find((m) => m.measureNumber === playheadPos.measureNumber);
+      if (!mBox) return null;
+      const frac = Math.max(0, Math.min(1, (playheadPos.beat - 1) / Math.max(1, mBox.beatsPerMeasure)));
+      // Leave small clef/barline inset on left of measure
+      const insetLeft = Math.min(mBox.w * 0.14, 18);
+      const x = mBox.x + insetLeft + frac * Math.max(10, mBox.w - insetLeft - 4);
+      return { x, y1: mBox.y - 8, y2: mBox.y + mBox.h + 8 };
+    }, [playheadPos, measureBoxes]);
+
+    const dragLabel = dragState
+      ? formatSpelledPitch(
+          midiToSpelledPitch(
+            dragState.currentMidi,
+            (score.measures[0]?.keySignature?.fifths ?? -3) <= 0,
+          ),
+        )
+      : '';
+
     return (
       <div
         className="flex flex-col items-center shrink-0"
         data-testid={`score-page-${pageNumber}`}
       >
         <div
+          ref={pageBoxRef}
           className="rubato-score-page relative rounded-[3px] transition-colors duration-200"
           data-surface={paperSurface}
           style={{
@@ -225,10 +427,67 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                 ? '0 22px 50px rgba(0,0,0,0.6), 0 4px 14px rgba(0,0,0,0.4)'
                 : '0 22px 54px rgba(0,0,0,0.52), 0 3px 12px rgba(0,0,0,0.28)',
           }}
+          onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
           onPointerLeave={handlePointerLeave}
           onClick={handleClick}
         >
+          {/* Optional Inline Click-to-Edit Metadata Bar on Page 1 in Engrave & Print Mode */}
+          {pageNumber === 1 && inlineMetadataEditing && onUpdateMetadata && (
+            <div
+              data-inline-meta="true"
+              data-testid="inline-metadata-bar"
+              className="no-print absolute top-2.5 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E5A93C]/35 bg-[#171A21]/92 px-3 py-1.5 text-[11px] text-[#E8EAF0] shadow-lg backdrop-blur-sm"
+            >
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#E5A93C]">
+                Inline Header Edit
+              </span>
+              {editingField ? (
+                <div className="flex flex-1 items-center gap-1.5">
+                  <input
+                    autoFocus
+                    data-testid="inline-metadata-input"
+                    value={draftValue}
+                    onChange={(e) => setDraftValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitInlineEdit();
+                      if (e.key === 'Escape') setEditingField(null);
+                    }}
+                    className="flex-1 rounded border border-[#E5A93C] bg-[#101217] px-2 py-0.5 text-xs text-[#FCFBF7] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    data-testid="inline-metadata-save"
+                    onClick={commitInlineEdit}
+                    className="rounded bg-[#E5A93C] px-2 py-0.5 text-[11px] font-semibold text-[#101217] cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="inline-edit-title-btn"
+                    onClick={() => startInlineEdit('title')}
+                    className="rounded border border-[#2A2F3D] bg-[#212530] px-2 py-0.5 hover:border-[#E5A93C]/60 cursor-pointer"
+                  >
+                    Title: {score.metadata.title}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="inline-edit-composer-btn"
+                    onClick={() => startInlineEdit('composer')}
+                    className="rounded border border-[#2A2F3D] bg-[#212530] px-2 py-0.5 hover:border-[#E5A93C]/60 cursor-pointer"
+                  >
+                    Composer: {score.metadata.composer || '—'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Layer A: Engraved Verovio 6.x Semantic SVG */}
           <div ref={svgHostRef} dangerouslySetInnerHTML={memoizedSvgHtml} />
 
@@ -239,6 +498,53 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
             preserveAspectRatio="none"
           >
             <g className="studio-overlay">
+              {/* Pinned Measure Indicators (subtle top-left brass dot on locked bars) */}
+              {measureBoxes
+                .filter((m) => m.userPinned || m.hasBreak)
+                .map((m) => (
+                  <g key={`pin-${m.measureId}`}>
+                    {m.userPinned && (
+                      <circle
+                        cx={m.x + 6}
+                        cy={m.y - 7}
+                        r={3.2}
+                        fill="#E5A93C"
+                        opacity={0.9}
+                      />
+                    )}
+                    {m.hasBreak && (
+                      <rect
+                        x={m.x - 1}
+                        y={m.y - 10}
+                        width={14}
+                        height={5}
+                        rx={2}
+                        fill="#3DB8A8"
+                        opacity={0.85}
+                      />
+                    )}
+                  </g>
+                ))}
+
+              {/* 60fps Audio-Synced Playback Playhead */}
+              {playheadCoords && (
+                <g className="playback-playhead" data-testid="score-playhead">
+                  <line
+                    x1={playheadCoords.x}
+                    y1={playheadCoords.y1}
+                    x2={playheadCoords.x}
+                    y2={playheadCoords.y2}
+                    stroke="#E5A93C"
+                    strokeWidth={isPlaying ? 2.6 : 1.8}
+                    opacity={isPlaying ? 0.95 : 0.65}
+                  />
+                  <polygon
+                    points={`${playheadCoords.x - 5},${playheadCoords.y1 - 4} ${playheadCoords.x + 5},${playheadCoords.y1 - 4} ${playheadCoords.x},${playheadCoords.y1 + 4}`}
+                    fill="#E5A93C"
+                  />
+                </g>
+              )}
+
               {/* Confidence Audit Halos (amber ring on borderline detections) */}
               {showConfidenceOverlay &&
                 hitBoxes
@@ -284,7 +590,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                 })}
 
               {/* 60fps Hover Halo */}
-              {hoveredBox && (
+              {hoveredBox && !dragState && (
                 <g className="hover-halo">
                   <rect
                     x={hoveredBox.headX - 5}
@@ -323,7 +629,43 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                 </g>
               )}
 
-              {/* Transparent Generous Hit Targets over Engraved Noteheads for 100% Reliable Click/Hover */}
+              {/* 60fps Optimistic Pitch-Drag Ghost Notehead + Pitch Badge */}
+              {dragState && dragState.hasMoved && (
+                <g className="pitch-drag-ghost" data-testid="pitch-drag-ghost">
+                  <ellipse
+                    cx={dragState.headCx}
+                    cy={dragState.headCy + dragState.deltaOverlayY}
+                    rx={Math.max(6, dragState.headW * 0.6)}
+                    ry={Math.max(4.5, dragState.headH * 0.55)}
+                    fill="rgba(229, 169, 60, 0.55)"
+                    stroke="#E5A93C"
+                    strokeWidth={2}
+                  />
+                  <rect
+                    x={dragState.headCx + 14}
+                    y={dragState.headCy + dragState.deltaOverlayY - 11}
+                    width={36}
+                    height={19}
+                    rx={4}
+                    fill="#171A21"
+                    stroke="#E5A93C"
+                    strokeWidth={1.2}
+                  />
+                  <text
+                    x={dragState.headCx + 32}
+                    y={dragState.headCy + dragState.deltaOverlayY + 2}
+                    textAnchor="middle"
+                    fill="#FCFBF7"
+                    fontSize={10.5}
+                    fontWeight="bold"
+                    fontFamily="monospace"
+                  >
+                    {dragLabel}
+                  </text>
+                </g>
+              )}
+
+              {/* Transparent Generous Hit Targets over Engraved Noteheads */}
               {hitBoxes.map((hb) => (
                 <rect
                   key={`hit-${hb.noteId}`}
@@ -333,7 +675,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                   width={hb.headW + 8}
                   height={hb.headH + 8}
                   fill="transparent"
-                  style={{ pointerEvents: 'auto', cursor: 'pointer' }}
+                  style={{ pointerEvents: 'auto', cursor: dragState ? 'ns-resize' : 'pointer' }}
                 />
               ))}
             </g>
@@ -356,21 +698,27 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
 SingleScorePage.displayName = 'SingleScorePage';
 
 export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
+  score,
   pages,
   isRendering,
   paperSurface,
   zoom,
   facingPages,
   showConfidenceOverlay,
+  inlineMetadataEditing = false,
   selectedNoteId,
   hoveredNoteId,
+  playheadPos,
+  isPlaying = false,
   noteLookup,
   perfNoteLookup,
   linkedPartnerNoteIds,
   onSelectNote,
   onHoverNote,
+  onCommitNotePitch,
+  onAuditionPitch,
+  onUpdateMetadata,
 }) => {
-  // Group pages into single-page or 2-up facing spreads
   const pageGroups = useMemo(() => {
     if (!facingPages) {
       return pages.map((svg, idx) => [{ svg, idx }]);
@@ -399,7 +747,7 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
 
   return (
     <div
-      className="relative flex flex-col items-center gap-8 px-6 py-8"
+      className="relative flex flex-col items-center gap-8 px-6 py-6"
       data-testid="interactive-score-canvas"
     >
       {pageGroups.map((group, gIdx) => (
@@ -417,17 +765,24 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
               pageIndex={idx}
               pageNumber={idx + 1}
               totalPages={pages.length}
+              score={score}
               svgMarkup={svg}
               paperSurface={paperSurface}
               zoom={facingPages ? Math.min(zoom, 0.78) : zoom}
               showConfidenceOverlay={showConfidenceOverlay}
+              inlineMetadataEditing={inlineMetadataEditing}
               selectedNoteId={selectedNoteId}
               hoveredNoteId={hoveredNoteId}
+              playheadPos={playheadPos}
+              isPlaying={isPlaying}
               noteLookup={noteLookup}
               perfNoteLookup={perfNoteLookup}
               linkedPartnerNoteIds={linkedPartnerNoteIds}
               onSelectNote={onSelectNote}
               onHoverNote={onHoverNote}
+              onCommitNotePitch={onCommitNotePitch}
+              onAuditionPitch={onAuditionPitch}
+              onUpdateMetadata={onUpdateMetadata}
             />
           ))}
         </div>

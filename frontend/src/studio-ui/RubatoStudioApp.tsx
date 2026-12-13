@@ -1,21 +1,32 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, X } from 'lucide-react';
+import type { NotatedDuration, PitchStep } from '@rubato/schema';
+import { PlaybackEngine, TimeMap } from '@/audio-player';
+import { PianoRollCanvas } from '@/piano-roll';
 import { InteractiveScoreView } from '@/score-engine/InteractiveScoreView';
 import { useVerovio } from '@/score-engine/useVerovio';
 import { exportSvgsToVectorPdf, triggerPdfDownload } from '@/score-engine/vectorPdfExport';
 import { buildLinkageIndex, inspectNote } from '@/store/linkageIndex';
 import { useStudioStore } from '@/store/useStudioStore';
+import { WaveformCanvas } from '@/waveform';
 import { CanvasToolbar } from './CanvasToolbar';
+import { ExportHubModal } from './ExportHubModal';
 import { LibraryView } from './LibraryView';
 import { RightInspector } from './RightInspector';
+import { SettingsModal } from './SettingsModal';
 import { StudioRecordView } from './StudioRecordView';
 import { TopStudioBar } from './TopStudioBar';
+import { TransportBar } from './TransportBar';
 
-interface ExportToast {
-  message: string;
-  detail: string;
-  kind: 'success' | 'error';
-}
+const DIGIT_TO_DURATION: Record<string, NotatedDuration> = {
+  '1': '64th',
+  '2': '32nd',
+  '3': '16th',
+  '4': 'eighth',
+  '5': 'quarter',
+  '6': 'half',
+  '7': 'whole',
+};
 
 export const RubatoStudioApp: React.FC = () => {
   const mode = useStudioStore((s) => s.mode);
@@ -26,44 +37,161 @@ export const RubatoStudioApp: React.FC = () => {
   const zoom = useStudioStore((s) => s.zoom);
   const showConfidenceOverlay = useStudioStore((s) => s.showConfidenceOverlay);
 
+  const showPianoRoll = useStudioStore((s) => s.showPianoRoll);
+  const showSpectrogram = useStudioStore((s) => s.showSpectrogram);
+  const beatWarpMode = useStudioStore((s) => s.beatWarpMode);
+  const isPlaying = useStudioStore((s) => s.isPlaying);
+  const currentTimeMs = useStudioStore((s) => s.currentTimeMs);
+  const playbackRate = useStudioStore((s) => s.playbackRate);
+  const abBlend = useStudioStore((s) => s.abBlend);
+  const loopEnabled = useStudioStore((s) => s.loopEnabled);
+  const loopStartMs = useStudioStore((s) => s.loopStartMs);
+  const loopEndMs = useStudioStore((s) => s.loopEndMs);
+  const rhSolo = useStudioStore((s) => s.rhSolo);
+  const rhMute = useStudioStore((s) => s.rhMute);
+  const lhSolo = useStudioStore((s) => s.lhSolo);
+  const lhMute = useStudioStore((s) => s.lhMute);
+  const a4SyncEnabled = useStudioStore((s) => s.a4SyncEnabled);
+  const noteInputMode = useStudioStore((s) => s.noteInputMode);
+
+  const exportHubOpen = useStudioStore((s) => s.exportHubOpen);
+  const settingsModalOpen = useStudioStore((s) => s.settingsModalOpen);
+  const toast = useStudioStore((s) => s.toast);
+
   const setSelectedNoteId = useStudioStore((s) => s.setSelectedNoteId);
   const setHoveredNoteId = useStudioStore((s) => s.setHoveredNoteId);
+  const setIsPlaying = useStudioStore((s) => s.setIsPlaying);
+  const setCurrentTimeMs = useStudioStore((s) => s.setCurrentTimeMs);
+  const setPlaybackRate = useStudioStore((s) => s.setPlaybackRate);
+  const flipAbBlend = useStudioStore((s) => s.flipAbBlend);
+  const setLoopEnabled = useStudioStore((s) => s.setLoopEnabled);
+  const setLoopRange = useStudioStore((s) => s.setLoopRange);
+  const togglePianoRoll = useStudioStore((s) => s.togglePianoRoll);
+  const toggleSpectrogram = useStudioStore((s) => s.toggleSpectrogram);
+  const toggleBeatWarpMode = useStudioStore((s) => s.toggleBeatWarpMode);
+  const toggleNoteInputMode = useStudioStore((s) => s.toggleNoteInputMode);
+  const setActiveDuration = useStudioStore((s) => s.setActiveDuration);
+  const toggleActiveDot = useStudioStore((s) => s.toggleActiveDot);
+
+  const nudgeSelectedNotePitch = useStudioStore((s) => s.nudgeSelectedNotePitch);
+  const setNotePitchMidi = useStudioStore((s) => s.setNotePitchMidi);
+  const moveSelectedNoteStaff = useStudioStore((s) => s.moveSelectedNoteStaff);
+  const flipSelectedNoteEnharmonic = useStudioStore((s) => s.flipSelectedNoteEnharmonic);
+  const toggleSelectedNoteTie = useStudioStore((s) => s.toggleSelectedNoteTie);
+  const deleteSelectedNote = useStudioStore((s) => s.deleteSelectedNote);
+  const insertNoteAtCursor = useStudioStore((s) => s.insertNoteAtCursor);
+  const toggleMeasurePin = useStudioStore((s) => s.toggleMeasurePin);
+  const moveBeatAnchor = useStudioStore((s) => s.moveBeatAnchor);
+  const updateMetadata = useStudioStore((s) => s.updateMetadata);
   const selectNextUncertainNote = useStudioStore((s) => s.selectNextUncertainNote);
+  const undo = useStudioStore((s) => s.undo);
+  const redo = useStudioStore((s) => s.redo);
+
+  const setExportHubOpen = useStudioStore((s) => s.setExportHubOpen);
+  const setSettingsModalOpen = useStudioStore((s) => s.setSettingsModalOpen);
+  const pushToast = useStudioStore((s) => s.pushToast);
+  const dismissToast = useStudioStore((s) => s.dismissToast);
   const fetchProjectsFromBackend = useStudioStore((s) => s.fetchProjectsFromBackend);
 
   const [isExportingPdf, setIsExportingPdf] = useState(false);
-  const [toast, setToast] = useState<ExportToast | null>(null);
+  const [sharedViewport, setSharedViewport] = useState<{ scrollMs: number; pxPerSec: number }>({
+    scrollMs: 0,
+    pxPerSec: 96,
+  });
+
+  // Single hardware-clock PlaybackEngine synchronizing Original Audio + Grand Piano Synth
+  const engineRef = useRef<PlaybackEngine | null>(null);
+  if (!engineRef.current) {
+    engineRef.current = new PlaybackEngine();
+  }
 
   // Non-blocking sync with local FastAPI backend if running
   useEffect(() => {
     void fetchProjectsFromBackend();
   }, [fetchProjectsFromBackend]);
 
-  // Keyboard shortcuts (Tab = Confidence Audit, Escape = Deselect)
+  // Reload PlaybackEngine whenever canonical project changes
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.loadProject(activeProject);
+  }, [activeProject]);
 
-      if (e.key === 'Tab' && (mode === 'score' || mode === 'engrave')) {
-        e.preventDefault();
-        selectNextUncertainNote(e.shiftKey ? -1 : 1);
-      } else if (e.key === 'Escape') {
-        setSelectedNoteId(null);
-      }
+  // Dispose PlaybackEngine on unmount
+  useEffect(() => {
+    return () => {
+      engineRef.current?.dispose();
     };
+  }, []);
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, selectNextUncertainNote, setSelectedNoteId]);
+  // Push transport / mixer settings to PlaybackEngine
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setPlaybackRate(playbackRate);
+    engine.setAbBlend(abBlend);
+    engine.setLoop(loopEnabled, loopStartMs, loopEndMs);
+    engine.setRhSolo(rhSolo);
+    engine.setRhMuted(rhMute);
+    engine.setLhSolo(lhSolo);
+    engine.setLhMuted(lhMute);
+    engine.setTuneToRecording(a4SyncEnabled);
+  }, [
+    playbackRate,
+    abBlend,
+    loopEnabled,
+    loopStartMs,
+    loopEndMs,
+    rhSolo,
+    rhMute,
+    lhSolo,
+    lhMute,
+    a4SyncEnabled,
+  ]);
+
+  // Subscribe to PlaybackEngine state + drive 60fps rAF playhead cursor across all 3 views
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const unsub = engine.subscribe((st) => {
+      setIsPlaying(st.isPlaying);
+    });
+    return unsub;
+  }, [setIsPlaying]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      const engine = engineRef.current;
+      if (engine) {
+        setCurrentTimeMs(engine.getCurrentTimeMs());
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, setCurrentTimeMs]);
+
+  const timeMap = useMemo(
+    () =>
+      TimeMap.fromScore(
+        activeProject.score,
+        activeProject.musicality?.tempoMap,
+        activeProject.musicality?.tempoMap.nominalBpm ?? 68,
+      ),
+    [activeProject.score, activeProject.musicality?.tempoMap],
+  );
+
+  const playheadMeasureBeat = useMemo(
+    () => timeMap.audioMsToMeasureBeat(currentTimeMs),
+    [timeMap, currentTimeMs],
+  );
+
+  const localBpm = useMemo(
+    () => timeMap.getTempoAtMs(currentTimeMs),
+    [timeMap, currentTimeMs],
+  );
 
   const linkageIndex = useMemo(() => buildLinkageIndex(activeProject), [activeProject]);
 
@@ -77,13 +205,223 @@ export const RubatoStudioApp: React.FC = () => {
     [selectedDetail],
   );
 
+  const handleAuditionPitch = useCallback((midi: number, hand: 'RH' | 'LH') => {
+    engineRef.current?.auditionNote(midi, 82, 0.38, hand);
+  }, []);
+
+  const handleTogglePlay = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.togglePlay();
+  }, []);
+
+  const handleStop = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.stop();
+    setCurrentTimeMs(0);
+  }, [setCurrentTimeMs]);
+
+  const handleSeekMs = useCallback(
+    (ms: number) => {
+      engineRef.current?.seekMs(ms);
+      setCurrentTimeMs(ms);
+    },
+    [setCurrentTimeMs],
+  );
+
+  const handleSelectScoreNote = useCallback(
+    (noteId: string | null) => {
+      setSelectedNoteId(noteId);
+      if (!noteId) return;
+      const detail = inspectNote(linkageIndex, noteId);
+      if (detail?.primaryPerfNote) {
+        engineRef.current?.seekMs(detail.primaryPerfNote.onsetMs);
+        setCurrentTimeMs(detail.primaryPerfNote.onsetMs);
+      }
+    },
+    [linkageIndex, setSelectedNoteId, setCurrentTimeMs],
+  );
+
+  // Unified Studio Keyboard Shortcuts (MuseScore / Dorico / DAW muscle memory)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+
+      // Undo / Redo
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+        return;
+      }
+
+      // Loop toggle (Cmd/Ctrl + L)
+      if (mod && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        setLoopEnabled(!loopEnabled);
+        return;
+      }
+
+      // Transport Play/Pause (Space)
+      if (e.code === 'Space' && (mode === 'score' || mode === 'engrave')) {
+        e.preventDefault();
+        handleTogglePlay();
+        return;
+      }
+
+      if (mode !== 'score' && mode !== 'engrave') return;
+
+      // Guided Confidence Audit (Tab / Shift+Tab)
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        selectNextUncertainNote(e.shiftKey ? -1 : 1);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setSelectedNoteId(null);
+        return;
+      }
+
+      // Pitch nudge / Octave shift / Move Staff LH<->RH
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (!selectedNoteId) return;
+        e.preventDefault();
+        const dir = e.key === 'ArrowUp' ? 1 : -1;
+        if (e.altKey) {
+          moveSelectedNoteStaff(dir > 0 ? 1 : 2);
+        } else {
+          const delta = mod ? dir * 12 : dir;
+          const nextMidi = nudgeSelectedNotePitch(delta);
+          if (nextMidi !== null) {
+            handleAuditionPitch(nextMidi, selectedDetail?.hand ?? 'RH');
+          }
+        }
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedNoteId) {
+          e.preventDefault();
+          deleteSelectedNote();
+        }
+        return;
+      }
+
+      // Speed controls [ / ]
+      if (e.key === '[') {
+        setPlaybackRate(playbackRate - 0.1);
+        return;
+      }
+      if (e.key === ']') {
+        setPlaybackRate(playbackRate + 0.1);
+        return;
+      }
+
+      // Spectrogram (Shift+S)
+      if (e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        toggleSpectrogram();
+        return;
+      }
+
+      if (mod || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+
+      // Note Input Mode pitch entry (A-G)
+      if (noteInputMode && /^[a-g]$/.test(key)) {
+        e.preventDefault();
+        insertNoteAtCursor(key.toUpperCase() as PitchStep);
+        return;
+      }
+
+      if (DIGIT_TO_DURATION[e.key]) {
+        setActiveDuration(DIGIT_TO_DURATION[e.key]);
+        return;
+      }
+      if (e.key === '.') {
+        toggleActiveDot();
+        return;
+      }
+
+      switch (key) {
+        case 'b':
+          flipAbBlend();
+          break;
+        case 'p':
+          togglePianoRoll();
+          break;
+        case 'w':
+          toggleBeatWarpMode();
+          break;
+        case 'n':
+          toggleNoteInputMode();
+          break;
+        case 'j':
+          flipSelectedNoteEnharmonic();
+          break;
+        case 't':
+          toggleSelectedNoteTie();
+          break;
+        case 'l':
+          if (selectedDetail) toggleMeasurePin(selectedDetail.measure.measureNumber);
+          break;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    mode,
+    loopEnabled,
+    playbackRate,
+    selectedNoteId,
+    selectedDetail,
+    noteInputMode,
+    undo,
+    redo,
+    setLoopEnabled,
+    handleTogglePlay,
+    selectNextUncertainNote,
+    setSelectedNoteId,
+    moveSelectedNoteStaff,
+    nudgeSelectedNotePitch,
+    handleAuditionPitch,
+    deleteSelectedNote,
+    setPlaybackRate,
+    toggleSpectrogram,
+    insertNoteAtCursor,
+    setActiveDuration,
+    toggleActiveDot,
+    flipAbBlend,
+    togglePianoRoll,
+    toggleBeatWarpMode,
+    toggleNoteInputMode,
+    flipSelectedNoteEnharmonic,
+    toggleSelectedNoteTie,
+    toggleMeasurePin,
+  ]);
+
   // Live Verovio 6.x WASM Web Worker engraving
   const verovio = useVerovio(activeProject.score);
 
   const handleExportPdf = useCallback(async () => {
     if (verovio.pages.length === 0 || isExportingPdf) return;
     setIsExportingPdf(true);
-    setToast(null);
+    dismissToast();
     try {
       const result = await exportSvgsToVectorPdf({
         svgPages: verovio.pages,
@@ -98,17 +436,17 @@ export const RubatoStudioApp: React.FC = () => {
       triggerPdfDownload(result.bytes, `${slug}.pdf`);
 
       const kb = Math.round(result.bytes.byteLength / 1024);
-      setToast({
-        kind: 'success',
-        message: `Vector PDF exported (${result.pageCount} pages, ${kb} KB)`,
-        detail: `${result.widthMm} × ${result.heightMm} mm · ${activeProject.score.pageSetup.musicFont} SMuFL · ${result.exportTimeMs} ms`,
-      });
+      pushToast(
+        'success',
+        `Vector PDF exported (${result.pageCount} pages, ${kb} KB)`,
+        `${result.widthMm} × ${result.heightMm} mm · ${activeProject.score.pageSetup.musicFont} SMuFL · ${result.exportTimeMs} ms`,
+      );
     } catch (err) {
-      setToast({
-        kind: 'error',
-        message: 'Vector PDF export failed',
-        detail: err instanceof Error ? err.message : String(err),
-      });
+      pushToast(
+        'error',
+        'Vector PDF export failed',
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
       setIsExportingPdf(false);
     }
@@ -117,6 +455,8 @@ export const RubatoStudioApp: React.FC = () => {
     isExportingPdf,
     activeProject.score.pageSetup,
     activeProject.score.metadata,
+    dismissToast,
+    pushToast,
   ]);
 
   const handlePrintPreview = useCallback(() => {
@@ -124,6 +464,9 @@ export const RubatoStudioApp: React.FC = () => {
   }, []);
 
   const showScoreWorkspace = mode === 'score' || mode === 'engrave';
+  const detectedA4Hz = activeProject.audioMeta.takes[0]?.tuningAnalysis.detectedA4Hz ?? 440;
+  const totalDurationMs =
+    activeProject.audioMeta.takes[0]?.durationMs ?? timeMap.getDurationMs();
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#101217] text-[#E8EAF0]">
@@ -146,83 +489,210 @@ export const RubatoStudioApp: React.FC = () => {
       )}
 
       {showScoreWorkspace && (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          {/* Primary Engraving Canvas Column */}
-          <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <CanvasToolbar
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* M2/M3 Studio Transport Bar in Score & Edit Mode */}
+          {mode === 'score' && (
+            <TransportBar
+              measureNumber={playheadMeasureBeat.measureNumber}
+              beatInMeasure={playheadMeasureBeat.beat}
+              localBpm={localBpm}
+              detectedA4Hz={detectedA4Hz}
+              onTogglePlay={handleTogglePlay}
+              onStop={handleStop}
+            />
+          )}
+
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            {/* Primary Tri-Linked Canvas Column */}
+            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+              <CanvasToolbar
+                pageCount={verovio.pageCount}
+                renderTimeMs={verovio.renderTimeMs}
+                compileMs={verovio.compileMs}
+                verovioVersion={verovio.verovioVersion}
+                isRendering={verovio.isRendering}
+                uncertainCount={linkageIndex.uncertainNoteIds.length}
+              />
+
+              {/* Tri-Linked Waveform & Beat-Warp Strip (Score & Edit Mode) */}
+              {mode === 'score' && (
+                <div
+                  className="no-print shrink-0 border-b border-[#2A2F3D] bg-[#0D0F14]"
+                  data-testid="waveform-strip"
+                >
+                  <WaveformCanvas
+                    performance={activeProject.performance}
+                    tempoMap={activeProject.musicality?.tempoMap}
+                    durationMs={totalDurationMs}
+                    currentTimeMs={currentTimeMs}
+                    getPlayheadMs={() => engineRef.current?.getCurrentTimeMs() ?? currentTimeMs}
+                    isPlaying={isPlaying}
+                    beatWarpMode={beatWarpMode}
+                    loopEnabled={loopEnabled}
+                    loopStartMs={loopStartMs}
+                    loopEndMs={loopEndMs}
+                    scrollMs={sharedViewport.scrollMs}
+                    pxPerSec={sharedViewport.pxPerSec}
+                    height={74}
+                    onSeekMs={handleSeekMs}
+                    onMoveBeatAnchor={(anchorIndex, newMs) => moveBeatAnchor(anchorIndex, newMs)}
+                    onChangeLoop={(startMs, endMs) => setLoopRange(startMs, endMs)}
+                  />
+                </div>
+              )}
+
+              {verovio.error && (
+                <div className="mx-6 mt-3 rounded-md border border-[#E05263]/40 bg-[#E05263]/10 px-4 py-2 text-xs text-[#F4A1AC]">
+                  Engraving error: {verovio.error}
+                </div>
+              )}
+
+              {/* Primary Engraved Sheet Music Viewport */}
+              <main className="min-h-0 flex-1 overflow-auto bg-[#0D0F14]">
+                <InteractiveScoreView
+                  score={activeProject.score}
+                  pages={verovio.pages}
+                  isRendering={verovio.isRendering}
+                  paperSurface={paperSurface}
+                  zoom={zoom}
+                  facingPages={activeProject.score.pageSetup.facingPagePreview}
+                  showConfidenceOverlay={showConfidenceOverlay}
+                  inlineMetadataEditing={mode === 'engrave'}
+                  selectedNoteId={selectedNoteId}
+                  hoveredNoteId={hoveredNoteId}
+                  playheadPos={
+                    mode === 'score'
+                      ? {
+                          measureNumber: playheadMeasureBeat.measureNumber,
+                          beat: playheadMeasureBeat.beat,
+                        }
+                      : null
+                  }
+                  isPlaying={isPlaying}
+                  noteLookup={linkageIndex.noteById}
+                  perfNoteLookup={linkageIndex.perfById}
+                  linkedPartnerNoteIds={linkedPartnerNoteIds}
+                  onSelectNote={handleSelectScoreNote}
+                  onHoverNote={setHoveredNoteId}
+                  onCommitNotePitch={setNotePitchMidi}
+                  onAuditionPitch={handleAuditionPitch}
+                  onUpdateMetadata={updateMetadata}
+                />
+              </main>
+
+              {/* Collapsible Tri-Linked Piano Roll & Spectrogram Drawer */}
+              {mode === 'score' && showPianoRoll && (
+                <div
+                  className="no-print shrink-0 border-t border-[#2A2F3D] bg-[#0D0F14]"
+                  data-testid="piano-roll-drawer"
+                >
+                  <PianoRollCanvas
+                    performance={activeProject.performance}
+                    musicality={activeProject.musicality}
+                    score={activeProject.score}
+                    timeMap={timeMap}
+                    durationMs={totalDurationMs}
+                    currentTimeMs={currentTimeMs}
+                    getPlayheadMs={() => engineRef.current?.getCurrentTimeMs() ?? currentTimeMs}
+                    isPlaying={isPlaying}
+                    selectedNoteId={selectedNoteId}
+                    selectedPerfNoteId={selectedDetail?.primaryPerfNote?.perfNoteId ?? null}
+                    confidenceThreshold={
+                      activeProject.musicality?.params.confidenceThreshold ?? 0.78
+                    }
+                    showSpectrogram={showSpectrogram}
+                    showVelocityLane={true}
+                    loopEnabled={loopEnabled}
+                    loopStartMs={loopStartMs}
+                    loopEndMs={loopEndMs}
+                    scrollMs={sharedViewport.scrollMs}
+                    pxPerSec={sharedViewport.pxPerSec}
+                    height={216}
+                    onSelectNote={(sel) => {
+                      const mappedScoreId =
+                        sel.scoreNoteId ??
+                        (sel.perfNoteId
+                          ? linkageIndex.scoreNotesByPerfId.get(sel.perfNoteId)?.[0] ?? null
+                          : null);
+                      if (mappedScoreId) {
+                        setSelectedNoteId(mappedScoreId);
+                      }
+                    }}
+                    onChangeNotePitch={(chg) => {
+                      const targetScoreId =
+                        chg.scoreNoteId ??
+                        (chg.perfNoteId
+                          ? linkageIndex.scoreNotesByPerfId.get(chg.perfNoteId)?.[0] ?? null
+                          : null);
+                      if (targetScoreId) {
+                        setNotePitchMidi(targetScoreId, chg.newPitchMidi);
+                      }
+                    }}
+                    onSeekMs={handleSeekMs}
+                    onAuditionNote={(midi, vel, hand) =>
+                      engineRef.current?.auditionNote(midi, vel, 0.35, hand)
+                    }
+                    onToggleSpectrogram={() => toggleSpectrogram()}
+                    onViewportChange={setSharedViewport}
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Right Canonical Inspector, Musicality, Engraving & Copilot Panel */}
+            <RightInspector
+              selectedDetail={selectedDetail}
+              totalScoreNotes={linkageIndex.totalScoreNotes}
+              totalPerfNotes={linkageIndex.totalPerfNotes}
               pageCount={verovio.pageCount}
               renderTimeMs={verovio.renderTimeMs}
-              compileMs={verovio.compileMs}
-              verovioVersion={verovio.verovioVersion}
-              isRendering={verovio.isRendering}
-              uncertainCount={linkageIndex.uncertainNoteIds.length}
+              isExportingPdf={isExportingPdf}
+              onExportPdf={handleExportPdf}
+              onPrintPreview={handlePrintPreview}
+              onAuditionPitch={handleAuditionPitch}
             />
-
-            {verovio.error && (
-              <div className="mx-6 mt-4 rounded-md border border-[#E05263]/40 bg-[#E05263]/10 px-4 py-2.5 text-xs text-[#F4A1AC]">
-                Engraving error: {verovio.error}
-              </div>
-            )}
-
-            <main className="flex-1 overflow-auto bg-[#0D0F14]">
-              <InteractiveScoreView
-                score={activeProject.score}
-                pages={verovio.pages}
-                isRendering={verovio.isRendering}
-                paperSurface={paperSurface}
-                zoom={zoom}
-                facingPages={activeProject.score.pageSetup.facingPagePreview}
-                showConfidenceOverlay={showConfidenceOverlay}
-                selectedNoteId={selectedNoteId}
-                hoveredNoteId={hoveredNoteId}
-                noteLookup={linkageIndex.noteById}
-                perfNoteLookup={linkageIndex.perfById}
-                linkedPartnerNoteIds={linkedPartnerNoteIds}
-                onSelectNote={setSelectedNoteId}
-                onHoverNote={setHoveredNoteId}
-              />
-            </main>
           </div>
-
-          {/* Right Canonical Inspector & Engraving Controls */}
-          <RightInspector
-            selectedDetail={selectedDetail}
-            totalScoreNotes={linkageIndex.totalScoreNotes}
-            totalPerfNotes={linkageIndex.totalPerfNotes}
-            pageCount={verovio.pageCount}
-            renderTimeMs={verovio.renderTimeMs}
-            isExportingPdf={isExportingPdf}
-            onExportPdf={handleExportPdf}
-            onPrintPreview={handlePrintPreview}
-          />
         </div>
       )}
 
-      {/* Subtle Studio Toast */}
+      {/* M4 Unified Export & Import Hub Modal */}
+      <ExportHubModal
+        open={exportHubOpen}
+        isExportingPdf={isExportingPdf}
+        onClose={() => setExportHubOpen(false)}
+        onExportPdf={handleExportPdf}
+      />
+
+      {/* M5 Engine, Tailscale GPU & Optional LLM Copilot Settings Modal */}
+      <SettingsModal open={settingsModalOpen} onClose={() => setSettingsModalOpen(false)} />
+
+      {/* Studio Notification Toast */}
       {toast && (
         <div
           data-testid="export-toast"
           className={`no-print fixed bottom-4 left-4 z-50 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 shadow-xl ${
-            toast.kind === 'success'
-              ? 'border-[#3DB8A8]/45 bg-[#171A21] text-[#FCFBF7]'
-              : 'border-[#E05263]/50 bg-[#1F1519] text-[#F8B4BD]'
+            toast.kind === 'error'
+              ? 'border-[#E05263]/50 bg-[#1F1519] text-[#F8B4BD]'
+              : 'border-[#3DB8A8]/45 bg-[#171A21] text-[#FCFBF7]'
           }`}
         >
           <CheckCircle2
             className={`mt-0.5 h-4 w-4 shrink-0 ${
-              toast.kind === 'success' ? 'text-[#3DB8A8]' : 'text-[#E05263]'
+              toast.kind === 'error' ? 'text-[#E05263]' : 'text-[#3DB8A8]'
             }`}
           />
           <div className="text-xs">
             <div className="font-semibold">{toast.message}</div>
-            <div className="mt-0.5 font-mono-tabular text-[11px] text-[#8E96AA]">
-              {toast.detail}
-            </div>
+            {toast.detail && (
+              <div className="mt-0.5 font-mono-tabular text-[11px] text-[#8E96AA]">
+                {toast.detail}
+              </div>
+            )}
           </div>
           <button
             type="button"
             aria-label="Dismiss notification"
-            onClick={() => setToast(null)}
+            onClick={dismissToast}
             className="ml-2 text-[#7D8599] hover:text-[#FCFBF7] cursor-pointer"
           >
             <X className="h-3.5 w-3.5" />

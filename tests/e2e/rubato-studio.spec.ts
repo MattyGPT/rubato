@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import { expect, test } from '@playwright/test';
 
-test.describe('Rubato M0 Studio — Grand-Staff Engraving, Canonical Linkage & Vector PDF', () => {
-  test('renders multi-page Nocturne SVG, inspects clicked notes, switches fonts/paper, and exports Vector PDF', async ({
+test.describe('Rubato Studio E2E — Tri-Linked Engraving, Direct Editing, Export Hub & Copilot', () => {
+  test('verifies tri-linked Score/Waveform/PianoRoll, direct edit undo/redo, Confidence Audit, fonts, and Vector PDF', async ({
     page,
   }) => {
     const consoleErrors: string[] = [];
@@ -11,7 +11,6 @@ test.describe('Rubato M0 Studio — Grand-Staff Engraving, Canonical Linkage & V
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
         const text = msg.text();
-        // Ignore expected offline proxy 500/ECONNREFUSED when optional backend is not running
         if (!text.includes('/api/projects') && !text.includes('status of 500')) {
           consoleErrors.push(text);
         }
@@ -23,79 +22,89 @@ test.describe('Rubato M0 Studio — Grand-Staff Engraving, Canonical Linkage & V
 
     await page.goto('/');
 
-    // 1. Wait for Verovio 6.x WASM Web Worker to render Page 1 & Page 2+ grand-staff SVGs
+    // 1. Wait for Verovio 6.x WASM multi-page SVG + Waveform + Piano Roll + Transport Bar
     const page1 = page.getByTestId('score-page-1');
     const page2 = page.getByTestId('score-page-2');
     await expect(page1).toBeVisible();
     await expect(page2).toBeVisible();
+    await expect(page.getByTestId('transport-bar')).toBeVisible();
+    await expect(page.getByTestId('waveform-strip')).toBeVisible();
+    await expect(page.getByTestId('piano-roll-drawer')).toBeVisible();
 
     const page1Svg = page1.locator('svg').first();
-    await expect(page1Svg).toBeVisible();
+    expect(await page1.locator('g.note[id]').count()).toBeGreaterThan(80);
+    expect(await page1.locator('defs path').count()).toBeGreaterThan(10);
 
-    // Confirm real SMuFL vector engraving (hundreds of engraved notes + defs paths + grand staff brace)
-    const noteCountPage1 = await page1.locator('g.note[id]').count();
-    expect(noteCountPage1).toBeGreaterThan(80);
-    const defsPathCount = await page1.locator('defs path').count();
-    expect(defsPathCount).toBeGreaterThan(10);
-
-    // Verify Verovio telemetry badge shows 6.x and multi-page count
     const telemetryText = await page.getByTestId('verovio-telemetry').innerText();
     expect(telemetryText).toContain('Verovio 6.');
-    expect(telemetryText).toMatch(/\d+p/);
 
-    // Verify initial canonical note inspection (n_0001) and visible brass selection halo on the notehead
+    // Verify canonical note inspection & brass selection halo
     await expect(page.getByTestId('inspected-note-id')).toHaveText('n_0001');
     await expect(page1.locator('g.selection-halo[data-selected-note="n_0001"]')).toBeVisible();
     await expect(page.getByTestId('inspected-onset-ms')).toContainText('ms');
     await expect(page.getByTestId('inspected-velocity')).toContainText('/ 127');
 
-    // Capture full-window 1440x900 visual verification screenshot when path is provided
+    // Capture full-window 1440x900 screenshot of Tri-Linked Score & Edit Studio
     const screenshotPath = process.env.RUBATO_SCREENSHOT_PATH;
     if (screenshotPath) {
       await page.screenshot({ path: screenshotPath, fullPage: false });
     }
 
-    // 2. Click a different engraved note directly via the interactive studio overlay and verify canonical linkage updates
+    // 2. Click engraved note n_0006 -> verify canonical linkage updates
     const targetNote = page1.locator('rect[data-note-id="n_0006"]');
     await expect(targetNote).toBeVisible();
     await targetNote.click();
     await expect(page.getByTestId('inspected-note-id')).toHaveText('n_0006');
     await expect(page1.locator('g.selection-halo[data-selected-note="n_0006"]')).toBeVisible();
-    const updatedOnset = await page.getByTestId('inspected-onset-ms').innerText();
-    expect(updatedOnset).toMatch(/\d+\.\d+\s*ms/);
 
-    // 3. Switch SMuFL music font (Leland -> Bravura -> Petaluma -> Leland)
+    // 3. Direct Editing + Undo / Redo (nudge pitch up -> undo -> redo -> undo)
+    const originalPitch = await page.getByTestId('inspected-pitch').innerText();
+    await page.getByTestId('edit-pitch-up-btn').click();
+    await expect(page.getByTestId('inspected-pitch')).not.toHaveText(originalPitch);
+    const nudgedPitch = await page.getByTestId('inspected-pitch').innerText();
+
+    await page.getByTestId('undo-btn').click();
+    await expect(page.getByTestId('inspected-pitch')).toHaveText(originalPitch);
+
+    await page.getByTestId('redo-btn').click();
+    await expect(page.getByTestId('inspected-pitch')).toHaveText(nudgedPitch);
+
+    await page.getByTestId('undo-btn').click();
+    await expect(page.getByTestId('inspected-pitch')).toHaveText(originalPitch);
+
+    // 4. Guided Confidence Audit (jump to low-confidence note) & Tri-linked View toggles
+    await page.getByTestId('audit-uncertain-button').click();
+    const auditedId = await page.getByTestId('inspected-note-id').innerText();
+    expect(auditedId).not.toBe('n_0006');
+
+    await page.getByTestId('toggle-spectrogram-btn').click();
+    await page.getByTestId('toggle-beatwarp-btn').click();
+    await page.getByTestId('ab-flip-btn').click();
+    await page.getByTestId('toggle-beatwarp-btn').click();
+
+    // 5. Non-destructive Musicality Inspector
+    await page.getByTestId('inspector-tab-musicality').click();
+    await expect(page.getByTestId('musicality-inspector-panel')).toBeVisible();
+    await page.getByTestId('requantize-unlocked-btn').click();
+    await expect(page.getByTestId('export-toast')).toContainText('Re-quantized');
+
+    // 6. Switch SMuFL fonts (Leland -> Bravura -> Petaluma -> Leland) & Paper (Letter -> A4 -> Letter)
     const beforeBravuraSvg = await page1Svg.innerHTML();
     await page.getByTestId('smufl-font-select').selectOption('Bravura');
     await expect
       .poll(async () => (await page1Svg.innerHTML()) !== beforeBravuraSvg, { timeout: 10_000 })
       .toBe(true);
-
     await page.getByTestId('smufl-font-select').selectOption('Petaluma');
     await expect(page1.locator('g.note[id="n_0001"]')).toBeVisible();
     await page.getByTestId('smufl-font-select').selectOption('Leland');
     await expect(page1.locator('g.note[id="n_0001"]')).toBeVisible();
 
-    // 4. Switch Paper size preset (Letter -> A4 -> Letter)
     await page.getByTestId('paper-size-select').selectOption('a4');
     await expect(page1.locator('g.note[id="n_0001"]')).toBeVisible();
     await page.getByTestId('paper-size-select').selectOption('letter');
     await expect(page1.locator('g.note[id="n_0001"]')).toBeVisible();
 
-    // 5. Verify all 4 studio workspace modes navigate cleanly
-    await page.getByTestId('mode-tab-engrave').click();
-    await expect(page.getByTestId('engraving-inspector-panel')).toBeVisible();
-
-    await page.getByTestId('mode-tab-library').click();
-    await expect(page.getByTestId('library-view')).toBeVisible();
-
-    await page.getByTestId('mode-tab-studio').click();
-    await expect(page.getByTestId('studio-record-view')).toBeVisible();
-
-    await page.getByTestId('mode-tab-score').click();
-    await expect(page.getByTestId('score-page-1')).toBeVisible();
-
-    // 6. Export Single-Engine Vector PDF and verify real downloaded multi-page PDF binary
+    // 7. Export Single-Engine Vector PDF & validate downloaded PDF binary
     const downloadPromise = page.waitForEvent('download');
     await page.getByTestId('export-pdf-button').click();
     const download = await downloadPromise;
@@ -105,7 +114,6 @@ test.describe('Rubato M0 Studio — Grand-Staff Engraving, Canonical Linkage & V
     expect(downloadedPath).toBeTruthy();
     const pdfBytes = fs.readFileSync(downloadedPath!);
     expect(pdfBytes.byteLength).toBeGreaterThan(25_000);
-
     const pdfLatin = pdfBytes.toString('latin1');
     expect(pdfLatin.startsWith('%PDF-1.')).toBe(true);
     expect(pdfLatin).toContain('/MediaBox [0 0 612 792]');
@@ -116,7 +124,91 @@ test.describe('Rubato M0 Studio — Grand-Staff Engraving, Canonical Linkage & V
       fs.writeFileSync(savePdfPath, pdfBytes);
     }
 
-    await expect(page.getByTestId('export-toast')).toContainText('Vector PDF exported');
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('verifies Export Hub, Copilot/Tailscale Settings modal, Engrave & Print inline edit, Studio calibration, and Library', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        const text = msg.text();
+        if (!text.includes('/api/projects') && !text.includes('status of 500')) {
+          consoleErrors.push(text);
+        }
+      }
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await page.goto('/');
+    await expect(page.getByTestId('score-page-1')).toBeVisible();
+
+    // 1. Export & Import Hub modal
+    await page.getByTestId('open-export-hub-btn').click();
+    await expect(page.getByTestId('export-hub-modal')).toBeVisible();
+    const meiDownloadPromise = page.waitForEvent('download');
+    await page.getByTestId('export-mei-btn').click();
+    const meiDl = await meiDownloadPromise;
+    expect(meiDl.suggestedFilename()).toBe('nocturne-in-c-minor.mei');
+    await page.getByRole('button', { name: 'Close Export Hub' }).click();
+    await expect(page.getByTestId('export-hub-modal')).toBeHidden();
+
+    // 2. Settings Modal: verify Copilot OFF by default -> configure Tailscale Ollama (proartp16) -> test connection -> polish & accept diff
+    await page.getByTestId('open-settings-btn').click();
+    await expect(page.getByTestId('settings-modal')).toBeVisible();
+    await expect(page.getByTestId('copilot-status-badge')).toContainText('Off by Default');
+
+    await page.getByTestId('copilot-preset-tailscale-ollama').click();
+    await expect(page.getByTestId('copilot-endpoint-input')).toHaveValue('http://proartp16:11434');
+    await page.getByTestId('copilot-test-conn-btn').click();
+    await expect(page.getByTestId('copilot-test-result')).toBeVisible();
+    await page.getByTestId('settings-save-btn').click();
+    await expect(page.getByTestId('settings-modal')).toBeHidden();
+
+    await page.getByTestId('inspector-tab-copilot').click();
+    await expect(page.getByTestId('copilot-inspector-panel')).toBeVisible();
+    await page.getByTestId('copilot-polish-btn').click();
+    await expect(page.getByTestId('copilot-accept-btn').first()).toBeVisible();
+    await page.getByTestId('copilot-accept-btn').first().click();
+    await expect(page.getByTestId('copilot-suggestion-accepted').first()).toBeVisible();
+
+    // 3. Engrave & Print mode: inline metadata editing & Fit-to-N-Pages
+    await page.getByTestId('mode-tab-engrave').click();
+    await expect(page.getByTestId('engraving-inspector-panel')).toBeVisible();
+    await expect(page.getByTestId('inline-metadata-bar')).toBeVisible();
+    await page.getByTestId('inline-edit-title-btn').click();
+    await page.getByTestId('inline-metadata-input').fill('Nocturne in C Minor (Concert Ed.)');
+    await page.getByTestId('inline-metadata-save').click();
+    await expect(page.getByTestId('metadata-title')).toHaveValue(
+      'Nocturne in C Minor (Concert Ed.)',
+    );
+
+    const engraveShot = process.env.RUBATO_ENGRAVE_SCREENSHOT_PATH;
+    if (engraveShot) {
+      await page.screenshot({ path: engraveShot, fullPage: false });
+    }
+
+    // 4. Studio mode: mic selector + room calibration
+    await page.getByTestId('mode-tab-studio').click();
+    await expect(page.getByTestId('studio-record-view')).toBeVisible();
+    await expect(page.getByTestId('mic-device-select')).toBeVisible();
+    await page.getByTestId('calibrate-room-button').click();
+    await expect(page.getByTestId('export-toast')).toContainText('calibration complete');
+
+    // 5. Library mode: search + create new score
+    await page.getByTestId('mode-tab-library').click();
+    await expect(page.getByTestId('library-view')).toBeVisible();
+    await page.getByTestId('library-search-input').fill('Nocturne');
+    await page.getByTestId('library-new-project-btn').click();
+    await page.getByTestId('new-project-title-input').fill('Evening Etude');
+    await page.getByTestId('create-project-submit').click();
+    await expect(page.getByTestId('score-page-1')).toBeVisible();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

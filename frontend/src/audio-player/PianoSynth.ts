@@ -1,0 +1,677 @@
+import type { Hand } from '@rubato/schema';
+import { DEFAULT_A4_HZ, a4HzToCentsOffset, midiToFrequencyHz } from './timeMap';
+
+export interface HandMixSettings {
+  rhMuted?: boolean;
+  lhMuted?: boolean;
+  rhSolo?: boolean;
+  lhSolo?: boolean;
+  rhGain?: number;
+  lhGain?: number;
+}
+
+interface ActiveVoice {
+  voiceKey: string;
+  pitchMidi: number;
+  hand: Hand;
+  startedAtSec: number;
+  released: boolean;
+  sustained: boolean;
+  oscA: OscillatorNode;
+  oscB: OscillatorNode;
+  oscSub?: OscillatorNode;
+  detuneSpreadCents: number;
+  ampGain: GainNode;
+  filter: BiquadFilterNode;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const MAX_POLYPHONY = 48;
+const SUSTAIN_THRESHOLD = 64;
+
+/**
+ * High-musicality pure Web Audio polyphonic grand piano synthesizer:
+ * - Pitch-zoned custom PeriodicWave harmonic spectra + slightly detuned unison string pair
+ * - Soft velocity-scaled hammer strike transient (bandpass-filtered noise)
+ * - Velocity-mapped low-pass brightness envelope + natural register-dependent decay
+ * - Warm stereo soundboard body EQ + lightweight procedural room ambience + master limiter
+ * - True CC64 sustain pedal damper retention
+ * - Independent RH / LH gain, solo, and mute buses
+ * - Exact A4 micro-tuning lock via 1200 * log2(a4Hz / 440) cents applied live & to new voices
+ */
+export class PianoSynth {
+  private ctx: AudioContext | null;
+  private ownsContext: boolean;
+  private outputNode: GainNode | null = null;
+  private rhGainNode: GainNode | null = null;
+  private lhGainNode: GainNode | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
+  private zoneWaves: PeriodicWave[] = [];
+
+  private voices = new Map<string, ActiveVoice>();
+  private referenceA4Hz: number = DEFAULT_A4_HZ;
+  private centsOffset: number = 0;
+  private sustainValue: number = 0;
+
+  private rhMuted = false;
+  private lhMuted = false;
+  private rhSolo = false;
+  private lhSolo = false;
+  private rhBaseGain = 1.0;
+  private lhBaseGain = 1.0;
+  private auditionCounter = 0;
+  private disposed = false;
+
+  constructor(audioContext?: AudioContext | null) {
+    if (audioContext) {
+      this.ctx = audioContext;
+      this.ownsContext = false;
+      this.initAudioGraph();
+    } else {
+      this.ctx = null;
+      this.ownsContext = true;
+    }
+  }
+
+  /**
+   * Ensure the AudioContext and synth graph are initialized (safe in headless/Node Vitest).
+   */
+  private ensureAudioGraph(): AudioContext | null {
+    if (this.disposed) return null;
+    if (!this.ctx) {
+      const AudioCtx =
+        typeof globalThis !== 'undefined'
+          ? (globalThis.AudioContext ??
+            (globalThis as unknown as { webkitAudioContext?: typeof AudioContext })
+              .webkitAudioContext)
+          : undefined;
+      if (!AudioCtx) {
+        return null;
+      }
+      this.ctx = new AudioCtx();
+      this.ownsContext = true;
+      this.initAudioGraph();
+    }
+    return this.ctx;
+  }
+
+  private initAudioGraph(): void {
+    const ctx = this.ctx;
+    if (!ctx || this.outputNode) return;
+
+    this.rhGainNode = ctx.createGain();
+    this.lhGainNode = ctx.createGain();
+
+    // Gentle stereo panning: LH slightly left (bass strings), RH slightly right (treble strings)
+    const lhPan = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+    const rhPan = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+
+    // Warm soundboard body bus
+    const bodyLow = ctx.createBiquadFilter();
+    bodyLow.type = 'peaking';
+    bodyLow.frequency.value = 185;
+    bodyLow.Q.value = 0.9;
+    bodyLow.gain.value = 2.4;
+
+    const bodyMid = ctx.createBiquadFilter();
+    bodyMid.type = 'peaking';
+    bodyMid.frequency.value = 430;
+    bodyMid.Q.value = 1.1;
+    bodyMid.gain.value = 1.3;
+
+    const airShelf = ctx.createBiquadFilter();
+    airShelf.type = 'highshelf';
+    airShelf.frequency.value = 4600;
+    airShelf.gain.value = -2.2;
+
+    // Master limiter/compressor prevents clipping on dense fortissimo chords
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -10;
+    compressor.knee.value = 14;
+    compressor.ratio.value = 3.5;
+    compressor.attack.value = 0.004;
+    compressor.release.value = 0.14;
+
+    this.outputNode = ctx.createGain();
+    this.outputNode.gain.value = 0.92;
+
+    // Connect RH / LH -> Pan -> Body EQ
+    if (lhPan && rhPan) {
+      lhPan.pan.value = -0.14;
+      rhPan.pan.value = 0.14;
+      this.lhGainNode.connect(lhPan);
+      this.rhGainNode.connect(rhPan);
+      lhPan.connect(bodyLow);
+      rhPan.connect(bodyLow);
+    } else {
+      this.lhGainNode.connect(bodyLow);
+      this.rhGainNode.connect(bodyLow);
+    }
+
+    bodyLow.connect(bodyMid);
+    bodyMid.connect(airShelf);
+
+    // Dry path -> compressor
+    const dryGain = ctx.createGain();
+    dryGain.gain.value = 0.88;
+    airShelf.connect(dryGain);
+    dryGain.connect(compressor);
+
+    // Sympathetic body warmth / subtle concert-room ambience (procedural stereo impulse)
+    try {
+      const convolver = ctx.createConvolver();
+      convolver.buffer = this.createRoomImpulse(ctx, 0.85, 3.2);
+      const wetGain = ctx.createGain();
+      wetGain.gain.value = 0.16;
+      airShelf.connect(convolver);
+      convolver.connect(wetGain);
+      wetGain.connect(compressor);
+    } catch {
+      // Fallback cleanly without convolver if unsupported in mock AudioContext
+    }
+
+    compressor.connect(this.outputNode);
+
+    if (this.ownsContext) {
+      this.outputNode.connect(ctx.destination);
+    }
+
+    this.noiseBuffer = this.createHammerNoiseBuffer(ctx);
+    this.zoneWaves = this.createPianoPeriodicWaves(ctx);
+    this.applyHandMixGains();
+  }
+
+  private createHammerNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    const length = Math.max(256, Math.floor(ctx.sampleRate * 0.04));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    // Deterministic seeded PRNG for consistent crisp felt-hammer attack
+    let seed = 0x1337c0de;
+    for (let i = 0; i < length; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const white = (seed / 0xffffffff) * 2 - 1;
+      const env = Math.exp((-i / length) * 7.5);
+      data[i] = white * env;
+    }
+    return buffer;
+  }
+
+  private createRoomImpulse(ctx: AudioContext, durationSec: number, decay: number): AudioBuffer {
+    const length = Math.max(512, Math.floor(ctx.sampleRate * durationSec));
+    const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+    let seed = 0x51a97f3b;
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < length; i++) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const white = (seed / 0xffffffff) * 2 - 1;
+        // One-pole lowpass so room tail sounds warm like wood & felt, not metallic
+        lp = lp * 0.72 + white * 0.28;
+        const t = i / length;
+        const env = Math.pow(1 - t, decay) * (1 - Math.exp(-i / 180));
+        data[i] = lp * env;
+      }
+    }
+    return impulse;
+  }
+
+  /**
+   * Four acoustic piano harmonic zones:
+   * 0: Sub-bass (strong 2nd-7th harmonics, subtle fundamental like real short-scaled bass strings)
+   * 1: Warm bass / tenor
+   * 2: Singing midrange
+   * 3: Bell-like treble (pure fundamental + gentle 2nd/3rd)
+   */
+  private createPianoPeriodicWaves(ctx: AudioContext): PeriodicWave[] {
+    const profiles: number[][] = [
+      // Zone 0: A0..C2
+      [0, 0.55, 0.88, 0.72, 0.56, 0.42, 0.30, 0.22, 0.16, 0.12, 0.08, 0.05, 0.03],
+      // Zone 1: C#2..B3
+      [0, 0.88, 0.76, 0.48, 0.30, 0.20, 0.13, 0.08, 0.05, 0.03, 0.02],
+      // Zone 2: C4..B5
+      [0, 1.0, 0.54, 0.28, 0.16, 0.09, 0.045, 0.025, 0.012],
+      // Zone 3: C6..C8
+      [0, 1.0, 0.26, 0.09, 0.03, 0.01],
+    ];
+
+    return profiles.map((harmonics) => {
+      const real = new Float32Array(harmonics.length);
+      const imag = new Float32Array(harmonics);
+      return ctx.createPeriodicWave(real, imag, { disableNormalization: false });
+    });
+  }
+
+  private getWaveForPitch(pitchMidi: number): PeriodicWave | null {
+    if (this.zoneWaves.length < 4) return null;
+    if (pitchMidi <= 36) return this.zoneWaves[0];
+    if (pitchMidi <= 59) return this.zoneWaves[1];
+    if (pitchMidi <= 83) return this.zoneWaves[2];
+    return this.zoneWaves[3];
+  }
+
+  public getOutputNode(): GainNode | null {
+    return this.outputNode;
+  }
+
+  /**
+   * Set exact A4 tuning reference in Hz (e.g., 439.2 Hz for an acoustic piano recording or 440 Hz standard).
+   * Immediately retunes all active voices via `1200 * log2(a4Hz / 440)` cents.
+   */
+  public setReferenceA4Hz(a4Hz: number): void {
+    const safeHz = Number.isFinite(a4Hz) && a4Hz >= 380 && a4Hz <= 500 ? a4Hz : DEFAULT_A4_HZ;
+    this.referenceA4Hz = safeHz;
+    this.centsOffset = a4HzToCentsOffset(safeHz);
+
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    for (const voice of this.voices.values()) {
+      try {
+        voice.oscA.detune.setTargetAtTime(
+          this.centsOffset - voice.detuneSpreadCents,
+          now,
+          0.012,
+        );
+        voice.oscB.detune.setTargetAtTime(
+          this.centsOffset + voice.detuneSpreadCents,
+          now,
+          0.012,
+        );
+        if (voice.oscSub) {
+          voice.oscSub.detune.setTargetAtTime(this.centsOffset, now, 0.012);
+        }
+      } catch {
+        // Ignore voices already stopped
+      }
+    }
+  }
+
+  public getReferenceA4Hz(): number {
+    return this.referenceA4Hz;
+  }
+
+  public getCentsOffset(): number {
+    return this.centsOffset;
+  }
+
+  public setHandMix(settings: HandMixSettings): void {
+    if (settings.rhMuted !== undefined) this.rhMuted = settings.rhMuted;
+    if (settings.lhMuted !== undefined) this.lhMuted = settings.lhMuted;
+    if (settings.rhSolo !== undefined) this.rhSolo = settings.rhSolo;
+    if (settings.lhSolo !== undefined) this.lhSolo = settings.lhSolo;
+    if (settings.rhGain !== undefined) {
+      this.rhBaseGain = Math.max(0, Math.min(2, settings.rhGain));
+    }
+    if (settings.lhGain !== undefined) {
+      this.lhBaseGain = Math.max(0, Math.min(2, settings.lhGain));
+    }
+    this.applyHandMixGains();
+  }
+
+  public getEffectiveHandGains(): { rhGain: number; lhGain: number } {
+    const anySolo = this.rhSolo || this.lhSolo;
+    const rhActive = anySolo ? this.rhSolo && !this.rhMuted : !this.rhMuted;
+    const lhActive = anySolo ? this.lhSolo && !this.lhMuted : !this.lhMuted;
+    return {
+      rhGain: rhActive ? this.rhBaseGain : 0,
+      lhGain: lhActive ? this.lhBaseGain : 0,
+    };
+  }
+
+  private applyHandMixGains(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.rhGainNode || !this.lhGainNode) return;
+    const { rhGain, lhGain } = this.getEffectiveHandGains();
+    const now = ctx.currentTime;
+    this.rhGainNode.gain.setTargetAtTime(rhGain, now, 0.01);
+    this.lhGainNode.gain.setTargetAtTime(lhGain, now, 0.01);
+  }
+
+  /**
+   * Update CC64 sustain pedal state (0..127; >= 64 engages dampers up).
+   */
+  public setSustainPedal(value: number, atTimeSec?: number): void {
+    const clamped = Math.max(0, Math.min(127, value));
+    const wasDown = this.sustainValue >= SUSTAIN_THRESHOLD;
+    const isDown = clamped >= SUSTAIN_THRESHOLD;
+    this.sustainValue = clamped;
+
+    if (wasDown && !isDown) {
+      const releaseTime = atTimeSec ?? this.ctx?.currentTime ?? 0;
+      for (const [key, voice] of this.voices.entries()) {
+        if (voice.sustained && !voice.released) {
+          this.releaseVoice(key, voice, releaseTime);
+        }
+      }
+    }
+  }
+
+  public isSustainDown(): boolean {
+    return this.sustainValue >= SUSTAIN_THRESHOLD;
+  }
+
+  public getSustainValue(): number {
+    return this.sustainValue;
+  }
+
+  public getActiveVoiceCount(): number {
+    return this.voices.size;
+  }
+
+  /**
+   * Instant zero-latency audition for score / piano-roll click or vertical pitch drag.
+   */
+  public auditionNote(
+    pitchMidi: number,
+    velocity: number = 84,
+    durationSec: number = 0.45,
+    hand: Hand = pitchMidi >= 60 ? 'RH' : 'LH',
+  ): void {
+    const ctx = this.ensureAudioGraph();
+    if (!ctx) return;
+
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // Autoplay restriction handled gracefully
+      });
+    }
+
+    const clampedDur = Math.max(0.06, Math.min(4.0, durationSec));
+    const key = `audition_${++this.auditionCounter}_${pitchMidi}`;
+    const startSec = ctx.currentTime + 0.002;
+    this.noteOn(key, pitchMidi, velocity, hand, startSec);
+    // Audition release bypasses sustain pedal so dragging notes never sticks
+    this.noteOff(key, startSec + clampedDur, true);
+  }
+
+  /**
+   * Trigger a polyphonic grand piano voice at a precise AudioContext timestamp.
+   */
+  public noteOn(
+    voiceKey: string,
+    pitchMidi: number,
+    velocity: number,
+    hand: Hand = pitchMidi >= 60 ? 'RH' : 'LH',
+    atTimeSec?: number,
+  ): void {
+    const ctx = this.ensureAudioGraph();
+    if (!ctx || !this.rhGainNode || !this.lhGainNode) return;
+
+    const clampedMidi = Math.max(21, Math.min(108, Math.round(pitchMidi)));
+    const velNorm = Math.max(0.04, Math.min(1, velocity / 127));
+    const startSec = Math.max(ctx.currentTime, atTimeSec ?? ctx.currentTime);
+
+    // Re-trigger same key cleanly if already sounding
+    const existing = this.voices.get(voiceKey);
+    if (existing) {
+      this.releaseVoice(voiceKey, existing, startSec, 0.025);
+    }
+
+    // Steal oldest voice if exceeding polyphony budget
+    if (this.voices.size >= MAX_POLYPHONY) {
+      let oldestKey: string | null = null;
+      let oldestTime = Number.POSITIVE_INFINITY;
+      for (const [k, v] of this.voices.entries()) {
+        if (v.startedAtSec < oldestTime) {
+          oldestTime = v.startedAtSec;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey) {
+        const victim = this.voices.get(oldestKey);
+        if (victim) {
+          this.releaseVoice(oldestKey, victim, startSec, 0.03);
+        }
+      }
+    }
+
+    // Compute exact frequency at A4=440 and apply A4 micro-tuning via detune cents
+    // so live A4 changes smoothly glide all sounding strings without pitch glitches!
+    const baseFreq = midiToFrequencyHz(clampedMidi, DEFAULT_A4_HZ);
+    // Slight realistic multi-string unison shimmer (narrower in bass, warmer in midrange)
+    const detuneSpreadCents = clampedMidi < 40 ? 0.55 : clampedMidi < 76 ? 1.35 : 1.8;
+
+    const oscA = ctx.createOscillator();
+    const oscB = ctx.createOscillator();
+    const wave = this.getWaveForPitch(clampedMidi);
+    if (wave) {
+      oscA.setPeriodicWave(wave);
+      oscB.setPeriodicWave(wave);
+    } else {
+      oscA.type = 'triangle';
+      oscB.type = 'sine';
+    }
+
+    oscA.frequency.setValueAtTime(baseFreq, startSec);
+    oscB.frequency.setValueAtTime(baseFreq, startSec);
+    oscA.detune.setValueAtTime(this.centsOffset - detuneSpreadCents, startSec);
+    oscB.detune.setValueAtTime(this.centsOffset + detuneSpreadCents, startSec);
+
+    // Subtle warm pure fundamental sine reinforcement for singing piano core
+    const oscSub = ctx.createOscillator();
+    oscSub.type = 'sine';
+    oscSub.frequency.setValueAtTime(baseFreq, startSec);
+    oscSub.detune.setValueAtTime(this.centsOffset, startSec);
+
+    const oscAGain = ctx.createGain();
+    const oscBGain = ctx.createGain();
+    const subGain = ctx.createGain();
+    oscAGain.gain.value = 0.44;
+    oscBGain.gain.value = 0.42;
+    subGain.gain.value = clampedMidi < 48 ? 0.28 : 0.18;
+
+    // Velocity-mapped low-pass filter (bright hammer attack -> warm sustained string)
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.value = 0.75;
+    const peakCutoff = Math.min(
+      14000,
+      Math.max(baseFreq * 2.2, 520 + Math.pow(velNorm, 1.35) * 6800 + (clampedMidi - 48) * 38),
+    );
+    const sustainCutoff = Math.min(peakCutoff * 0.65, Math.max(baseFreq * 1.5, 420 + velNorm * 1650));
+    const filterDecaySec = Math.max(0.25, 1.6 - ((clampedMidi - 21) / 87) * 1.15);
+
+    filter.frequency.setValueAtTime(peakCutoff, startSec);
+    filter.frequency.exponentialRampToValueAtTime(
+      Math.max(120, sustainCutoff),
+      startSec + filterDecaySec,
+    );
+
+    // Piano amplitude envelope: crisp hammer attack + two-stage string decay
+    const ampGain = ctx.createGain();
+    const peakGain = Math.pow(velNorm, 1.55) * 0.24 * (clampedMidi < 44 ? 1.12 : clampedMidi > 80 ? 0.85 : 1.0);
+    const attackSec = 0.003 + (1 - velNorm) * 0.006;
+    // Bass rings ~5.5s, treble rings ~1.1s
+    const ringDecaySec = Math.max(0.95, 5.6 - ((clampedMidi - 21) / 87) * 4.5);
+
+    ampGain.gain.setValueAtTime(0.0001, startSec);
+    ampGain.gain.linearRampToValueAtTime(peakGain, startSec + attackSec);
+    // Natural pluck-to-singing drop
+    ampGain.gain.exponentialRampToValueAtTime(
+      Math.max(0.0002, peakGain * 0.56),
+      startSec + attackSec + Math.min(0.22, ringDecaySec * 0.14),
+    );
+    ampGain.gain.exponentialRampToValueAtTime(0.0001, startSec + ringDecaySec);
+
+    // Connect oscillators -> filter -> ampGain -> hand bus
+    oscA.connect(oscAGain);
+    oscB.connect(oscBGain);
+    oscSub.connect(subGain);
+    oscAGain.connect(filter);
+    oscBGain.connect(filter);
+    subGain.connect(filter);
+    filter.connect(ampGain);
+
+    const targetBus = hand === 'RH' ? this.rhGainNode : this.lhGainNode;
+    ampGain.connect(targetBus);
+
+    // Soft hammer felt transient burst
+    if (this.noiseBuffer) {
+      const hammerSrc = ctx.createBufferSource();
+      hammerSrc.buffer = this.noiseBuffer;
+
+      const hammerFilter = ctx.createBiquadFilter();
+      hammerFilter.type = 'bandpass';
+      hammerFilter.frequency.value = Math.min(5200, Math.max(900, baseFreq * 3.6 + 1100));
+      hammerFilter.Q.value = 1.4;
+
+      const hammerGain = ctx.createGain();
+      hammerGain.gain.setValueAtTime(peakGain * (0.14 + velNorm * 0.22), startSec);
+      hammerGain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.028);
+
+      hammerSrc.connect(hammerFilter);
+      hammerFilter.connect(hammerGain);
+      hammerGain.connect(targetBus);
+      hammerSrc.start(startSec);
+      hammerSrc.stop(startSec + 0.036);
+    }
+
+    oscA.start(startSec);
+    oscB.start(startSec);
+    oscSub.start(startSec);
+
+    const naturalStopSec = startSec + ringDecaySec + 0.08;
+    oscA.stop(naturalStopSec);
+    oscB.stop(naturalStopSec);
+    oscSub.stop(naturalStopSec);
+
+    const voice: ActiveVoice = {
+      voiceKey,
+      pitchMidi: clampedMidi,
+      hand,
+      startedAtSec: startSec,
+      released: false,
+      sustained: false,
+      oscA,
+      oscB,
+      oscSub,
+      detuneSpreadCents,
+      ampGain,
+      filter,
+      cleanupTimer: null,
+    };
+
+    const delayMs = Math.max(100, (naturalStopSec - ctx.currentTime) * 1000 + 80);
+    voice.cleanupTimer = setTimeout(() => {
+      if (this.voices.get(voiceKey) === voice) {
+        this.voices.delete(voiceKey);
+      }
+      this.disconnectVoiceNodes(voice);
+    }, delayMs);
+
+    this.voices.set(voiceKey, voice);
+  }
+
+  /**
+   * Release a note; if CC64 sustain pedal is depressed and ignoreSustain is false,
+   * dampers remain lifted until the pedal is released.
+   */
+  public noteOff(
+    voiceKey: string,
+    atTimeSec?: number,
+    ignoreSustain: boolean = false,
+  ): void {
+    const voice = this.voices.get(voiceKey);
+    if (!voice || voice.released) return;
+
+    if (!ignoreSustain && this.sustainValue >= SUSTAIN_THRESHOLD) {
+      voice.sustained = true;
+      return;
+    }
+
+    const releaseTime = Math.max(
+      voice.startedAtSec + 0.015,
+      atTimeSec ?? this.ctx?.currentTime ?? 0,
+    );
+    this.releaseVoice(voiceKey, voice, releaseTime);
+  }
+
+  private releaseVoice(
+    voiceKey: string,
+    voice: ActiveVoice,
+    releaseTimeSec: number,
+    releaseDurationSec?: number,
+  ): void {
+    if (voice.released) return;
+    voice.released = true;
+    voice.sustained = false;
+
+    const ctx = this.ctx;
+    if (!ctx) {
+      this.voices.delete(voiceKey);
+      return;
+    }
+
+    // Dampers drop slightly slower in the low bass than in treble
+    const damperSec =
+      releaseDurationSec ?? (voice.pitchMidi < 44 ? 0.14 : voice.pitchMidi < 72 ? 0.095 : 0.065);
+    const stopSec = releaseTimeSec + damperSec + 0.025;
+
+    try {
+      voice.ampGain.gain.cancelScheduledValues(releaseTimeSec);
+      voice.ampGain.gain.setTargetAtTime(0.0001, releaseTimeSec, damperSec / 3.2);
+      voice.oscA.stop(stopSec);
+      voice.oscB.stop(stopSec);
+      voice.oscSub?.stop(stopSec);
+    } catch {
+      // Already stopped
+    }
+
+    if (voice.cleanupTimer) {
+      clearTimeout(voice.cleanupTimer);
+    }
+    const msUntilClean = Math.max(30, (stopSec - ctx.currentTime) * 1000 + 40);
+    voice.cleanupTimer = setTimeout(() => {
+      if (this.voices.get(voiceKey) === voice) {
+        this.voices.delete(voiceKey);
+      }
+      this.disconnectVoiceNodes(voice);
+    }, msUntilClean);
+  }
+
+  private disconnectVoiceNodes(voice: ActiveVoice): void {
+    try {
+      voice.oscA.disconnect();
+      voice.oscB.disconnect();
+      voice.oscSub?.disconnect();
+      voice.filter.disconnect();
+      voice.ampGain.disconnect();
+    } catch {
+      // Safe cleanup
+    }
+  }
+
+  /**
+   * Silence all currently sounding or sustained notes cleanly.
+   */
+  public allNotesOff(immediate: boolean = false): void {
+    const now = this.ctx?.currentTime ?? 0;
+    const releaseDur = immediate ? 0.015 : 0.065;
+    for (const [key, voice] of this.voices.entries()) {
+      this.releaseVoice(key, voice, now, releaseDur);
+    }
+    this.voices.clear();
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.allNotesOff(true);
+    try {
+      this.rhGainNode?.disconnect();
+      this.lhGainNode?.disconnect();
+      this.outputNode?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    if (this.ownsContext && this.ctx && this.ctx.state !== 'closed') {
+      void this.ctx.close().catch(() => {
+        // Ignore close error
+      });
+    }
+    this.ctx = null;
+    this.outputNode = null;
+    this.rhGainNode = null;
+    this.lhGainNode = null;
+  }
+}

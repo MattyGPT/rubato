@@ -1,16 +1,30 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
+  Check,
   Download,
-  FileText,
   Link2,
   Lock,
   Printer,
+  RefreshCw,
+  Settings,
   Sliders,
   Sparkles,
+  Trash2,
   Unlock,
+  Wand2,
+  X,
 } from 'lucide-react';
-import type { PaperSizePreset, ScoreTextFontName, SmuflFontName } from '@rubato/schema';
+import type {
+  MusicalityParams,
+  NotatedDuration,
+  PaperSizePreset,
+  ScoreTextFontName,
+  SmuflFontName,
+} from '@rubato/schema';
+import { solveFitToPages } from '@/score-engine/fitToPages';
 import {
   PAPER_PRESETS,
   PAPER_SURFACES,
@@ -30,6 +44,7 @@ export interface RightInspectorProps {
   isExportingPdf: boolean;
   onExportPdf: () => void;
   onPrintPreview: () => void;
+  onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
 }
 
 const MINI_PIANO_KEYS = Array.from({ length: 88 }, (_, i) => {
@@ -38,6 +53,14 @@ const MINI_PIANO_KEYS = Array.from({ length: 88 }, (_, i) => {
   const isBlack = [1, 3, 6, 8, 10].includes(pc);
   return { midi, isBlack };
 });
+
+const DURATION_BUTTONS: Array<{ id: NotatedDuration; label: string }> = [
+  { id: '16th', label: '1/16' },
+  { id: 'eighth', label: '1/8' },
+  { id: 'quarter', label: '1/4' },
+  { id: 'half', label: '1/2' },
+  { id: 'whole', label: '1' },
+];
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
   selectedDetail,
@@ -48,6 +71,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   isExportingPdf,
   onExportPdf,
   onPrintPreview,
+  onAuditionPitch,
 }) => {
   const inspectorTab = useStudioStore((s) => s.inspectorTab);
   const setInspectorTab = useStudioStore((s) => s.setInspectorTab);
@@ -56,33 +80,73 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const setPaperSurface = useStudioStore((s) => s.setPaperSurface);
   const setSelectedNoteId = useStudioStore((s) => s.setSelectedNoteId);
 
+  const nudgeSelectedNotePitch = useStudioStore((s) => s.nudgeSelectedNotePitch);
+  const moveSelectedNoteStaff = useStudioStore((s) => s.moveSelectedNoteStaff);
+  const flipSelectedNoteEnharmonic = useStudioStore((s) => s.flipSelectedNoteEnharmonic);
+  const toggleSelectedNoteTie = useStudioStore((s) => s.toggleSelectedNoteTie);
+  const changeSelectedNoteDuration = useStudioStore((s) => s.changeSelectedNoteDuration);
+  const deleteSelectedNote = useStudioStore((s) => s.deleteSelectedNote);
+  const toggleMeasurePin = useStudioStore((s) => s.toggleMeasurePin);
+  const toggleMeasureBreak = useStudioStore((s) => s.toggleMeasureBreak);
+
   const setMusicFont = useStudioStore((s) => s.setMusicFont);
   const setTextFont = useStudioStore((s) => s.setTextFont);
   const setPaperPreset = useStudioStore((s) => s.setPaperPreset);
   const setRastralUnit = useStudioStore((s) => s.setRastralUnit);
+  const setFitToPages = useStudioStore((s) => s.setFitToPages);
   const setFacingPages = useStudioStore((s) => s.setFacingPages);
   const updateMargins = useStudioStore((s) => s.updateMargins);
   const updateMetadata = useStudioStore((s) => s.updateMetadata);
-  const toggleMeasurePin = useStudioStore((s) => s.toggleMeasurePin);
+  const pushToast = useStudioStore((s) => s.pushToast);
+
+  const updateMusicalityParams = useStudioStore((s) => s.updateMusicalityParams);
+  const requantizeUnlockedMeasures = useStudioStore((s) => s.requantizeUnlockedMeasures);
+  const isRequantizing = useStudioStore((s) => s.isRequantizing);
+
+  const copilotSettings = useStudioStore((s) => s.copilotSettings);
+  const copilotSuggestions = useStudioStore((s) => s.copilotSuggestions);
+  const isCopilotBusy = useStudioStore((s) => s.isCopilotBusy);
+  const runCopilotPolish = useStudioStore((s) => s.runCopilotPolish);
+  const askCopilot = useStudioStore((s) => s.askCopilot);
+  const acceptCopilotSuggestion = useStudioStore((s) => s.acceptCopilotSuggestion);
+  const rejectCopilotSuggestion = useStudioStore((s) => s.rejectCopilotSuggestion);
+  const setSettingsModalOpen = useStudioStore((s) => s.setSettingsModalOpen);
+
+  const [copilotPrompt, setCopilotPrompt] = useState('');
 
   const score = activeProject.score;
   const pageSetup = score.pageSetup;
   const metadata = score.metadata;
   const take = activeProject.audioMeta.takes[0];
+  const mParams = activeProject.musicality?.params;
+  const pinnedBarCount = activeProject.pinnedOverrides.pinnedMeasureNumbers.length;
 
   const tabs: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
-    { id: 'note', label: 'Note Link', icon: <Link2 className="h-3.5 w-3.5" /> },
-    { id: 'engraving', label: 'Engraving', icon: <Sliders className="h-3.5 w-3.5" /> },
-    { id: 'metadata', label: 'Metadata', icon: <FileText className="h-3.5 w-3.5" /> },
+    { id: 'note', label: 'Note', icon: <Link2 className="h-3.5 w-3.5" /> },
+    { id: 'musicality', label: 'Musicality', icon: <Wand2 className="h-3.5 w-3.5" /> },
+    { id: 'engraving', label: 'Engrave', icon: <Sliders className="h-3.5 w-3.5" /> },
+    { id: 'copilot', label: 'Copilot', icon: <Sparkles className="h-3.5 w-3.5" /> },
   ];
+
+  const handleFitPages = (target: number) => {
+    const rec = solveFitToPages(pageSetup, pageCount || 3, target);
+    setRastralUnit(rec.verovioUnit);
+    updateMargins(rec.marginsMm);
+    setFitToPages(target);
+    pushToast(
+      'info',
+      `Fit-to-${target}-pages solver applied`,
+      `Rastral unit ${rec.verovioUnit} (${((8 * rec.verovioUnit) / 10).toFixed(1)} mm)`,
+    );
+  };
 
   return (
     <aside
-      className="no-print flex w-[336px] shrink-0 flex-col border-l border-[#2A2F3D] bg-[#171A21]"
+      className="no-print flex w-[340px] shrink-0 flex-col border-l border-[#2A2F3D] bg-[#171A21]"
       data-testid="right-inspector"
     >
       {/* Inspector Tab Bar */}
-      <div className="flex border-b border-[#2A2F3D] bg-[#14171E] px-2 pt-2">
+      <div className="flex border-b border-[#2A2F3D] bg-[#14171E] px-1.5 pt-2">
         {tabs.map((t) => {
           const active = inspectorTab === t.id;
           return (
@@ -91,7 +155,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               type="button"
               data-testid={`inspector-tab-${t.id}`}
               onClick={() => setInspectorTab(t.id)}
-              className={`flex flex-1 items-center justify-center gap-1.5 border-b-2 pb-2 text-xs font-medium transition-colors cursor-pointer ${
+              className={`flex flex-1 items-center justify-center gap-1 border-b-2 pb-2 text-[11px] font-medium transition-colors cursor-pointer ${
                 active
                   ? 'border-[#E5A93C] text-[#FCFBF7]'
                   : 'border-transparent text-[#8E96AA] hover:text-[#D5D9E4]'
@@ -106,11 +170,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
       {/* Inspector Scrollable Body */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {/* TAB 1: CANONICAL NOTE LINKAGE & DIRECT EDITING */}
         {inspectorTab === 'note' && (
-          <div className="space-y-4" data-testid="note-inspector-panel">
+          <div className="space-y-3.5" data-testid="note-inspector-panel">
             {selectedDetail ? (
               <>
-                {/* Selected Canonical ScoreNote Hero */}
                 <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3.5">
                   <div className="flex items-start justify-between">
                     <div>
@@ -143,15 +207,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
                     <button
                       type="button"
+                      data-testid="pin-measure-btn"
                       onClick={() => toggleMeasurePin(selectedDetail.measure.measureNumber)}
-                      title={
-                        selectedDetail.measure.userPinned
-                          ? 'Measure pinned (protected during re-quantization)'
-                          : 'Pin measure to protect edits during Layer 2 re-quantization'
-                      }
+                      title="Pin / lock measure (L) to protect edits during Layer 2 re-quantization"
                       className={`flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
                         selectedDetail.measure.userPinned
-                          ? 'border-[#E5A93C]/50 bg-[#E5A93C]/15 text-[#E5A93C]'
+                          ? 'border-[#E5A93C]/60 bg-[#E5A93C]/18 text-[#E5A93C]'
                           : 'border-[#2A2F3D] bg-[#171A21] text-[#8E96AA] hover:text-[#FCFBF7]'
                       }`}
                     >
@@ -162,6 +223,99 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       )}
                       <span>{selectedDetail.measure.userPinned ? 'Pinned' : 'Pin Bar'}</span>
                     </button>
+                  </div>
+
+                  {/* Direct Note Manipulation Actions (M3 Undoable Commands) */}
+                  <div className="mt-3 space-y-2 border-t border-[#212530] pt-3">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#7D8599]">
+                      Direct Note Edit (Undoable)
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 text-[11px]">
+                      <button
+                        type="button"
+                        data-testid="edit-pitch-down-btn"
+                        onClick={() => {
+                          const m = nudgeSelectedNotePitch(-1);
+                          if (m !== null) onAuditionPitch?.(m, selectedDetail.hand);
+                        }}
+                        title="Nudge down 1 semitone (↓)"
+                        className="flex items-center justify-center gap-0.5 rounded border border-[#2A2F3D] bg-[#171A21] py-1 text-[#FCFBF7] hover:border-[#E5A93C]/60 cursor-pointer"
+                      >
+                        <ArrowDown className="h-3 w-3" />
+                        <span>-1</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="edit-pitch-up-btn"
+                        onClick={() => {
+                          const m = nudgeSelectedNotePitch(1);
+                          if (m !== null) onAuditionPitch?.(m, selectedDetail.hand);
+                        }}
+                        title="Nudge up 1 semitone (↑)"
+                        className="flex items-center justify-center gap-0.5 rounded border border-[#2A2F3D] bg-[#171A21] py-1 text-[#FCFBF7] hover:border-[#E5A93C]/60 cursor-pointer"
+                      >
+                        <ArrowUp className="h-3 w-3" />
+                        <span>+1</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="edit-staff-toggle-btn"
+                        onClick={() =>
+                          moveSelectedNoteStaff(selectedDetail.note.staff === 1 ? 2 : 1)
+                        }
+                        title="Move note across grand staff (Alt+↑ / Alt+↓)"
+                        className="rounded border border-[#2A2F3D] bg-[#171A21] py-1 text-[#3DB8A8] hover:border-[#3DB8A8]/60 cursor-pointer"
+                      >
+                        → {selectedDetail.note.staff === 1 ? 'LH' : 'RH'}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="edit-enharmonic-btn"
+                        onClick={flipSelectedNoteEnharmonic}
+                        title="Flip enharmonic spelling (J)"
+                        className="rounded border border-[#2A2F3D] bg-[#171A21] py-1 text-[#E5A93C] hover:border-[#E5A93C]/60 cursor-pointer"
+                      >
+                        ♯/♭
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      {DURATION_BUTTONS.map((d) => (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => changeSelectedNoteDuration(d.id, selectedDetail.note.dots)}
+                          className={`flex-1 rounded border py-1 font-mono-tabular text-[10px] cursor-pointer ${
+                            selectedDetail.note.notatedDuration === d.id
+                              ? 'border-[#E5A93C] bg-[#212530] text-[#E5A93C]'
+                              : 'border-[#2A2F3D] bg-[#171A21] text-[#8E96AA] hover:text-[#FCFBF7]'
+                          }`}
+                        >
+                          {d.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={toggleSelectedNoteTie}
+                        title="Toggle tie (T)"
+                        className={`rounded border px-2 py-1 text-[10px] cursor-pointer ${
+                          selectedDetail.note.tieStart
+                            ? 'border-[#3DB8A8] bg-[#3DB8A8]/18 text-[#3DB8A8]'
+                            : 'border-[#2A2F3D] bg-[#171A21] text-[#8E96AA]'
+                        }`}
+                      >
+                        Tie
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="edit-delete-note-btn"
+                        onClick={deleteSelectedNote}
+                        title="Delete note (Delete)"
+                        className="rounded border border-[#E05263]/40 bg-[#171A21] p-1 text-[#E05263] hover:bg-[#E05263]/15 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
 
                   {/* Canonical xml:id & Score DOM Properties */}
@@ -186,31 +340,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         {selectedDetail.note.dots > 0 ? ` · ${selectedDetail.note.dots} dot` : ''}
                       </div>
                     </div>
-                    <div className="rounded bg-[#171A21] px-2.5 py-1.5">
-                      <div className="text-[10px] text-[#7D8599] uppercase tracking-wider">
-                        Measure Tick
-                      </div>
-                      <div className="mt-0.5 font-mono-tabular text-[#D5D9E4]">
-                        {selectedDetail.note.onsetTick} / {selectedDetail.measure.durationTicks}
-                      </div>
-                    </div>
-                    <div className="rounded bg-[#171A21] px-2.5 py-1.5">
-                      <div className="text-[10px] text-[#7D8599] uppercase tracking-wider">
-                        Duration Ticks
-                      </div>
-                      <div className="mt-0.5 font-mono-tabular text-[#D5D9E4]">
-                        {selectedDetail.note.durationTicks} (ppq 960)
-                      </div>
-                    </div>
                   </div>
 
                   {/* 88-Key Piano Key Echo */}
                   <div className="mt-3 border-t border-[#212530] pt-2.5">
-                    <div className="mb-1.5 flex items-center justify-between text-[10px] text-[#7D8599]">
+                    <div className="mb-1 flex items-center justify-between text-[10px] text-[#7D8599]">
                       <span className="uppercase tracking-wider">88-Key Pitch Echo</span>
                       <span className="font-mono-tabular">A0 — C8</span>
                     </div>
-                    <div className="flex h-6 items-end overflow-hidden rounded border border-[#2A2F3D] bg-[#0B0D11] p-0.5">
+                    <div className="flex h-5 items-end overflow-hidden rounded border border-[#2A2F3D] bg-[#0B0D11] p-0.5">
                       {MINI_PIANO_KEYS.map((k) => {
                         const isActive = k.midi === selectedDetail.midiNumber;
                         return (
@@ -253,7 +391,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   </div>
 
                   {selectedDetail.primaryPerfNote ? (
-                    <div className="mt-3 space-y-3">
+                    <div className="mt-2.5 space-y-2.5">
                       <div className="grid grid-cols-2 gap-2 text-[11px]">
                         <div className="rounded bg-[#171A21] px-2.5 py-1.5">
                           <div className="text-[10px] text-[#7D8599]">Audio Onset</div>
@@ -272,7 +410,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         </div>
                       </div>
 
-                      {/* Velocity Bar */}
                       <div>
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="text-[#8E96AA]">MIDI Velocity</span>
@@ -293,7 +430,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         </div>
                       </div>
 
-                      {/* Confidence Badge & Meter */}
                       <div>
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="text-[#8E96AA]">AMT Onset Confidence</span>
@@ -324,19 +460,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         </div>
                       </div>
 
-                      {/* Tied Partners */}
                       {selectedDetail.tiedPartnerNoteIds.length > 0 && (
-                        <div className="border-t border-[#212530] pt-2.5">
+                        <div className="border-t border-[#212530] pt-2">
                           <div className="text-[10px] text-[#7D8599] uppercase tracking-wider">
-                            Tied Score Segments (1:N Linkage)
+                            Tied Segments (1:N Linkage)
                           </div>
-                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          <div className="mt-1 flex flex-wrap gap-1.5">
                             {selectedDetail.tiedPartnerNoteIds.map((pid) => (
                               <button
                                 key={pid}
                                 type="button"
                                 onClick={() => setSelectedNoteId(pid)}
-                                className="rounded border border-[#3DB8A8]/40 bg-[#3DB8A8]/12 px-2 py-0.5 font-mono-tabular text-[11px] text-[#3DB8A8] hover:bg-[#3DB8A8]/22 cursor-pointer"
+                                className="rounded border border-[#3DB8A8]/40 bg-[#3DB8A8]/12 px-2 py-0.5 font-mono-tabular text-[11px] text-[#3DB8A8] cursor-pointer"
                               >
                                 {pid}
                               </button>
@@ -347,7 +482,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     </div>
                   ) : (
                     <p className="mt-2 text-[11px] text-[#7D8599]">
-                      Hand-entered notation event (synthesized via TempoMap during A/B playback).
+                      Hand-entered editorial note (synthesized via TempoMap during A/B playback).
                     </p>
                   )}
                 </div>
@@ -356,67 +491,253 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <div className="rounded-lg border border-dashed border-[#2A2F3D] bg-[#101217] p-5 text-center">
                 <Sparkles className="mx-auto h-5 w-5 text-[#E5A93C]" />
                 <p className="mt-2 text-xs font-medium text-[#FCFBF7]">
-                  Click any engraved note on the grand staff
+                  Click or drag any engraved note
                 </p>
                 <p className="mt-1 text-[11px] text-[#7D8599]">
-                  Inspect its canonical Score DOM xml:id, exact Layer 1 audio millisecond onset,
-                  MIDI velocity, and confidence score.
+                  Drag vertically to change pitch with instant grand-piano audition, or use arrows,
+                  Alt+↑/↓, J, T, and L shortcuts.
                 </p>
               </div>
             )}
 
-            {/* Layer 0 Acoustic & Dual-Truth Summary */}
-            <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3.5 text-[11px]">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#7D8599]">
-                Dual-Truth Session Summary
+            {/* Dual-Truth Summary */}
+            <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 text-[11px] font-mono-tabular text-[#C8CDD9] space-y-1">
+              <div className="flex justify-between">
+                <span className="text-[#7D8599]">Score / ML Events</span>
+                <span>
+                  {totalScoreNotes} / {totalPerfNotes}
+                </span>
               </div>
-              <div className="mt-2.5 space-y-1.5 font-mono-tabular text-[#C8CDD9]">
+              {take && (
                 <div className="flex justify-between">
-                  <span className="text-[#7D8599]">Engraved Score Notes</span>
-                  <span>{totalScoreNotes}</span>
+                  <span className="text-[#7D8599]">Detected Piano A4</span>
+                  <span className="text-[#E5A93C]">
+                    {take.tuningAnalysis.detectedA4Hz.toFixed(1)} Hz (
+                    {take.tuningAnalysis.centsOffsetFrom440.toFixed(1)}¢)
+                  </span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[#7D8599]">Layer 1 ML Events</span>
-                  <span>{totalPerfNotes}</span>
-                </div>
-                {take && (
-                  <>
-                    <div className="flex justify-between">
-                      <span className="text-[#7D8599]">Detected Piano A4</span>
-                      <span className="text-[#E5A93C]">
-                        {take.tuningAnalysis.detectedA4Hz.toFixed(1)} Hz (
-                        {take.tuningAnalysis.centsOffsetFrom440 >= 0 ? '+' : ''}
-                        {take.tuningAnalysis.centsOffsetFrom440.toFixed(1)}¢)
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#7D8599]">Capture Format</span>
-                      <span>
-                        {(take.sampleRateHz / 1000).toFixed(0)} kHz / {take.bitDepth}-bit FLAC
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-[#7D8599]">Noise / RT60</span>
-                      <span>
-                        {take.acousticProfile.noiseFloorDbfs.toFixed(0)} dBFS ·{' '}
-                        {take.acousticProfile.estimatedRt60Sec?.toFixed(2) ?? '—'}s
-                      </span>
-                    </div>
-                  </>
-                )}
+              )}
+              <div className="flex justify-between">
+                <span className="text-[#7D8599]">Pinned Bars Protected</span>
+                <span className="text-[#3DB8A8]">{pinnedBarCount}</span>
               </div>
             </div>
           </div>
         )}
 
+        {/* TAB 2: NON-DESTRUCTIVE LAYER 2 MUSICALITY INSPECTOR */}
+        {inspectorTab === 'musicality' && mParams && (
+          <div className="space-y-4" data-testid="musicality-inspector-panel">
+            <div className="rounded-lg border border-[#3DB8A8]/30 bg-[#3DB8A8]/8 p-3 text-[11px] text-[#C8CDD9]">
+              <div className="font-semibold text-[#3DB8A8]">
+                Non-Destructive Layer 2 Interpretation
+              </div>
+              <p className="mt-0.5 text-[#8E96AA]">
+                Layer 0 audio & Layer 1 ML events stay untouched. {pinnedBarCount} pinned bar(s)
+                survive re-quantization byte-for-byte.
+              </p>
+            </div>
+
+            {/* Confidence Sensitivity Slider */}
+            <label className="block space-y-1.5">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-[#8E96AA]">Ghost-Note Sensitivity</span>
+                <span className="font-mono-tabular text-[#E5A93C]">
+                  {Math.round(mParams.confidenceThreshold * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.1}
+                max={0.95}
+                step={0.05}
+                value={mParams.confidenceThreshold}
+                onChange={(e) =>
+                  updateMusicalityParams({ confidenceThreshold: Number(e.target.value) })
+                }
+                className="w-full accent-[#E5A93C]"
+              />
+            </label>
+
+            {/* Quantization Grid & Rubato */}
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[#8E96AA]">Quantize Grid</span>
+                <select
+                  value={String(mParams.minGridDivision)}
+                  onChange={(e) =>
+                    updateMusicalityParams({
+                      minGridDivision:
+                        e.target.value === 'auto'
+                          ? 'auto'
+                          : (Number(e.target.value) as 4 | 8 | 16 | 32),
+                    })
+                  }
+                  className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1.5 text-xs text-[#FCFBF7]"
+                >
+                  <option value="auto">Auto Adaptive</option>
+                  <option value="8">1/8 Grid</option>
+                  <option value="16">1/16 Grid</option>
+                  <option value="32">1/32 Grid</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[11px] text-[#8E96AA]">Tempo Scale</span>
+                <select
+                  value={String(mParams.tempoScaleMultiplier)}
+                  onChange={(e) =>
+                    updateMusicalityParams({
+                      tempoScaleMultiplier: Number(e.target.value) as 0.5 | 1 | 2,
+                    })
+                  }
+                  className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1.5 font-mono-tabular text-xs text-[#FCFBF7]"
+                >
+                  <option value="0.5">÷2 Half-Time</option>
+                  <option value="1">1× Normal</option>
+                  <option value="2">×2 Double-Time</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <label className="flex items-center justify-between rounded border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 cursor-pointer">
+                <span>Triplets (3)</span>
+                <input
+                  type="checkbox"
+                  checked={mParams.allowTriplets}
+                  onChange={(e) => updateMusicalityParams({ allowTriplets: e.target.checked })}
+                  className="accent-[#E5A93C]"
+                />
+              </label>
+              <label className="flex items-center justify-between rounded border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 cursor-pointer">
+                <span>Cross-Staff</span>
+                <input
+                  type="checkbox"
+                  checked={mParams.crossStaffBeaming}
+                  onChange={(e) =>
+                    updateMusicalityParams({ crossStaffBeaming: e.target.checked })
+                  }
+                  className="accent-[#E5A93C]"
+                />
+              </label>
+            </div>
+
+            {/* Hand Split Strategy + Bias */}
+            <div className="space-y-2 rounded-lg border border-[#2A2F3D] bg-[#101217] p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                Hand Separation (LH / RH)
+              </div>
+              <select
+                value={mParams.handSplitStrategy}
+                onChange={(e) =>
+                  updateMusicalityParams({
+                    handSplitStrategy: e.target.value as MusicalityParams['handSplitStrategy'],
+                  })
+                }
+                className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1.5 text-xs text-[#FCFBF7]"
+              >
+                <option value="auto_smart">Smart Playable-Span Viterbi DP</option>
+                <option value="fixed_split">Fixed Split Point (MIDI {mParams.handSplitCenterMidi})</option>
+                <option value="manual">Manual Assignments Only</option>
+              </select>
+
+              <label className="block space-y-1">
+                <div className="flex justify-between text-[10px] text-[#8E96AA]">
+                  <span>Favor LH</span>
+                  <span className="font-mono-tabular text-[#FCFBF7]">
+                    Bias {mParams.handSplitBias.toFixed(2)}
+                  </span>
+                  <span>Favor RH</span>
+                </div>
+                <input
+                  type="range"
+                  min={-1}
+                  max={1}
+                  step={0.1}
+                  value={mParams.handSplitBias}
+                  onChange={(e) =>
+                    updateMusicalityParams({ handSplitBias: Number(e.target.value) })
+                  }
+                  className="w-full accent-[#E5A93C]"
+                />
+              </label>
+            </div>
+
+            {/* Dynamics, Pedal & Chords */}
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[#8E96AA]">Dynamics</span>
+                <select
+                  value={mParams.dynamicDensity}
+                  onChange={(e) =>
+                    updateMusicalityParams({
+                      dynamicDensity: e.target.value as MusicalityParams['dynamicDensity'],
+                    })
+                  }
+                  className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1.5 text-xs text-[#FCFBF7]"
+                >
+                  <option value="off">Off</option>
+                  <option value="minimal">Minimal</option>
+                  <option value="standard">Standard</option>
+                  <option value="detailed">Detailed</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[11px] text-[#8E96AA]">Pedal Style</span>
+                <select
+                  value={mParams.pedalNotationStyle}
+                  onChange={(e) =>
+                    updateMusicalityParams({
+                      pedalNotationStyle: e.target.value as MusicalityParams['pedalNotationStyle'],
+                    })
+                  }
+                  className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1.5 text-xs text-[#FCFBF7]"
+                >
+                  <option value="bracket">Modern Brackets</option>
+                  <option value="ped_star">Classic Ped. *</option>
+                  <option value="hidden">Hidden</option>
+                </select>
+              </label>
+            </div>
+
+            <label className="flex items-center justify-between rounded border border-[#2A2F3D] bg-[#101217] px-3 py-2 text-xs text-[#D5D9E4] cursor-pointer">
+              <span>Show Offline Chord Symbols</span>
+              <input
+                type="checkbox"
+                checked={mParams.showChordSymbols}
+                onChange={(e) => updateMusicalityParams({ showChordSymbols: e.target.checked })}
+                className="accent-[#E5A93C]"
+              />
+            </label>
+
+            <button
+              type="button"
+              data-testid="requantize-unlocked-btn"
+              disabled={isRequantizing}
+              onClick={() => void requantizeUnlockedMeasures()}
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] py-2 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRequantizing ? 'animate-spin' : ''}`} />
+              <span>
+                {isRequantizing
+                  ? 'Re-quantizing…'
+                  : `Apply to Unlocked Bars (Preserve ${pinnedBarCount} Pinned)`}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* TAB 3: ENGRAVING, FIT-TO-N-PAGES, BREAKS & METADATA */}
         {inspectorTab === 'engraving' && (
           <div className="space-y-4" data-testid="engraving-inspector-panel">
-            {/* SMuFL Typography */}
-            <div className="space-y-2">
+            {/* SMuFL Font */}
+            <div className="space-y-1.5">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
                 SMuFL Engraving Font
               </div>
-              <div className="space-y-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 {SMUFL_FONTS.map((f) => {
                   const active = pageSetup.musicFont === f.id;
                   return (
@@ -424,28 +745,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       key={f.id}
                       type="button"
                       onClick={() => setMusicFont(f.id as SmuflFontName)}
-                      className={`w-full rounded-md border px-3 py-2 text-left transition-colors cursor-pointer ${
+                      className={`rounded-md border py-1.5 text-xs font-semibold cursor-pointer ${
                         active
-                          ? 'border-[#E5A93C]/60 bg-[#212530] text-[#FCFBF7]'
-                          : 'border-[#2A2F3D] bg-[#101217] text-[#C8CDD9] hover:border-[#3A4154]'
+                          ? 'border-[#E5A93C] bg-[#212530] text-[#FCFBF7]'
+                          : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
                       }`}
                     >
-                      <div className="flex items-center justify-between text-xs font-semibold">
-                        <span>{f.label}</span>
-                        {active && (
-                          <span className="rounded bg-[#E5A93C]/20 px-1.5 py-0.5 text-[9px] text-[#E5A93C] uppercase">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-[#7D8599]">{f.tagline}</div>
+                      {f.label}
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            {/* Physical Rastral Gauge */}
+            {/* Rastral & Fit to N Pages */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
                 <span>Rastral Staff Gauge</span>
@@ -461,33 +774,54 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       key={r.id}
                       type="button"
                       onClick={() => setRastralUnit(r.verovioUnit)}
-                      className={`rounded-md border px-2 py-2 text-center transition-colors cursor-pointer ${
+                      className={`rounded-md border px-2 py-1.5 text-center cursor-pointer ${
                         active
                           ? 'border-[#E5A93C]/60 bg-[#212530] text-[#FCFBF7]'
-                          : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA] hover:text-[#E8EAF0]'
+                          : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
                       }`}
                     >
                       <div className="text-[11px] font-semibold capitalize">{r.id}</div>
-                      <div className="mt-0.5 font-mono-tabular text-[10px] text-[#E5A93C]">
+                      <div className="font-mono-tabular text-[10px] text-[#E5A93C]">
                         {r.staffHeightMm.toFixed(1)} mm
                       </div>
                     </button>
                   );
                 })}
               </div>
+
+              <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] text-[#8E96AA] uppercase tracking-wider">
+                  <span>Fit to N Pages Solver</span>
+                  <span className="font-mono-tabular text-[#FCFBF7]">Now {pageCount}p</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {[2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      data-testid={`fit-pages-${n}`}
+                      onClick={() => handleFitPages(n)}
+                      className={`rounded border py-1 font-mono-tabular text-[11px] cursor-pointer ${
+                        pageSetup.fitToPages === n
+                          ? 'border-[#E5A93C] bg-[#212530] text-[#E5A93C]'
+                          : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#3E465B]'
+                      }`}
+                    >
+                      {n}p
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
-            {/* Paper Preset & Facing Spread */}
+            {/* Paper, Spread & Surface */}
             <div className="space-y-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
-                Paper Format & View
-              </div>
               <select
                 value={pageSetup.paperSize === 'custom' ? 'letter' : pageSetup.paperSize}
                 onChange={(e) =>
                   setPaperPreset(e.target.value as Exclude<PaperSizePreset, 'custom'>)
                 }
-                className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-2 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7]"
               >
                 {Object.values(PAPER_PRESETS).map((p) => (
                   <option key={p.id} value={p.id} className="bg-[#171A21]">
@@ -500,7 +834,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={() => setFacingPages(false)}
-                  className={`rounded-md border py-1.5 text-xs font-medium cursor-pointer ${
+                  className={`rounded border py-1 text-xs cursor-pointer ${
                     !pageSetup.facingPagePreview
                       ? 'border-[#E5A93C]/60 bg-[#212530] text-[#FCFBF7]'
                       : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
@@ -511,7 +845,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={() => setFacingPages(true)}
-                  className={`rounded-md border py-1.5 text-xs font-medium cursor-pointer ${
+                  className={`rounded border py-1 text-xs cursor-pointer ${
                     pageSetup.facingPagePreview
                       ? 'border-[#E5A93C]/60 bg-[#212530] text-[#FCFBF7]'
                       : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
@@ -520,13 +854,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   Facing Spread
                 </button>
               </div>
-            </div>
 
-            {/* Paper Surface Theme */}
-            <div className="space-y-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
-                Sheet Surface
-              </div>
               <div className="grid grid-cols-3 gap-1.5">
                 {(Object.keys(PAPER_SURFACES) as PaperSurfaceTheme[]).map((key) => {
                   const surf = PAPER_SURFACES[key];
@@ -536,14 +864,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       key={key}
                       type="button"
                       onClick={() => setPaperSurface(key)}
-                      className={`flex flex-col items-center gap-1 rounded-md border py-2 text-[11px] cursor-pointer ${
+                      className={`flex items-center justify-center gap-1.5 rounded border py-1.5 text-[11px] cursor-pointer ${
                         active
                           ? 'border-[#E5A93C] bg-[#212530] text-[#FCFBF7]'
                           : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
                       }`}
                     >
                       <span
-                        className="h-4 w-6 rounded-sm border border-[#454D62]"
+                        className="h-3 w-3 rounded-xs border border-[#454D62]"
                         style={{ backgroundColor: surf.bg }}
                       />
                       <span className="capitalize">{key}</span>
@@ -553,15 +881,52 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </div>
             </div>
 
-            {/* Editorial Text Font & Margins */}
-            <div className="space-y-2">
+            {/* Manual System / Page Break Toggles for Active Measure */}
+            {selectedDetail && selectedDetail.measure.measureNumber > 1 && (
+              <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-2.5 space-y-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                  Manual Breaks · Bar {selectedDetail.measure.measureNumber}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      toggleMeasureBreak(selectedDetail.measure.measureNumber, 'system')
+                    }
+                    className={`rounded border py-1 text-[11px] cursor-pointer ${
+                      selectedDetail.measure.systemBreakBefore
+                        ? 'border-[#3DB8A8] bg-[#3DB8A8]/18 text-[#3DB8A8]'
+                        : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4]'
+                    }`}
+                  >
+                    System Break
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      toggleMeasureBreak(selectedDetail.measure.measureNumber, 'page')
+                    }
+                    className={`rounded border py-1 text-[11px] cursor-pointer ${
+                      selectedDetail.measure.pageBreakBefore
+                        ? 'border-[#3DB8A8] bg-[#3DB8A8]/18 text-[#3DB8A8]'
+                        : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4]'
+                    }`}
+                  >
+                    Page Break
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Metadata Fields & Margins */}
+            <div className="space-y-2 border-t border-[#212530] pt-3">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
-                Score Typography & Margins (mm)
+                Publishing Metadata & Typography
               </div>
               <select
                 value={pageSetup.textFont}
                 onChange={(e) => setTextFont(e.target.value as ScoreTextFontName)}
-                className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7]"
               >
                 <option value="Edwin">Edwin (Classic Publishing Serif)</option>
                 <option value="EB Garamond">EB Garamond (Editorial Serif)</option>
@@ -569,7 +934,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <option value="Inter">Inter (Modern Lead-Sheet Sans)</option>
               </select>
 
-              <div className="grid grid-cols-2 gap-2 pt-1">
+              {(
+                [
+                  { key: 'title', label: 'Title', value: metadata.title },
+                  { key: 'composer', label: 'Composer', value: metadata.composer ?? '' },
+                  { key: 'tempoText', label: 'Tempo Text', value: metadata.tempoText ?? '' },
+                  { key: 'copyright', label: 'Copyright', value: metadata.copyright ?? '' },
+                ] as const
+              ).map((field) => (
+                <label key={field.key} className="block space-y-0.5">
+                  <span className="text-[10px] text-[#8E96AA]">{field.label}</span>
+                  <input
+                    type="text"
+                    data-testid={`metadata-${field.key}`}
+                    value={field.value}
+                    onChange={(e) => updateMetadata({ [field.key]: e.target.value })}
+                    className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                  />
+                </label>
+              ))}
+
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
                 {(['top', 'bottom', 'left', 'right'] as const).map((side) => (
                   <label
                     key={side}
@@ -580,21 +965,19 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       type="number"
                       min={6}
                       max={35}
-                      step={1}
                       value={pageSetup.marginsMm[side]}
                       onChange={(e) => updateMargins({ [side]: Number(e.target.value) || 14 })}
-                      className="w-12 bg-transparent text-right font-mono-tabular text-[#FCFBF7] focus:outline-none"
+                      className="w-10 bg-transparent text-right font-mono-tabular text-[#FCFBF7] focus:outline-none"
                     />
                   </label>
                 ))}
               </div>
             </div>
 
-            {/* Print & Export Actions */}
             <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 space-y-2">
               <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#8E96AA]">
                 <span>
-                  {pageSetup.widthMm} × {pageSetup.heightMm} mm · {pageCount} pages
+                  {pageSetup.widthMm} × {pageSetup.heightMm} mm · {pageCount}p
                 </span>
                 <span className="text-[#3DB8A8]">{renderTimeMs.toFixed(1)} ms</span>
               </div>
@@ -602,7 +985,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <button
                   type="button"
                   onClick={onPrintPreview}
-                  className="flex items-center justify-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#212530] py-2 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] cursor-pointer"
+                  className="flex items-center justify-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] cursor-pointer"
                 >
                   <Printer className="h-3.5 w-3.5" />
                   <span>Print</span>
@@ -611,7 +994,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   type="button"
                   disabled={isExportingPdf}
                   onClick={onExportPdf}
-                  className="flex items-center justify-center gap-1.5 rounded-md bg-[#E5A93C] py-2 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] disabled:opacity-50 cursor-pointer"
+                  className="flex items-center justify-center gap-1.5 rounded-md bg-[#E5A93C] py-1.5 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" />
                   <span>Vector PDF</span>
@@ -621,43 +1004,127 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </div>
         )}
 
-        {inspectorTab === 'metadata' && (
-          <div className="space-y-3" data-testid="metadata-inspector-panel">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
-              Publishing Header & Credits
+        {/* TAB 4: OPTIONAL STAGE 3 LLM MUSICALITY COPILOT */}
+        {inspectorTab === 'copilot' && (
+          <div className="space-y-4" data-testid="copilot-inspector-panel">
+            <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-[#FCFBF7]">
+                  <Sparkles className="h-3.5 w-3.5 text-[#E5A93C]" />
+                  Musicality Copilot
+                </span>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                    copilotSettings.enabled
+                      ? 'bg-[#3DB8A8]/18 text-[#3DB8A8]'
+                      : 'bg-[#212530] text-[#8E96AA]'
+                  }`}
+                >
+                  {copilotSettings.enabled ? copilotSettings.provider : 'Offline'}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#8E96AA]">
+                {copilotSettings.enabled
+                  ? `Connected provider: ${copilotSettings.provider} (${copilotSettings.model || 'default'}). All edits arrive as reviewable Undo/Redo diff patches.`
+                  : 'Disabled by default for 100% local-first privacy. Opt in via Tailscale Ollama (proartp16), OpenAI-compatible LAN, or Gemini API.'}
+              </p>
+              <button
+                type="button"
+                data-testid="copilot-configure-btn"
+                onClick={() => setSettingsModalOpen(true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:border-[#E5A93C]/50 cursor-pointer"
+              >
+                <Settings className="h-3.5 w-3.5 text-[#E5A93C]" />
+                <span>Configure Copilot & Tailscale GPU</span>
+              </button>
             </div>
 
-            {(
-              [
-                { key: 'title', label: 'Title', value: metadata.title },
-                { key: 'subtitle', label: 'Subtitle / Movement', value: metadata.subtitle ?? '' },
-                { key: 'composer', label: 'Composer', value: metadata.composer ?? '' },
-                { key: 'opus', label: 'Opus / Catalog #', value: metadata.opus ?? '' },
-                { key: 'tempoText', label: 'Tempo & Character', value: metadata.tempoText ?? '' },
-                { key: 'copyright', label: 'Copyright Footer', value: metadata.copyright ?? '' },
-              ] as const
-            ).map((field) => (
-              <label key={field.key} className="block space-y-1">
-                <span className="text-[11px] text-[#8E96AA]">{field.label}</span>
-                <input
-                  type="text"
-                  data-testid={`metadata-${field.key}`}
-                  value={field.value}
-                  onChange={(e) => updateMetadata({ [field.key]: e.target.value })}
-                  className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
-                />
-              </label>
-            ))}
+            <button
+              type="button"
+              data-testid="copilot-polish-btn"
+              disabled={isCopilotBusy}
+              onClick={() => void runCopilotPolish()}
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] py-2 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] disabled:opacity-50 cursor-pointer"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{isCopilotBusy ? 'Analyzing Phrase…' : 'Polish Musicality'}</span>
+            </button>
 
-            <label className="flex items-center justify-between rounded-md border border-[#2A2F3D] bg-[#101217] px-3 py-2 text-xs text-[#D5D9E4] cursor-pointer">
-              <span>Show Recording Provenance</span>
-              <input
-                type="checkbox"
-                checked={metadata.showRecordingProvenance}
-                onChange={(e) => updateMetadata({ showRecordingProvenance: e.target.checked })}
-                className="accent-[#E5A93C]"
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void askCopilot(copilotPrompt);
+                setCopilotPrompt('');
+              }}
+              className="space-y-2"
+            >
+              <textarea
+                rows={2}
+                data-testid="copilot-prompt-input"
+                value={copilotPrompt}
+                onChange={(e) => setCopilotPrompt(e.target.value)}
+                placeholder='Ask e.g. "Add dolce phrasing at bar 17" or "Suggest jazz chord extensions"'
+                className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] p-2.5 text-xs text-[#FCFBF7] placeholder:text-[#666F84] focus:border-[#E5A93C] focus:outline-none"
               />
-            </label>
+              <button
+                type="submit"
+                disabled={isCopilotBusy || !copilotPrompt.trim()}
+                className="w-full rounded-md border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] disabled:opacity-40 cursor-pointer"
+              >
+                Generate Reviewable Diff Patch
+              </button>
+            </form>
+
+            {/* Reviewable Diff Suggestion Cards */}
+            {copilotSuggestions.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                  Proposed Score Diffs ({copilotSuggestions.length})
+                </div>
+                {copilotSuggestions.map((sug) => (
+                  <div
+                    key={sug.suggestionId}
+                    data-testid={`copilot-suggestion-${sug.status}`}
+                    className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="text-xs font-semibold text-[#FCFBF7]">{sug.title}</div>
+                      <span className="rounded bg-[#212530] px-1.5 py-0.5 font-mono-tabular text-[10px] text-[#E5A93C]">
+                        Bars {sug.startMeasure}–{sug.endMeasure}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#8E96AA]">{sug.rationale}</p>
+
+                    {sug.status === 'pending' ? (
+                      <div className="flex items-center gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          data-testid="copilot-accept-btn"
+                          onClick={() => acceptCopilotSuggestion(sug.suggestionId)}
+                          className="flex flex-1 items-center justify-center gap-1 rounded bg-[#3DB8A8] py-1 text-[11px] font-semibold text-[#101217] cursor-pointer"
+                        >
+                          <Check className="h-3 w-3" />
+                          <span>Accept</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="copilot-reject-btn"
+                          onClick={() => rejectCopilotSuggestion(sug.suggestionId)}
+                          className="flex flex-1 items-center justify-center gap-1 rounded border border-[#2A2F3D] bg-[#212530] py-1 text-[11px] text-[#D5D9E4] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#3DB8A8]">
+                        {sug.status}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
