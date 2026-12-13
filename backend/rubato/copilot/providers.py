@@ -1,0 +1,471 @@
+"""Optional Stage 3 Pluggable LLM / Multimodal Musicality Copilot Providers.
+
+Strictly DISABLED by default (``enabled=False``, ``provider="disabled"``) so
+100% of Rubato's core features run offline with zero network calls unless the
+user explicitly opts in and triggers a Copilot action.
+
+First-class supported providers:
+  - ``ollama``: Local or remote LAN / Tailscale Ollama server
+    (e.g. ``http://proartp16:11434``)
+  - ``openai_compatible``: Remote LAN / Tailscale OpenAI-compatible server
+    (vLLM, llama.cpp, Ollama ``/v1``, e.g. ``http://proartp16:11434/v1``)
+  - ``gemini``: Google Gemini API (symbolic JSON + optional base64 audio excerpt
+    multimodal input when ``allow_audio_excerpts=True``!)
+  - ``anthropic``: Anthropic Claude Messages API
+  - ``openai``: OpenAI Chat Completions API
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from rubato.schema import (
+    CopilotSettings,
+    CopilotSuggestion,
+    MusicalityInterpretation,
+    ScoreDocument,
+)
+
+from .patch_validator import ALLOWED_SCOPES, PatchValidationResult, validate_copilot_response
+
+SYSTEM_PROMPT = """You are Rubato's Optional Musicality Copilot, an expert concert pianist,
+orchestrator, and music engraver (Behind Bars standard).
+
+You receive a compact JSON summary of a transcribed piano score and optionally a user request.
+Respond ONLY with a valid JSON object matching this exact schema:
+{
+  "suggestions": [
+    {
+      "scope": "tempo_text" | "chords" | "expression" | "slurs" | "hand_split" | "cleanup",
+      "title": "Short summary (max 80 chars)",
+      "rationale": "Concise musical justification",
+      "startMeasure": 1,
+      "endMeasure": 4,
+      "commands": [
+        {
+          "commandType": "update_metadata" | "add_spanner" | "move_note_staff"
+                         | "modify_note_pitch" | "apply_copilot_patch",
+          "description": "Human-readable change",
+          "payload": { ... }
+        }
+      ]
+    }
+  ]
+}
+
+Rules:
+- Emit ONLY non-destructive reviewable diff patches.
+- Never invent noteIds not present in the provided score summary.
+- Keep startMeasure and endMeasure strictly within the score's measure range.
+- For apply_copilot_patch, payload.op must be one of:
+  set_tempo_text, set_chord_symbol, refine_chord_symbol,
+  add_dynamic, add_articulation, add_slur, set_character_direction.
+"""
+
+
+class CopilotDisabledError(RuntimeError):
+    """Raised when a Copilot action is called while Copilot is disabled."""
+
+
+@dataclass(slots=True)
+class CopilotRuntimeState:
+    """Mutable runtime Copilot config (defaults strictly to disabled/offline)."""
+
+    settings: CopilotSettings
+    runtime_api_key: str | None = None
+
+    def resolve_api_key(self) -> str | None:
+        if self.runtime_api_key:
+            return self.runtime_api_key
+        if self.settings.api_key_env_var:
+            return os.environ.get(self.settings.api_key_env_var)
+        defaults = {
+            "gemini": "GEMINI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "openai_compatible": "RUBATO_COPILOT_API_KEY",
+            "ollama": "RUBATO_COPILOT_API_KEY",
+        }
+        env_name = defaults.get(self.settings.provider)
+        return os.environ.get(env_name) if env_name else None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "settings": self.settings.model_dump(by_alias=True),
+            "hasApiKey": bool(self.resolve_api_key()),
+        }
+
+
+def build_symbolic_score_context(
+    score: ScoreDocument,
+    musicality: MusicalityInterpretation | None = None,
+    max_measures: int = 32,
+) -> dict[str, Any]:
+    """Build a compact symbolic JSON representation of the score for LLM context."""
+    measures_summary: list[dict[str, Any]] = []
+    for m in score.measures[:max_measures]:
+        rh_notes = [n for n in m.notes if n.staff == 1][:16]
+        lh_notes = [n for n in m.notes if n.staff == 2][:16]
+
+        def _fmt(n: Any) -> dict[str, Any]:
+            acc = {-2: "bb", -1: "b", 0: "", 1: "#", 2: "##"}[n.pitch.alter]
+            return {
+                "noteId": n.note_id,
+                "pitch": f"{n.pitch.step}{acc}{n.pitch.octave}",
+                "tick": n.onset_tick,
+                "dur": n.notated_duration,
+                "vel": n.playback_velocity,
+            }
+
+        measures_summary.append(
+            {
+                "measure": m.measure_number,
+                "chords": [c.text for c in m.chord_symbols],
+                "dynamics": [d.marking for d in m.dynamics],
+                "rh": [_fmt(n) for n in rh_notes],
+                "lh": [_fmt(n) for n in lh_notes],
+            }
+        )
+
+    first_m = score.measures[0] if score.measures else None
+    ctx: dict[str, Any] = {
+        "title": score.metadata.title,
+        "tempoText": score.metadata.tempo_text,
+        "measureCount": len(score.measures),
+        "keySignature": first_m.key_signature.model_dump(by_alias=True)
+        if first_m and first_m.key_signature
+        else None,
+        "timeSignature": first_m.time_signature.model_dump(by_alias=True)
+        if first_m and first_m.time_signature
+        else None,
+        "nominalBpm": musicality.tempo_map.nominal_bpm if musicality else None,
+        "measures": measures_summary,
+    }
+    return ctx
+
+
+def _build_user_prompt(
+    score_ctx: dict[str, Any],
+    user_prompt: str | None,
+    allowed_scopes: set[str],
+) -> str:
+    task = (
+        user_prompt.strip()
+        if user_prompt and user_prompt.strip()
+        else (
+            "Polish the musicality of this piano transcription: suggest an idiomatic "
+            "tempo/character expression, refine chord symbols where helpful, and propose "
+            "tasteful phrasing slurs or dynamic nuance."
+        )
+    )
+    return (
+        f"Allowed scopes: {sorted(allowed_scopes)}\n"
+        f"User instruction: {task}\n\n"
+        f"Score summary JSON:\n{json.dumps(score_ctx, separators=(',', ':'))}"
+    )
+
+
+def _encode_audio_excerpt_b64(
+    audio_path: Path, max_bytes: int = 2 * 1024 * 1024
+) -> tuple[str, str] | None:
+    """Read and base64-encode a bounded audio excerpt for multimodal Gemini calls."""
+    if not audio_path.is_file():
+        return None
+    raw = audio_path.read_bytes()[:max_bytes]
+    if not raw:
+        return None
+    suffix = audio_path.suffix.lower()
+    mime = {
+        ".flac": "audio/flac",
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".ogg": "audio/ogg",
+        ".m4a": "audio/mp4",
+    }.get(suffix, "audio/flac")
+    return mime, base64.b64encode(raw).decode("ascii")
+
+
+class MusicalityCopilotClient:
+    """Unified pluggable Stage 3 Copilot client (strictly offline when disabled)."""
+
+    def __init__(
+        self,
+        state: CopilotRuntimeState | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.state = state or CopilotRuntimeState(settings=CopilotSettings())
+        self._transport = transport
+
+    def _client(self, timeout: float | None = None) -> httpx.Client:
+        kwargs: dict[str, Any] = {
+            "timeout": timeout or self.state.settings.timeout_seconds,
+        }
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.Client(**kwargs)
+
+    def _ensure_enabled(self) -> CopilotSettings:
+        cfg = self.state.settings
+        if not cfg.enabled or cfg.provider == "disabled":
+            raise CopilotDisabledError(
+                "Musicality Copilot is disabled (100% offline mode). "
+                "Enable a provider in Settings before invoking Copilot."
+            )
+        return cfg
+
+    def test_connection(self) -> dict[str, Any]:
+        """Verify reachability of the configured LLM endpoint (zero calls if disabled)."""
+        cfg = self.state.settings
+        if not cfg.enabled or cfg.provider == "disabled":
+            return {
+                "ok": False,
+                "provider": "disabled",
+                "message": "Copilot is disabled (offline mode). No network calls were made.",
+            }
+
+        api_key = self.state.resolve_api_key()
+        try:
+            with self._client(timeout=min(15.0, cfg.timeout_seconds)) as client:
+                if cfg.provider == "ollama":
+                    base = (cfg.endpoint_url or "http://127.0.0.1:11434").rstrip("/")
+                    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                    resp = client.get(f"{base}/api/tags", headers=headers)
+                    resp.raise_for_status()
+                    models = [
+                        m.get("name") for m in resp.json().get("models", []) if isinstance(m, dict)
+                    ]
+                    return {
+                        "ok": True,
+                        "provider": "ollama",
+                        "endpoint": base,
+                        "models": models[:20],
+                    }
+
+                if cfg.provider in ("openai_compatible", "openai"):
+                    base = (
+                        cfg.endpoint_url if cfg.endpoint_url else "https://api.openai.com/v1"
+                    ).rstrip("/")
+                    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                    resp = client.get(f"{base}/models", headers=headers)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
+                    return {
+                        "ok": True,
+                        "provider": cfg.provider,
+                        "endpoint": base,
+                        "models": models[:20],
+                    }
+
+                if cfg.provider == "gemini":
+                    if not api_key:
+                        return {
+                            "ok": False,
+                            "provider": "gemini",
+                            "message": "Missing Gemini API key.",
+                        }
+                    model = cfg.model or "gemini-2.5-flash"
+                    base = (
+                        cfg.endpoint_url or "https://generativelanguage.googleapis.com/v1beta"
+                    ).rstrip("/")
+                    resp = client.get(f"{base}/models/{model}", params={"key": api_key})
+                    resp.raise_for_status()
+                    return {"ok": True, "provider": "gemini", "model": model}
+
+                if cfg.provider == "anthropic":
+                    if not api_key:
+                        return {
+                            "ok": False,
+                            "provider": "anthropic",
+                            "message": "Missing Anthropic API key.",
+                        }
+                    base = (cfg.endpoint_url or "https://api.anthropic.com/v1").rstrip("/")
+                    resp = client.get(
+                        f"{base}/models",
+                        headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                    )
+                    resp.raise_for_status()
+                    return {"ok": True, "provider": "anthropic", "endpoint": base}
+
+                return {"ok": False, "provider": cfg.provider, "message": "Unsupported provider."}
+        except Exception as exc:
+            return {"ok": False, "provider": cfg.provider, "message": str(exc)}
+
+    def _invoke_provider_raw(
+        self,
+        prompt: str,
+        audio_excerpt_path: Path | None = None,
+    ) -> str:
+        """Execute one provider-specific HTTP request and return raw text response."""
+        cfg = self._ensure_enabled()
+        api_key = self.state.resolve_api_key()
+
+        with self._client() as client:
+            if cfg.provider == "ollama":
+                base = (cfg.endpoint_url or "http://127.0.0.1:11434").rstrip("/")
+                model = cfg.model or "qwen2.5:14b"
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                body = {
+                    "model": model,
+                    "stream": False,
+                    "format": "json",
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                }
+                resp = client.post(f"{base}/api/chat", headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+                return str(data.get("message", {}).get("content", ""))
+
+            if cfg.provider in ("openai_compatible", "openai"):
+                base = (
+                    cfg.endpoint_url if cfg.endpoint_url else "https://api.openai.com/v1"
+                ).rstrip("/")
+                model = cfg.model or ("gpt-4o-mini" if cfg.provider == "openai" else "qwen2.5:14b")
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                body = {
+                    "model": model,
+                    "temperature": 0.2,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                }
+                resp = client.post(f"{base}/chat/completions", headers=headers, json=body)
+                resp.raise_for_status()
+                choices = resp.json().get("choices", [])
+                return str(choices[0]["message"]["content"]) if choices else ""
+
+            if cfg.provider == "gemini":
+                if not api_key:
+                    raise RuntimeError("Gemini provider requires an API key (GEMINI_API_KEY).")
+                model = cfg.model or "gemini-2.5-flash"
+                base = (
+                    cfg.endpoint_url or "https://generativelanguage.googleapis.com/v1beta"
+                ).rstrip("/")
+                parts: list[dict[str, Any]] = [{"text": prompt}]
+                if cfg.allow_audio_excerpts and audio_excerpt_path is not None:
+                    encoded = _encode_audio_excerpt_b64(audio_excerpt_path)
+                    if encoded is not None:
+                        mime, b64_data = encoded
+                        parts.append({"inlineData": {"mimeType": mime, "data": b64_data}})
+
+                body = {
+                    "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": {
+                        "temperature": 0.2,
+                        "responseMimeType": "application/json",
+                    },
+                }
+                resp = client.post(
+                    f"{base}/models/{model}:generateContent",
+                    params={"key": api_key},
+                    json=body,
+                )
+                resp.raise_for_status()
+                cands = resp.json().get("candidates", [])
+                if not cands:
+                    return ""
+                resp_parts = cands[0].get("content", {}).get("parts", [])
+                return "".join(str(p.get("text", "")) for p in resp_parts if isinstance(p, dict))
+
+            if cfg.provider == "anthropic":
+                if not api_key:
+                    raise RuntimeError(
+                        "Anthropic provider requires an API key (ANTHROPIC_API_KEY)."
+                    )
+                model = cfg.model or "claude-3-5-sonnet-latest"
+                base = (cfg.endpoint_url or "https://api.anthropic.com/v1").rstrip("/")
+                body = {
+                    "model": model,
+                    "max_tokens": 2048,
+                    "system": SYSTEM_PROMPT,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                resp = client.post(
+                    f"{base}/messages",
+                    headers={
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    },
+                    json=body,
+                )
+                resp.raise_for_status()
+                blocks = resp.json().get("content", [])
+                return "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict))
+
+        raise RuntimeError(f"Unsupported Copilot provider: {cfg.provider!r}")
+
+    def suggest_refinements(
+        self,
+        score: ScoreDocument,
+        musicality: MusicalityInterpretation | None = None,
+        *,
+        user_prompt: str | None = None,
+        audio_excerpt_path: Path | None = None,
+        allowed_scopes: set[str] | None = None,
+    ) -> PatchValidationResult:
+        """Invoke the enabled LLM provider and return strictly validated diff patches."""
+        self._ensure_enabled()
+        scopes = allowed_scopes if allowed_scopes is not None else set(ALLOWED_SCOPES)
+        score_ctx = build_symbolic_score_context(score, musicality)
+        prompt = _build_user_prompt(score_ctx, user_prompt, scopes)
+        raw_response = self._invoke_provider_raw(prompt, audio_excerpt_path=audio_excerpt_path)
+        return validate_copilot_response(raw_response, score, allowed_scopes=scopes)
+
+
+def generate_offline_mock_suggestions(
+    score: ScoreDocument,
+    user_prompt: str | None = None,
+) -> list[CopilotSuggestion]:
+    """Deterministic zero-network mock suggestions for CI tests & local UX previews."""
+    max_m = max((m.measure_number for m in score.measures), default=1)
+    tempo_text = "Andante espressivo"
+    if user_prompt and "allegro" in user_prompt.lower():
+        tempo_text = "Allegro con brio"
+    raw = {
+        "suggestions": [
+            {
+                "scope": "tempo_text",
+                "title": f"Set expressive tempo character: {tempo_text}",
+                "rationale": "Matches the lyrical phrasing and rubato contour of the opening.",
+                "startMeasure": 1,
+                "endMeasure": min(4, max_m),
+                "commands": [
+                    {
+                        "commandType": "update_metadata",
+                        "description": f"Set tempoText to '{tempo_text}'",
+                        "payload": {"tempoText": tempo_text},
+                    }
+                ],
+            }
+        ]
+    }
+    res = validate_copilot_response(raw, score)
+    return res.suggestions
+
+
+_default_copilot_client: MusicalityCopilotClient | None = None
+
+
+def get_copilot_client() -> MusicalityCopilotClient:
+    global _default_copilot_client
+    if _default_copilot_client is None:
+        _default_copilot_client = MusicalityCopilotClient()
+    return _default_copilot_client
