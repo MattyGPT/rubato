@@ -1,4 +1,6 @@
 import type {
+  AudioMetadata,
+  AudioTake,
   NoteMusicalAssignment,
   PerformanceNote,
   ProjectBundle,
@@ -6,6 +8,15 @@ import type {
   ScoreNote,
   SpelledPitch,
 } from '@rubato/schema';
+
+export function getActiveAudioTake(audioMeta: AudioMetadata): AudioTake | undefined {
+  if (!audioMeta.takes.length) return undefined;
+  if (audioMeta.activeTakeId) {
+    const found = audioMeta.takes.find((t) => t.takeId === audioMeta.activeTakeId);
+    if (found) return found;
+  }
+  return audioMeta.takes[audioMeta.takes.length - 1];
+}
 
 export interface LinkageIndex {
   noteById: Map<string, ScoreNote>;

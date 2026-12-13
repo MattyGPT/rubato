@@ -9,6 +9,7 @@ import {
   Moon,
   Music2,
   Printer,
+  Save,
   Settings,
   Share2,
   Sun,
@@ -45,6 +46,9 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
   const projects = useStudioStore((s) => s.projects);
   const activeProject = useStudioStore((s) => s.activeProject);
   const backendConnected = useStudioStore((s) => s.backendConnected);
+  const isSaving = useStudioStore((s) => s.isSaving);
+  const saveActiveProjectToBackend = useStudioStore((s) => s.saveActiveProjectToBackend);
+  const pushToast = useStudioStore((s) => s.pushToast);
   const selectProject = useStudioStore((s) => s.selectProject);
 
   const paperSurface = useStudioStore((s) => s.paperSurface);
@@ -225,6 +229,24 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           )}
           <span className="hidden xl:inline capitalize">{paperSurface}</span>
         </button>
+
+        {/* Live Backend Save Button (visible when connected to FastAPI engine) */}
+        {backendConnected && (
+          <button
+            type="button"
+            data-testid="save-project-btn"
+            disabled={isSaving}
+            onClick={async () => {
+              const ok = await saveActiveProjectToBackend();
+              if (ok) pushToast('success', 'Saved project to .pscribe storage');
+            }}
+            title="Persist active project to local .pscribe workspace"
+            className="flex items-center gap-1 rounded-md border border-[#3DB8A8]/40 bg-[#3DB8A8]/12 px-2 py-1 text-[11px] font-medium text-[#3DB8A8] hover:bg-[#3DB8A8]/22 transition-colors cursor-pointer"
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">{isSaving ? 'Saving…' : 'Saved'}</span>
+          </button>
+        )}
 
         {/* Export / Import Hub Button */}
         <button

@@ -6,7 +6,7 @@ import { PianoRollCanvas } from '@/piano-roll';
 import { InteractiveScoreView } from '@/score-engine/InteractiveScoreView';
 import { useVerovio } from '@/score-engine/useVerovio';
 import { exportSvgsToVectorPdf, triggerPdfDownload } from '@/score-engine/vectorPdfExport';
-import { buildLinkageIndex, inspectNote } from '@/store/linkageIndex';
+import { buildLinkageIndex, getActiveAudioTake, inspectNote } from '@/store/linkageIndex';
 import { useStudioStore } from '@/store/useStudioStore';
 import { WaveformCanvas } from '@/waveform';
 import { CanvasToolbar } from './CanvasToolbar';
@@ -464,9 +464,10 @@ export const RubatoStudioApp: React.FC = () => {
   }, []);
 
   const showScoreWorkspace = mode === 'score' || mode === 'engrave';
-  const detectedA4Hz = activeProject.audioMeta.takes[0]?.tuningAnalysis.detectedA4Hz ?? 440;
-  const totalDurationMs =
-    activeProject.audioMeta.takes[0]?.durationMs ?? timeMap.getDurationMs();
+  const activeTake = getActiveAudioTake(activeProject.audioMeta);
+  const detectedA4Hz =
+    activeTake?.tuningAnalysis.detectedA4Hz ?? activeProject.performance?.a4HzUsed ?? 440;
+  const totalDurationMs = activeTake?.durationMs ?? timeMap.getDurationMs();
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#101217] text-[#E8EAF0]">

@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ProjectBundle } from '@rubato/schema';
+import { apiBlob, apiFetch } from '@/data/apiClient';
 import { compileScoreToMei } from '@/score-engine/meiCompiler';
 import { useStudioStore } from '@/store/useStudioStore';
 
@@ -68,14 +69,11 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
     setBusyFormat(key);
     try {
       if (backendConnected) {
-        const res = await fetch(url);
-        if (res.ok) {
-          const blob = await res.blob();
-          downloadBlob(blob, filename);
-          pushToast('success', `Exported ${label}`, filename);
-          setBusyFormat(null);
-          return;
-        }
+        const blob = await apiBlob(url);
+        downloadBlob(blob, filename);
+        pushToast('success', `Exported ${label}`, filename);
+        setBusyFormat(null);
+        return;
       }
       const fallbackBlob = fallbackBuilder();
       downloadBlob(fallbackBlob, filename);
@@ -102,7 +100,7 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
       try {
         const form = new FormData();
         form.append('file', file);
-        const res = await fetch(endpoint, { method: 'POST', body: form });
+        const res = await apiFetch(endpoint, { method: 'POST', body: form });
         if (res.ok) {
           const data = (await res.json()) as Partial<ProjectBundle>;
           if (data.score && data.manifest) {
@@ -392,7 +390,7 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
                     onClick={() =>
                       void triggerBackendOrFallbackDownload(
                         'audio',
-                        `/api/projects/${encodeURIComponent(projectId)}/export/audio?format=${audioFormat}&stem=${audioStem}&rate=${audioRate}`,
+                        `/api/projects/${encodeURIComponent(projectId)}/export/audio?format=${audioFormat}&stemMode=${audioStem}&playbackRate=${audioRate}`,
                         `${slug}-${audioStem}.${audioFormat}`,
                         () => new Blob(['RUBATO-AUDIO-STUB'], { type: 'application/octet-stream' }),
                         `Audio (${audioFormat.toUpperCase()})`,

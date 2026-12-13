@@ -7,6 +7,14 @@ import tailwindcss from '@tailwindcss/vite';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 
+const apiTarget =
+  process.env.VITE_API_TARGET ||
+  process.env.VITE_BACKEND_URL ||
+  'http://127.0.0.1:8765';
+
+const wsTarget =
+  process.env.VITE_BACKEND_WS_URL || apiTarget.replace(/^http/, 'ws');
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
@@ -16,19 +24,20 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5173,
+    port: Number(process.env.RUBATO_UI_PORT) || 5173,
     strictPort: false,
     fs: {
       allow: [repoRoot],
     },
     proxy: {
       '/api': {
-        target: process.env.VITE_BACKEND_URL || 'http://127.0.0.1:8000',
+        target: apiTarget,
         changeOrigin: true,
       },
       '/ws': {
-        target: process.env.VITE_BACKEND_WS_URL || 'ws://127.0.0.1:8000',
+        target: wsTarget,
         ws: true,
+        changeOrigin: true,
       },
     },
   },

@@ -11,15 +11,23 @@ import {
   VolumeX,
   Waves,
 } from 'lucide-react';
-import type { ProjectBundle } from '@rubato/schema';
+import {
+  apiFetch,
+  apiJson,
+  buildWebSocketUrl,
+  importAudioFileApi,
+  transcribeAndEngraveApi,
+} from '@/data/apiClient';
+import { getActiveAudioTake } from '@/store/linkageIndex';
 import { useStudioStore } from '@/store/useStudioStore';
 
 interface AudioDeviceItem {
-  index: number;
+  index?: number;
+  deviceId?: number;
   name: string;
-  maxInputChannels: number;
-  defaultSampleRate: number;
-  isDefault: boolean;
+  maxInputChannels?: number;
+  defaultSampleRate?: number;
+  isDefault?: boolean;
 }
 
 interface LiveTelemetryFrame {
@@ -61,7 +69,7 @@ export const StudioRecordView: React.FC = () => {
   const pushToast = useStudioStore((s) => s.pushToast);
   const replaceActiveProject = useStudioStore((s) => s.replaceActiveProject);
 
-  const take = activeProject.audioMeta.takes[0];
+  const take = getActiveAudioTake(activeProject.audioMeta);
 
   const [devices, setDevices] = useState<AudioDeviceItem[]>(DEFAULT_DEVICES);
   const [selectedDevice, setSelectedDevice] = useState<number>(0);
@@ -79,6 +87,7 @@ export const StudioRecordView: React.FC = () => {
   const [rt60Sec, setRt60Sec] = useState(take?.acousticProfile.estimatedRt60Sec ?? 0.68);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [importedFileName, setImportedFileName] = useState<string | null>(null);
+  const [stagedFile, setStagedFile] = useState<File | null>(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
 
   const [telemetry, setTelemetry] = useState<LiveTelemetryFrame>(() => ({
@@ -104,15 +113,14 @@ export const StudioRecordView: React.FC = () => {
   useEffect(() => {
     if (!backendConnected) return;
     let cancelled = false;
-    fetch('/api/audio/devices')
-      .then((r) => (r.ok ? r.json() : null))
+    apiJson<{ devices?: AudioDeviceItem[] } | AudioDeviceItem[]>('/api/audio/devices')
       .then((data) => {
         if (cancelled || !data) return;
         const list = Array.isArray(data) ? data : data.devices;
         if (Array.isArray(list) && list.length > 0) {
           setDevices(list);
           const def = list.find((d: AudioDeviceItem) => d.isDefault) ?? list[0];
-          setSelectedDevice(def.index ?? 0);
+          setSelectedDevice(def.index ?? def.deviceId ?? 0);
         }
       })
       .catch(() => {});
@@ -136,8 +144,7 @@ export const StudioRecordView: React.FC = () => {
     // Connect live WebSocket telemetry if backend is available
     if (backendConnected && typeof WebSocket !== 'undefined') {
       try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${proto}//${window.location.host}/ws/telemetry`);
+        const ws = new WebSocket(buildWebSocketUrl('/api/audio/ws/telemetry'));
         wsRef.current = ws;
         ws.onmessage = (ev) => {
           try {
@@ -223,26 +230,25 @@ export const StudioRecordView: React.FC = () => {
     setIsRecording(true);
     if (backendConnected) {
       try {
-        await fetch('/api/audio/recorder/start', {
+        await apiFetch('/api/audio/recorder/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            projectId: activeProject.manifest.projectId,
-            deviceIndex: selectedDevice,
+            device_id: selectedDevice,
           }),
         });
       } catch {
         // Continue in local preview mode
       }
     }
-  }, [backendConnected, activeProject.manifest.projectId, selectedDevice]);
+  }, [backendConnected, selectedDevice]);
 
   const handleToggleRecord = useCallback(async () => {
     if (isRecording) {
       setIsRecording(false);
       if (backendConnected) {
         try {
-          await fetch('/api/audio/recorder/stop', { method: 'POST' });
+          await apiFetch('/api/audio/recorder/stop', { method: 'POST' });
         } catch {
           // Ignore
         }
@@ -301,20 +307,29 @@ export const StudioRecordView: React.FC = () => {
   const handleAudioImport = useCallback(
     async (file: File) => {
       setImportedFileName(file.name);
+      setStagedFile(file);
       if (backendConnected) {
         try {
-          const form = new FormData();
-          form.append('file', file);
-          form.append('projectId', activeProject.manifest.projectId);
-          const res = await fetch('/api/audio/import', { method: 'POST', body: form });
-          if (res.ok) {
-            pushToast(
-              'success',
-              `Imported ${file.name}`,
-              'Normalized to 48 kHz / 24-bit FLAC Layer 0 capture',
-            );
-            return;
+          const res = await importAudioFileApi(file);
+          const a4 = res.audioTake?.tuningAnalysis?.detectedA4Hz;
+          const cents = res.audioTake?.tuningAnalysis?.centsOffsetFrom440;
+          const floor = res.audioTake?.acousticProfile?.noiseFloorDbfs;
+          const rt60 = res.audioTake?.acousticProfile?.estimatedRt60Sec;
+          if (typeof a4 === 'number') {
+            setTelemetry((prev) => ({
+              ...prev,
+              detectedA4Hz: a4,
+              centsOffset: typeof cents === 'number' ? cents : prev.centsOffset,
+            }));
           }
+          if (typeof floor === 'number') setNoiseFloorDbfs(floor);
+          if (typeof rt60 === 'number') setRt60Sec(rt60);
+          pushToast(
+            'success',
+            `Imported ${file.name}`,
+            `48 kHz FLAC · Detected A4 = ${typeof a4 === 'number' ? a4.toFixed(1) : '440.0'} Hz`,
+          );
+          return;
         } catch {
           // Offline fallback
         }
@@ -325,28 +340,37 @@ export const StudioRecordView: React.FC = () => {
         'Supported formats: WAV / FLAC / MP3 / M4A / OGG',
       );
     },
-    [backendConnected, activeProject.manifest.projectId, pushToast],
+    [backendConnected, pushToast],
   );
 
   const handleTranscribeAndEngrave = useCallback(async () => {
     setIsTranscribing(true);
     try {
       if (backendConnected) {
-        const res = await fetch(
-          `/api/projects/${encodeURIComponent(activeProject.manifest.projectId)}/transcribe-and-engrave`,
-          { method: 'POST' },
+        const res = await transcribeAndEngraveApi(activeProject.manifest.projectId, {
+          file: stagedFile,
+          allowFallback: true,
+        });
+        replaceActiveProject(res.project);
+        setIsTranscribing(false);
+        setMode('score');
+        pushToast(
+          'success',
+          `Transcribed & engraved (${res.metrics.noteCount} notes · ${res.metrics.measureCount} bars)`,
+          `Provider: ${res.metrics.actualProviderId} · A4 ${res.metrics.detectedA4Hz.toFixed(1)} Hz`,
         );
-        if (res.ok) {
-          const updated = (await res.json()) as ProjectBundle;
-          replaceActiveProject(updated);
-          setIsTranscribing(false);
-          setMode('score');
-          pushToast('success', 'Transcription & grand-staff engraving complete');
-          return;
-        }
+        return;
       }
-    } catch {
-      // Fallback cleanly to active score
+    } catch (err) {
+      if (stagedFile) {
+        setIsTranscribing(false);
+        pushToast(
+          'error',
+          'Transcription failed',
+          err instanceof Error ? err.message : String(err),
+        );
+        return;
+      }
     }
 
     await new Promise((r) => setTimeout(r, 350));
@@ -361,6 +385,7 @@ export const StudioRecordView: React.FC = () => {
     backendConnected,
     activeProject.manifest.projectId,
     activeProject.score.measures.length,
+    stagedFile,
     replaceActiveProject,
     setMode,
     pushToast,
@@ -456,11 +481,14 @@ export const StudioRecordView: React.FC = () => {
             onChange={(e) => setSelectedDevice(Number(e.target.value))}
             className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
           >
-            {devices.map((d) => (
-              <option key={d.index} value={d.index} className="bg-[#171A21]">
-                {d.name}
-              </option>
-            ))}
+            {devices.map((d, idx) => {
+              const id = d.index ?? d.deviceId ?? idx;
+              return (
+                <option key={`${id}-${d.name}`} value={id} className="bg-[#171A21]">
+                  {d.name}
+                </option>
+              );
+            })}
           </select>
 
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
@@ -626,6 +654,7 @@ export const StudioRecordView: React.FC = () => {
           )}
           <input
             ref={fileInputRef}
+            data-testid="audio-file-input"
             type="file"
             accept=".wav,.flac,.mp3,.m4a,.ogg,audio/*"
             className="hidden"

@@ -16,6 +16,17 @@ import type {
   StaffNumber,
   TranscriptionProviderSettings,
 } from '@rubato/schema';
+import {
+  copilotAskApi,
+  copilotPolishApi,
+  createProjectApi,
+  deleteProjectApi,
+  getProjectApi,
+  listProjectsApi,
+  requantizeProjectApi,
+  updateCopilotConfigApi,
+  updateProjectApi,
+} from '@/data/apiClient';
 import { buildSummaryFromBundle, getBundledNocturneBundle } from '@/data/nocturneFixture';
 import { PAPER_PRESETS, type PaperSurfaceTheme } from '@/score-engine/presets';
 import {
@@ -57,6 +68,8 @@ interface StudioState {
   activeProject: ProjectBundle;
   backendConnected: boolean;
   backendStatusText: string;
+  isSaving: boolean;
+  lastSavedIso: string | null;
 
   // Selection & visual canvas state
   selectedNoteId: string | null;
@@ -179,6 +192,7 @@ interface StudioState {
 
   // Library & Backend sync
   fetchProjectsFromBackend: () => Promise<void>;
+  saveActiveProjectToBackend: () => Promise<boolean>;
   selectProject: (projectId: string) => Promise<void>;
   createNewProject: (title: string, composer: string) => Promise<void>;
   duplicateProject: (projectId: string) => void;
@@ -221,6 +235,8 @@ export const useStudioStore = create<StudioState>()(
     activeProject: initialBundle,
     backendConnected: false,
     backendStatusText: 'Local Studio Fixture',
+    isSaving: false,
+    lastSavedIso: null,
 
     selectedNoteId: firstNoteId,
     hoveredNoteId: null,
@@ -441,10 +457,13 @@ export const useStudioStore = create<StudioState>()(
           proj.measureCount = s.activeProject.score.measures.length;
         }
       });
+      if (get().backendConnected) {
+        void get().saveActiveProjectToBackend();
+      }
       return true;
     },
 
-    undo: () =>
+    undo: () => {
       set((s) => {
         const cmd = s.undoStack.pop();
         if (!cmd) return;
@@ -456,9 +475,13 @@ export const useStudioStore = create<StudioState>()(
           kind: 'info',
           message: `Undid: ${cmd.description}`,
         };
-      }),
+      });
+      if (get().backendConnected) {
+        void get().saveActiveProjectToBackend();
+      }
+    },
 
-    redo: () =>
+    redo: () => {
       set((s) => {
         const cmd = s.redoStack.pop();
         if (!cmd) return;
@@ -470,7 +493,11 @@ export const useStudioStore = create<StudioState>()(
           kind: 'info',
           message: `Redid: ${cmd.description}`,
         };
-      }),
+      });
+      if (get().backendConnected) {
+        void get().saveActiveProjectToBackend();
+      }
+    },
 
     nudgeSelectedNotePitch: (semitones) => {
       const state = get();
@@ -733,28 +760,23 @@ export const useStudioStore = create<StudioState>()(
 
       try {
         if (state.backendConnected) {
-          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/requantize`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              params,
-              beatAnchors: state.activeProject.musicality?.tempoMap.anchors ?? [],
-            }),
+          const updated = await requantizeProjectApi(projectId, {
+            params,
+            beatAnchors: state.activeProject.musicality?.tempoMap.anchors ?? [],
+            pinnedOverrides: state.activeProject.pinnedOverrides,
           });
-          if (res.ok) {
-            const updated = (await res.json()) as ProjectBundle;
-            set((s) => {
-              s.activeProject = updated;
-              s.projectCache[projectId] = updated;
-              s.isRequantizing = false;
-            });
-            state.pushToast(
-              'success',
-              `Re-quantized unlocked measures (${pinnedCount} pinned bars preserved)`,
-              `Grid: ${params.minGridDivision} · Hand split: ${params.handSplitStrategy}`,
-            );
-            return;
-          }
+          set((s) => {
+            s.activeProject = updated;
+            s.projectCache[projectId] = updated;
+            s.lastSavedIso = updated.manifest.updatedAtIso;
+            s.isRequantizing = false;
+          });
+          state.pushToast(
+            'success',
+            `Re-quantized unlocked measures (${pinnedCount} pinned bars preserved)`,
+            `Grid: ${params.minGridDivision} · Hand split: ${params.handSplitStrategy}`,
+          );
+          return;
         }
       } catch {
         // Offline graceful fallback below
@@ -810,11 +832,9 @@ export const useStudioStore = create<StudioState>()(
     saveCopilotSettingsToBackend: async () => {
       const state = get();
       try {
-        await fetch('/api/copilot/config', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(state.copilotSettings),
-        });
+        if (state.backendConnected) {
+          await updateCopilotConfigApi(state.copilotSettings);
+        }
       } catch {
         // Offline local save is still kept in client state
       }
@@ -845,22 +865,16 @@ export const useStudioStore = create<StudioState>()(
       const projectId = state.activeProject.manifest.projectId;
       try {
         if (state.backendConnected) {
-          const res = await fetch(
-            `/api/projects/${encodeURIComponent(projectId)}/copilot/polish`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ config: state.copilotSettings }),
-            },
+          await updateCopilotConfigApi(state.copilotSettings);
+          const data = await copilotPolishApi(
+            projectId,
+            state.copilotSettings.allowAudioExcerpts,
           );
-          if (res.ok) {
-            const data = (await res.json()) as { suggestions?: CopilotSuggestion[] };
-            set((s) => {
-              s.copilotSuggestions = data.suggestions ?? [];
-              s.isCopilotBusy = false;
-            });
-            return;
-          }
+          set((s) => {
+            s.copilotSuggestions = data.suggestions ?? [];
+            s.isCopilotBusy = false;
+          });
+          return;
         }
       } catch {
         // Fallback preview suggestion
@@ -936,19 +950,17 @@ export const useStudioStore = create<StudioState>()(
       const projectId = state.activeProject.manifest.projectId;
       try {
         if (state.backendConnected) {
-          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/copilot/ask`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt, config: state.copilotSettings }),
+          await updateCopilotConfigApi(state.copilotSettings);
+          const data = await copilotAskApi(
+            projectId,
+            prompt,
+            state.copilotSettings.allowAudioExcerpts,
+          );
+          set((s) => {
+            s.copilotSuggestions = [...(data.suggestions ?? []), ...s.copilotSuggestions];
+            s.isCopilotBusy = false;
           });
-          if (res.ok) {
-            const data = (await res.json()) as { suggestions?: CopilotSuggestion[] };
-            set((s) => {
-              s.copilotSuggestions = [...(data.suggestions ?? []), ...s.copilotSuggestions];
-              s.isCopilotBusy = false;
-            });
-            return;
-          }
+          return;
         }
       } catch {
         // Offline preview fallback
@@ -1037,31 +1049,87 @@ export const useStudioStore = create<StudioState>()(
 
     fetchProjectsFromBackend: async () => {
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1600);
-        const res = await fetch('/api/projects', {
-          signal: controller.signal,
-          headers: { Accept: 'application/json' },
-        });
-        clearTimeout(timer);
-        if (!res.ok) return;
-        const data = (await res.json()) as ProjectSummary[] | { projects?: ProjectSummary[] };
-        const list = Array.isArray(data) ? data : data.projects ?? [];
+        const list = await listProjectsApi();
         if (list.length > 0) {
+          const rememberedId =
+            typeof window !== 'undefined'
+              ? window.sessionStorage.getItem('rubato_active_project_id')
+              : null;
+          const targetId =
+            rememberedId && list.some((p) => p.projectId === rememberedId)
+              ? rememberedId
+              : list[0].projectId;
+
+          const bundle = await getProjectApi(targetId);
           set((s) => {
             s.projects = list;
+            s.activeProject = bundle;
+            s.projectCache[bundle.manifest.projectId] = bundle;
+            s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
             s.backendConnected = true;
             s.backendStatusText = 'Local Engine Connected';
+            s.lastSavedIso = bundle.manifest.updatedAtIso;
           });
         }
       } catch {
-        // Graceful offline fallback
+        // Graceful offline fallback: keep bundled Nocturne sample active
+      }
+    },
+
+    saveActiveProjectToBackend: async () => {
+      const state = get();
+      if (!state.backendConnected) return false;
+      const proj = state.activeProject;
+      set((s) => {
+        s.isSaving = true;
+      });
+      try {
+        const updated = await updateProjectApi(proj.manifest.projectId, {
+          name: proj.manifest.name,
+          audioMeta: proj.audioMeta,
+          performance: proj.performance ?? null,
+          musicality: proj.musicality ?? null,
+          score: proj.score,
+          pinnedOverrides: proj.pinnedOverrides,
+        });
+        set((s) => {
+          s.isSaving = false;
+          s.lastSavedIso = updated.manifest.updatedAtIso;
+          s.activeProject.manifest = updated.manifest;
+          s.projectCache[updated.manifest.projectId] = s.activeProject;
+        });
+        return true;
+      } catch {
+        set((s) => {
+          s.isSaving = false;
+        });
+        return false;
       }
     },
 
     selectProject: async (projectId) => {
       const state = get();
-      if (projectId === state.activeProject.manifest.projectId) return;
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem('rubato_active_project_id', projectId);
+      }
+      if (projectId === state.activeProject.manifest.projectId && !state.backendConnected) return;
+
+      if (state.backendConnected) {
+        try {
+          const bundle = await getProjectApi(projectId);
+          set((s) => {
+            s.activeProject = bundle;
+            s.projectCache[projectId] = bundle;
+            s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
+            s.undoStack = [];
+            s.redoStack = [];
+            s.lastSavedIso = bundle.manifest.updatedAtIso;
+          });
+          return;
+        } catch {
+          // Fallback to cache below
+        }
+      }
 
       if (state.projectCache[projectId]) {
         set((s) => {
@@ -1070,30 +1138,39 @@ export const useStudioStore = create<StudioState>()(
           s.undoStack = [];
           s.redoStack = [];
         });
-        return;
-      }
-
-      if (state.backendConnected) {
-        try {
-          const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
-          if (res.ok) {
-            const bundle = (await res.json()) as ProjectBundle;
-            set((s) => {
-              s.activeProject = bundle;
-              s.projectCache[projectId] = bundle;
-              s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
-              s.undoStack = [];
-              s.redoStack = [];
-            });
-          }
-        } catch {
-          // Ignore network error
-        }
       }
     },
 
     createNewProject: async (title, composer) => {
       const state = get();
+      if (state.backendConnected) {
+        try {
+          const created = await createProjectApi({
+            name: title,
+            title,
+            composer: composer || 'Rubato Studio',
+          });
+          const summary = buildSummaryFromBundle(created);
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.setItem('rubato_active_project_id', created.manifest.projectId);
+          }
+          set((s) => {
+            s.projectCache[created.manifest.projectId] = created;
+            s.projects = [summary, ...s.projects.filter((p) => p.projectId !== created.manifest.projectId)];
+            s.activeProject = created;
+            s.selectedNoteId = created.score.measures[0]?.notes[0]?.noteId ?? null;
+            s.undoStack = [];
+            s.redoStack = [];
+            s.mode = 'score';
+            s.lastSavedIso = created.manifest.updatedAtIso;
+          });
+          state.pushToast('success', `Created project "${title}"`);
+          return;
+        } catch {
+          // Fall back to offline local project creation below
+        }
+      }
+
       const base = getBundledNocturneBundle();
       const newId = `proj_${Date.now().toString(36)}`;
       const nowIso = new Date().toISOString();
@@ -1143,6 +1220,9 @@ export const useStudioStore = create<StudioState>()(
         state.pushToast('info', 'Keep at least one project in the library');
         return;
       }
+      if (state.backendConnected) {
+        void deleteProjectApi(projectId).catch(() => {});
+      }
       set((s) => {
         s.projects = s.projects.filter((p) => p.projectId !== projectId);
         delete s.projectCache[projectId];
@@ -1156,7 +1236,10 @@ export const useStudioStore = create<StudioState>()(
       state.pushToast('info', 'Removed project from library');
     },
 
-    replaceActiveProject: (bundle) =>
+    replaceActiveProject: (bundle) => {
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem('rubato_active_project_id', bundle.manifest.projectId);
+      }
       set((s) => {
         const id = bundle.manifest.projectId;
         s.activeProject = bundle;
@@ -1168,6 +1251,8 @@ export const useStudioStore = create<StudioState>()(
         s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
         s.undoStack = [];
         s.redoStack = [];
-      }),
+        s.lastSavedIso = bundle.manifest.updatedAtIso;
+      });
+    },
   })),
 );

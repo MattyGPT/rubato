@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 declare module 'svg-to-pdfkit' {
   interface SvgToPdfOptions {
     width?: number;

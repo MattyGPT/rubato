@@ -32,7 +32,7 @@ import {
   SMUFL_FONTS,
   type PaperSurfaceTheme,
 } from '@/score-engine/presets';
-import type { NoteInspectionDetail } from '@/store/linkageIndex';
+import { getActiveAudioTake, type NoteInspectionDetail } from '@/store/linkageIndex';
 import { useStudioStore, type InspectorTab } from '@/store/useStudioStore';
 
 export interface RightInspectorProps {
@@ -117,7 +117,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const score = activeProject.score;
   const pageSetup = score.pageSetup;
   const metadata = score.metadata;
-  const take = activeProject.audioMeta.takes[0];
+  const take = getActiveAudioTake(activeProject.audioMeta);
   const mParams = activeProject.musicality?.params;
   const pinnedBarCount = activeProject.pinnedOverrides.pinnedMeasureNumbers.length;
 

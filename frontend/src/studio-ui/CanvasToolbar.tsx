@@ -9,7 +9,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { formatKeySignature } from '@/store/linkageIndex';
+import { formatKeySignature, getActiveAudioTake } from '@/store/linkageIndex';
 import { useStudioStore } from '@/store/useStudioStore';
 
 export interface CanvasToolbarProps {
@@ -45,8 +45,10 @@ export const CanvasToolbar: React.FC<CanvasToolbarProps> = ({
   const meterLabel = firstMeasure?.timeSignature
     ? `${firstMeasure.timeSignature.numerator}/${firstMeasure.timeSignature.denominator}`
     : '4/4';
-  const nominalBpm = activeProject.musicality?.tempoMap.nominalBpm ?? 68;
-  const detectedA4 = activeProject.audioMeta.takes[0]?.tuningAnalysis.detectedA4Hz ?? 440;
+  const nominalBpm = Math.round(activeProject.musicality?.tempoMap.nominalBpm ?? 68);
+  const activeTake = getActiveAudioTake(activeProject.audioMeta);
+  const detectedA4 =
+    activeTake?.tuningAnalysis.detectedA4Hz ?? activeProject.performance?.a4HzUsed ?? 440;
   const facingPages = score.pageSetup.facingPagePreview;
 
   return (

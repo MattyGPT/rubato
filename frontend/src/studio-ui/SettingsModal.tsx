@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Cpu, ShieldCheck, Sparkles, Wifi, X } from 'lucide-react';
 import type { CopilotProviderId, TranscriptionProviderSettings } from '@rubato/schema';
+import { testCopilotConnectionApi, updateCopilotConfigApi } from '@/data/apiClient';
 import { useStudioStore } from '@/store/useStudioStore';
 
 export interface SettingsModalProps {
@@ -127,15 +128,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
     setTestResult(null);
     try {
       if (backendConnected) {
-        const res = await fetch('/api/copilot/test-connection', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(copilotSettings),
-        });
-        const data = (await res.json()) as { ok?: boolean; detail?: string; message?: string };
+        await updateCopilotConfigApi(copilotSettings);
+        const data = await testCopilotConnectionApi();
         setTestResult({
-          ok: Boolean(data.ok ?? res.ok),
-          text: data.detail || data.message || (res.ok ? 'Connection verified' : 'Reachability failed'),
+          ok: Boolean(data.ok),
+          text: data.detail || data.message || (data.ok ? 'Connection verified' : 'Reachability failed'),
         });
       } else {
         setTestResult({

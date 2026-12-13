@@ -665,15 +665,15 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                 </g>
               )}
 
-              {/* Transparent Generous Hit Targets over Engraved Noteheads */}
+              {/* Transparent Hit Targets over Engraved Noteheads */}
               {hitBoxes.map((hb) => (
                 <rect
                   key={`hit-${hb.noteId}`}
                   data-note-id={hb.noteId}
-                  x={hb.headX - 4}
-                  y={hb.headY - 4}
-                  width={hb.headW + 8}
-                  height={hb.headH + 8}
+                  x={hb.headX - 2}
+                  y={hb.headY - 2}
+                  width={hb.headW + 4}
+                  height={hb.headH + 4}
                   fill="transparent"
                   style={{ pointerEvents: 'auto', cursor: dragState ? 'ns-resize' : 'pointer' }}
                 />
