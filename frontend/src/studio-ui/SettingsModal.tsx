@@ -99,8 +99,10 @@ const COPILOT_PRESETS: ProviderPreset[] = [
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) => {
   const copilotSettings = useStudioStore((s) => s.copilotSettings);
+  const copilotRuntimeApiKey = useStudioStore((s) => s.copilotRuntimeApiKey);
   const transcriptionSettings = useStudioStore((s) => s.transcriptionSettings);
   const updateCopilotSettings = useStudioStore((s) => s.updateCopilotSettings);
+  const setCopilotRuntimeApiKey = useStudioStore((s) => s.setCopilotRuntimeApiKey);
   const updateTranscriptionSettings = useStudioStore((s) => s.updateTranscriptionSettings);
   const saveCopilotSettingsToBackend = useStudioStore((s) => s.saveCopilotSettingsToBackend);
   const backendConnected = useStudioStore((s) => s.backendConnected);
@@ -128,7 +130,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
     setTestResult(null);
     try {
       if (backendConnected) {
-        await updateCopilotConfigApi(copilotSettings);
+        await updateCopilotConfigApi(
+          copilotSettings,
+          copilotRuntimeApiKey.trim() || undefined,
+        );
         const data = await testCopilotConnectionApi();
         setTestResult({
           ok: Boolean(data.ok),
@@ -248,7 +253,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                   </label>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 items-center">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[#8E96AA]">
+                      API Key (Direct — Memory Only, Optional)
+                    </span>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      data-testid="copilot-api-key-input"
+                      value={copilotRuntimeApiKey}
+                      onChange={(e) => setCopilotRuntimeApiKey(e.target.value)}
+                      placeholder="Paste Gemini / OpenAI / Claude key (never saved to disk)"
+                      className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                    />
+                  </label>
                   <label className="space-y-1">
                     <span className="text-[11px] text-[#8E96AA]">API Key Env Var (Optional)</span>
                     <input
@@ -259,18 +278,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                       className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
                     />
                   </label>
-                  <label className="flex items-center justify-between rounded border border-[#2A2F3D] bg-[#171A21] px-3 py-2 text-xs text-[#D5D9E4] cursor-pointer mt-4">
-                    <span>Allow Audio Excerpt (Gemini)</span>
-                    <input
-                      type="checkbox"
-                      checked={copilotSettings.allowAudioExcerpts}
-                      onChange={(e) =>
-                        updateCopilotSettings({ allowAudioExcerpts: e.target.checked })
-                      }
-                      className="accent-[#E5A93C]"
-                    />
-                  </label>
                 </div>
+
+                <label className="flex items-center justify-between rounded border border-[#2A2F3D] bg-[#171A21] px-3 py-2 text-xs text-[#D5D9E4] cursor-pointer">
+                  <span>Allow Audio Excerpt (Multimodal Gemini)</span>
+                  <input
+                    type="checkbox"
+                    checked={copilotSettings.allowAudioExcerpts}
+                    onChange={(e) =>
+                      updateCopilotSettings({ allowAudioExcerpts: e.target.checked })
+                    }
+                    className="accent-[#E5A93C]"
+                  />
+                </label>
 
                 <div className="flex items-center justify-between pt-1">
                   <button
@@ -357,7 +377,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
             type="button"
             data-testid="settings-save-btn"
             onClick={async () => {
-              await saveCopilotSettingsToBackend();
+              await saveCopilotSettingsToBackend(copilotRuntimeApiKey);
               onClose();
             }}
             className="rounded-md bg-[#E5A93C] px-4 py-1.5 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] cursor-pointer"

@@ -234,4 +234,116 @@ describe('Reversible Studio Command Stack & Fit-to-Pages Solver', () => {
       mode: 'minor',
     });
   });
+
+  it('supports reversible mid-song Key Signature (Bar 2 -> G Major) and custom Time Signature (Bar 3 -> 7/8) changes', () => {
+    useStudioStore.getState().replaceActiveProject(getBundledNocturneBundle());
+    const bar1Before = JSON.stringify(useStudioStore.getState().activeProject.score.measures[0]);
+    const bar2Before = JSON.stringify(useStudioStore.getState().activeProject.score.measures[1]);
+
+    // Mid-song Key Change at Bar 2 -> G Major (leaves Bar 1 untouched)
+    useStudioStore.getState().setMeasureKeySignature(2, { fifths: 1, mode: 'major' });
+    const afterKey = useStudioStore.getState().activeProject;
+    expect(JSON.stringify(afterKey.score.measures[0])).toBe(bar1Before);
+    expect(afterKey.score.measures[1].keySignature).toEqual({ fifths: 1, mode: 'major' });
+    expect(afterKey.musicality?.keySignatures).toContainEqual({
+      measureNumber: 2,
+      fifths: 1,
+      mode: 'major',
+    });
+    // Every note in Bar 2 has sharp-family spelling (no flats) while keeping exact MIDI pitches
+    for (const n of afterKey.score.measures[1].notes) {
+      expect(n.pitch.alter).toBeGreaterThanOrEqual(0);
+    }
+
+    // Undo restores Bar 2 byte-for-byte
+    useStudioStore.getState().undo();
+    expect(JSON.stringify(useStudioStore.getState().activeProject.score.measures[1])).toBe(
+      bar2Before,
+    );
+
+    // Mid-song custom odd Time Signature at Bar 3 -> 7/8 (3360 ticks)
+    const bar2TicksBefore = useStudioStore.getState().activeProject.score.measures[1].durationTicks;
+    useStudioStore.getState().setMeasureTimeSignature(3, { numerator: 7, denominator: 8 });
+    const afterMeter = useStudioStore.getState().activeProject;
+    expect(afterMeter.score.measures[1].durationTicks).toBe(bar2TicksBefore);
+    expect(afterMeter.score.measures[2].timeSignature).toEqual({ numerator: 7, denominator: 8 });
+    expect(afterMeter.score.measures[2].durationTicks).toBe(3360);
+    for (const n of afterMeter.score.measures[2].notes) {
+      expect(n.onsetTick + n.durationTicks).toBeLessThanOrEqual(3360);
+    }
+    expect(afterMeter.musicality?.timeSignatures).toContainEqual({
+      measureNumber: 3,
+      numerator: 7,
+      denominator: 8,
+    });
+
+    // Clear mid-song meter change at Bar 3 -> reverts Bar 3 back to Bar 1's 4/4 (3840 ticks)
+    useStudioStore.getState().setMeasureTimeSignature(3, null);
+    expect(useStudioStore.getState().activeProject.score.measures[2].timeSignature).toBeNull();
+    expect(useStudioStore.getState().activeProject.score.measures[2].durationTicks).toBe(3840);
+
+    // Undo restores 7/8 at Bar 3
+    useStudioStore.getState().undo();
+    expect(useStudioStore.getState().activeProject.score.measures[2].timeSignature).toEqual({
+      numerator: 7,
+      denominator: 8,
+    });
+  });
+
+  it('supports reversible SetTempo for score-only (rescaling TempoMap) and recorded-audio projects (preserving real audio anchorMs)', () => {
+    // 1. Score-only project (no Layer 0 audio takes) rescales TempoMap anchors proportionally
+    const scoreOnly = getBundledNocturneBundle();
+    scoreOnly.audioMeta.takes = [];
+    useStudioStore.getState().replaceActiveProject(scoreOnly);
+    const initialBpm = useStudioStore.getState().activeProject.musicality!.tempoMap.nominalBpm;
+    const anchor1Before = useStudioStore.getState().activeProject.musicality!.tempoMap.anchors[1].audioMs;
+    const anchor0 = useStudioStore.getState().activeProject.musicality!.tempoMap.anchors[0].audioMs;
+
+    useStudioStore.getState().setTempo({ scope: 'piece', bpm: 136, text: 'Allegro' });
+    const afterWhole = useStudioStore.getState().activeProject;
+    expect(afterWhole.musicality?.tempoMap.nominalBpm).toBe(136);
+    expect(afterWhole.score.metadata.tempoText).toBe('Allegro (♩ = 136)');
+    expect(afterWhole.score.measures[0].directions.find((d) => d.kind === 'tempo')?.bpm).toBe(136);
+    const expectedAnchor1 = anchor0 + (anchor1Before - anchor0) * (initialBpm / 136);
+    expect(afterWhole.musicality!.tempoMap.anchors[1].audioMs).toBeCloseTo(expectedAnchor1, 0);
+
+    // Undo restores original BPM & TempoMap anchors
+    useStudioStore.getState().undo();
+    expect(useStudioStore.getState().activeProject.musicality?.tempoMap.nominalBpm).toBe(initialBpm);
+    expect(useStudioStore.getState().activeProject.musicality!.tempoMap.anchors[1].audioMs).toBeCloseTo(
+      anchor1Before,
+      1,
+    );
+
+    // 2. Recorded-audio project keeps BeatAnchor.audioMs locked to real recording timestamps
+    useStudioStore.getState().replaceActiveProject(getBundledNocturneBundle());
+    const recAnchor1Before = useStudioStore.getState().activeProject.musicality!.tempoMap.anchors[1].audioMs;
+    useStudioStore.getState().setTempo({ scope: 'piece', bpm: 120, text: 'Moderato' });
+    expect(useStudioStore.getState().activeProject.musicality?.tempoMap.nominalBpm).toBe(120);
+    expect(useStudioStore.getState().activeProject.musicality!.tempoMap.anchors[1].audioMs).toBe(
+      recAnchor1Before,
+    );
+
+    // 3. Mid-song tempo marking at Bar 4 -> Presto (184 BPM)
+    useStudioStore.getState().setTempo({ scope: 'bar', measureNumber: 4, bpm: 184, text: 'Presto' });
+    const m4Dir = useStudioStore
+      .getState()
+      .activeProject.score.measures[3].directions.find((d) => d.kind === 'tempo');
+    expect(m4Dir?.bpm).toBe(184);
+    expect(m4Dir?.text).toBe('Presto (♩ = 184)');
+
+    // Clear & Undo cleanly
+    useStudioStore.getState().clearMeasureTempo(4);
+    expect(
+      useStudioStore
+        .getState()
+        .activeProject.score.measures[3].directions.find((d) => d.kind === 'tempo'),
+    ).toBeUndefined();
+    useStudioStore.getState().undo();
+    expect(
+      useStudioStore
+        .getState()
+        .activeProject.score.measures[3].directions.find((d) => d.kind === 'tempo')?.bpm,
+    ).toBe(184);
+  });
 });

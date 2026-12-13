@@ -1,5 +1,6 @@
 import type {
   BeatAnchor,
+  KeySignature,
   MusicalityParams,
   NotatedDuration,
   PitchAlter,
@@ -9,8 +10,17 @@ import type {
   ScoreNote,
   SpelledPitch,
   StaffNumber,
+  TimeSignature,
 } from '@rubato/schema';
-import { spelledPitchToMidi } from './linkageIndex';
+import { formatKeySignature, spelledPitchToMidi } from './linkageIndex';
+import {
+  adjustMeasureNotesAndRestsForDuration,
+  clampBpm,
+  computeMeasureDurationTicks,
+  getActiveKeySignatureAtMeasure,
+  getActiveTimeSignatureAtMeasure,
+  respellPitchForKeySignature,
+} from './musicalityPresets';
 
 export interface StudioCommand {
   id: string;
@@ -27,6 +37,9 @@ export interface StudioCommand {
     | 'toggle_measure_break'
     | 'edit_beat_anchor'
     | 'update_musicality_params'
+    | 'set_measure_key_signature'
+    | 'set_measure_time_signature'
+    | 'set_tempo'
     | 'apply_copilot_patch';
   description: string;
   timestampIso: string;
@@ -487,6 +500,262 @@ export function createUpdateMusicalityParamsCommand(
     },
     invert(b) {
       if (b.musicality) b.musicality.params = structuredClone(before);
+    },
+  };
+}
+
+export function createSetMeasureKeySignatureCommand(
+  bundle: ProjectBundle,
+  measureNumber: number,
+  keySignature: KeySignature | null,
+): StudioCommand | null {
+  const targetIdx = bundle.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+  if (targetIdx < 0) return null;
+  if (measureNumber === 1 && keySignature === null) return null;
+
+  const beforeScore = structuredClone(bundle.score);
+  const beforeMusicality = structuredClone(bundle.musicality);
+  const label = keySignature
+    ? `Set key signature at bar ${measureNumber} to ${formatKeySignature(keySignature.fifths, keySignature.mode)}`
+    : `Clear key signature change at bar ${measureNumber}`;
+
+  return {
+    id: makeId('cmd'),
+    type: 'set_measure_key_signature',
+    description: label,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      const idx = b.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+      if (idx < 0) return;
+      b.score.measures[idx].keySignature = keySignature ? { ...keySignature } : null;
+
+      // Losslessly re-spell notes from measureNumber forward until the next explicit key change
+      const effectiveKey = getActiveKeySignatureAtMeasure(b.score.measures, measureNumber);
+      for (let i = idx; i < b.score.measures.length; i++) {
+        if (i > idx && b.score.measures[i].keySignature != null) break;
+        for (const n of b.score.measures[i].notes) {
+          n.pitch = respellPitchForKeySignature(n.pitch, effectiveKey.fifths);
+        }
+      }
+
+      // Keep Layer 2 musicality.keySignatures synchronized
+      if (b.musicality) {
+        b.musicality.keySignatures = b.score.measures
+          .filter((m) => m.keySignature != null)
+          .map((m) => ({
+            measureNumber: m.measureNumber,
+            fifths: m.keySignature!.fifths,
+            mode: m.keySignature!.mode,
+          }));
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+      b.musicality = structuredClone(beforeMusicality);
+    },
+  };
+}
+
+export function createSetMeasureTimeSignatureCommand(
+  bundle: ProjectBundle,
+  measureNumber: number,
+  timeSignature: TimeSignature | null,
+): StudioCommand | null {
+  const targetIdx = bundle.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+  if (targetIdx < 0) return null;
+  if (measureNumber === 1 && timeSignature === null) return null;
+
+  const beforeScore = structuredClone(bundle.score);
+  const beforeMusicality = structuredClone(bundle.musicality);
+  const label = timeSignature
+    ? `Set time signature at bar ${measureNumber} to ${timeSignature.numerator}/${timeSignature.denominator}`
+    : `Clear time signature change at bar ${measureNumber}`;
+
+  return {
+    id: makeId('cmd'),
+    type: 'set_measure_time_signature',
+    description: label,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      const idx = b.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+      if (idx < 0) return;
+      b.score.measures[idx].timeSignature = timeSignature ? { ...timeSignature } : null;
+
+      // Update durationTicks and maintain valid notes/rests until next explicit meter change
+      const effectiveTs = getActiveTimeSignatureAtMeasure(b.score.measures, measureNumber);
+      const targetTicks = computeMeasureDurationTicks(effectiveTs, b.score.ppq);
+      for (let i = idx; i < b.score.measures.length; i++) {
+        if (i > idx && b.score.measures[i].timeSignature != null) break;
+        adjustMeasureNotesAndRestsForDuration(b.score.measures[i], targetTicks);
+      }
+
+      // Keep Layer 2 musicality.timeSignatures synchronized
+      if (b.musicality) {
+        b.musicality.timeSignatures = b.score.measures
+          .filter((m) => m.timeSignature != null)
+          .map((m) => ({
+            measureNumber: m.measureNumber,
+            numerator: m.timeSignature!.numerator,
+            denominator: m.timeSignature!.denominator,
+          }));
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+      b.musicality = structuredClone(beforeMusicality);
+    },
+  };
+}
+
+export interface SetTempoCommandOptions {
+  scope: 'piece' | 'bar';
+  measureNumber?: number;
+  bpm: number;
+  text?: string;
+  tempoScaleMultiplier?: 0.5 | 1 | 2;
+}
+
+export function createSetTempoCommand(
+  bundle: ProjectBundle,
+  options: SetTempoCommandOptions,
+): StudioCommand | null {
+  const safeBpm = clampBpm(options.bpm);
+  const targetBar = Math.max(
+    1,
+    Math.min(bundle.score.measures.length, Math.round(options.measureNumber ?? 1)),
+  );
+  if (bundle.score.measures.length === 0) return null;
+
+  const trimmedText = (options.text ?? '').trim();
+  const formattedText = trimmedText
+    ? trimmedText.includes('♩') || /\b\d{2,3}\b/.test(trimmedText)
+      ? trimmedText
+      : `${trimmedText} (♩ = ${safeBpm})`
+    : `♩ = ${safeBpm}`;
+
+  const beforeScore = structuredClone(bundle.score);
+  const beforeMusicality = structuredClone(bundle.musicality);
+  const desc =
+    options.scope === 'piece'
+      ? `Set tempo to ${formattedText}`
+      : `Set tempo at bar ${targetBar} to ${formattedText}`;
+
+  return {
+    id: makeId('cmd'),
+    type: 'set_tempo',
+    description: desc,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      if (options.scope === 'piece') {
+        if (b.musicality) {
+          const prevBpm = clampBpm(b.musicality.tempoMap.nominalBpm || 68);
+          const ratio = prevBpm / safeBpm;
+          b.musicality.tempoMap.nominalBpm = safeBpm;
+          // Only rescale BeatAnchor.audioMs on score-only projects without a recorded Layer 0 audio take;
+          // for real audio recordings, keep beat anchors locked to actual recording timestamps!
+          const hasRecordedAudio = b.audioMeta.takes.some(
+            (t) => Boolean(t.filePath) && t.durationMs > 0,
+          );
+          if (
+            !hasRecordedAudio &&
+            b.musicality.tempoMap.anchors.length > 1 &&
+            Math.abs(ratio - 1) > 1e-4
+          ) {
+            const t0 = b.musicality.tempoMap.anchors[0].audioMs;
+            for (let i = 1; i < b.musicality.tempoMap.anchors.length; i++) {
+              const a = b.musicality.tempoMap.anchors[i];
+              a.audioMs = Math.round((t0 + (a.audioMs - t0) * ratio) * 10) / 10;
+            }
+          }
+          if (options.tempoScaleMultiplier !== undefined) {
+            b.musicality.params.tempoScaleMultiplier = options.tempoScaleMultiplier;
+          }
+        }
+        b.score.metadata.tempoText = formattedText;
+        const m1 = b.score.measures[0];
+        if (m1) {
+          const existingIdx = m1.directions.findIndex((d) => d.kind === 'tempo');
+          const nextDir = {
+            id: existingIdx >= 0 ? m1.directions[existingIdx].id : 'dir_tempo_01',
+            onsetTick: 0,
+            text: formattedText,
+            kind: 'tempo' as const,
+            bpm: safeBpm,
+            staff: 1 as const,
+            placement: 'above' as const,
+          };
+          if (existingIdx >= 0) m1.directions[existingIdx] = nextDir;
+          else m1.directions.unshift(nextDir);
+        }
+      } else {
+        const m = b.score.measures.find((mm) => mm.measureNumber === targetBar);
+        if (!m) return;
+        const existingIdx = m.directions.findIndex((d) => d.kind === 'tempo');
+        const nextDir = {
+          id: existingIdx >= 0 ? m.directions[existingIdx].id : `dir_tempo_bar_${targetBar}`,
+          onsetTick: 0,
+          text: formattedText,
+          kind: 'tempo' as const,
+          bpm: safeBpm,
+          staff: 1 as const,
+          placement: 'above' as const,
+        };
+        if (existingIdx >= 0) m.directions[existingIdx] = nextDir;
+        else m.directions.unshift(nextDir);
+
+        if (b.musicality) {
+          b.musicality.tempoTexts = b.musicality.tempoTexts.filter(
+            (t) => !(t.measureNumber === targetBar && t.kind === 'tempo'),
+          );
+          b.musicality.tempoTexts.push({
+            id: nextDir.id,
+            measureNumber: targetBar,
+            beat: 1,
+            text: formattedText,
+            bpm: safeBpm,
+            kind: 'tempo',
+          });
+          b.musicality.tempoTexts.sort((a, c) => a.measureNumber - c.measureNumber);
+        }
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+      b.musicality = structuredClone(beforeMusicality);
+    },
+  };
+}
+
+export function createClearMeasureTempoCommand(
+  bundle: ProjectBundle,
+  measureNumber: number,
+): StudioCommand | null {
+  if (measureNumber <= 1) return null;
+  const m = bundle.score.measures.find((mm) => mm.measureNumber === measureNumber);
+  if (!m || !m.directions.some((d) => d.kind === 'tempo')) return null;
+
+  const beforeScore = structuredClone(bundle.score);
+  const beforeMusicality = structuredClone(bundle.musicality);
+
+  return {
+    id: makeId('cmd'),
+    type: 'set_tempo',
+    description: `Remove tempo change at bar ${measureNumber}`,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      const target = b.score.measures.find((mm) => mm.measureNumber === measureNumber);
+      if (target) {
+        target.directions = target.directions.filter((d) => d.kind !== 'tempo');
+      }
+      if (b.musicality) {
+        b.musicality.tempoTexts = b.musicality.tempoTexts.filter(
+          (t) => !(t.measureNumber === measureNumber && t.kind === 'tempo'),
+        );
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+      b.musicality = structuredClone(beforeMusicality);
     },
   };
 }

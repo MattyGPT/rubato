@@ -146,6 +146,31 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     await waitForHttpOk(`http://127.0.0.1:${uiPort}/`);
   });
 
+  test.afterEach(async ({ page }, testInfo) => {
+    if (testInfo.status !== 'passed') {
+      const hudLoc = page.getByTestId('live-hud-status');
+      const hudText = (await hudLoc.count()) > 0 ? await hudLoc.innerText() : '<none>';
+      const errLoc = page.getByTestId('studio-error-banner');
+      const errBanner = (await errLoc.count()) > 0 ? await errLoc.innerText() : '<none>';
+      const devLoc = page.getByTestId('mic-device-select');
+      const devVal = (await devLoc.count()) > 0 ? await devLoc.inputValue() : '<none>';
+      let recStatus = '<fetch-err>';
+      try {
+        const r = await fetch(`http://127.0.0.1:${apiPort}/api/audio/recorder/status`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        recStatus = await r.text();
+      } catch {
+        // ignore
+      }
+      console.error(
+        `[E2E Failure Diagnostics] hud="${hudText}" devVal="${devVal}" errBanner="${errBanner}"\n` +
+          `[Recorder Status]: ${recStatus}\n` +
+          `[Backend Logs tail]:\n${backendLogs.slice(-30).join('')}`,
+      );
+    }
+  });
+
   test.afterAll(async () => {
     await stopChild(viteProc);
     await stopChild(backendProc);
@@ -188,13 +213,14 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     const providerSelectText = await page.getByTestId('studio-amt-select').innerText();
     expect(providerSelectText).toContain('Transkun V2');
 
-    // 2. Select Virtual Test Piano device so live monitor streams deterministic ~30fps piano telemetry
+    // 2. Wait for backend audio device enumeration, then select Virtual Test Piano for deterministic ~30fps telemetry
     const deviceSelect = page.getByTestId('mic-device-select');
+    await expect(deviceSelect).toHaveAttribute('data-devices-loaded', 'true', {
+      timeout: 10_000,
+    });
     const virtualValue = await deviceSelect.evaluate((el) => {
       const sel = el as HTMLSelectElement;
-      const opt = Array.from(sel.options).find(
-        (o) => Number(o.value) < 0 || o.text.toLowerCase().includes('virtual'),
-      );
+      const opt = Array.from(sel.options).find((o) => o.text.toLowerCase().includes('virtual'));
       return opt?.value ?? null;
     });
     expect(virtualValue).not.toBeNull();
@@ -220,6 +246,21 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     if (studioShot) {
       await page.screenshot({ path: studioShot, fullPage: false });
     }
+
+    // 2b. Verify Pianist Countdown button (Off -> 3s -> Start -> Cancel -> Off)
+    const countdownBtn = page.getByTestId('studio-countdown-btn');
+    await expect(countdownBtn).toContainText('Countdown: Off');
+    await countdownBtn.click();
+    await expect(countdownBtn).toContainText('Countdown: 3s');
+    await page.getByTestId('studio-record-button').click();
+    await expect(page.getByTestId('visual-countdown-banner')).toBeVisible();
+    await page.getByTestId('studio-countdown-cancel-btn').click();
+    await expect(page.getByTestId('visual-countdown-banner')).toBeHidden();
+    // Cycle back to Off for immediate live recording capture below
+    await countdownBtn.click(); // 5s
+    await countdownBtn.click(); // 10s
+    await countdownBtn.click(); // Off
+    await expect(countdownBtn).toContainText('Countdown: Off');
 
     // 3. Record live simulated piano for ~1.5s -> Stop -> Auto-Transcribe & Engrave (real Transkun V2!)
     await expect(page.getByTestId('auto-transcribe-toggle')).toBeChecked();
@@ -355,6 +396,8 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     expect(toolbarText).toMatch(/A4 43[0-4]\.\d Hz/);
 
     // 1b. Change Key Signature (G Major) & Time Signature (3/4 preset + custom odd 11/16) right from Canvas Toolbar
+    await page.getByTestId('toolbar-key-btn').click();
+    await expect(page.getByTestId('toolbar-key-popover')).toBeVisible();
     await page.getByTestId('toolbar-key-select').selectOption('1:major');
     await expect(page.getByTestId('export-toast')).toContainText('Key signature: G Major', {
       timeout: 15_000,
@@ -388,6 +431,62 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     await expect
       .poll(async () => await page1.locator('g.note[id]').count(), { timeout: 10_000 })
       .toBeGreaterThan(0);
+
+    // 1c. Mid-song Key Change (Bar 2 -> D Major) & Custom Odd Meter Change (Bar 2 -> 7/8) via Canvas Toolbar "From Bar" scope
+    await page.getByTestId('toolbar-key-btn').click();
+    await page.getByTestId('toolbar-key-scope-bar').click();
+    await page.getByTestId('toolbar-key-bar-input').fill('2');
+    await page.getByTestId('toolbar-key-select').selectOption('2:major');
+    await expect(page.getByTestId('export-toast')).toContainText('Key change at Bar 2: D Major', {
+      timeout: 10_000,
+    });
+
+    await page.getByTestId('toolbar-meter-select').click();
+    await page.getByTestId('toolbar-meter-scope-bar').click();
+    await page.getByTestId('toolbar-meter-bar-input').fill('2');
+    await page.getByTestId('toolbar-meter-num-input').fill('7');
+    await page.getByTestId('toolbar-meter-den-select').selectOption('8');
+    await page.getByTestId('toolbar-meter-apply-btn').click();
+    await expect(page.getByTestId('export-toast')).toContainText('Time signature at Bar 2: 7/8', {
+      timeout: 10_000,
+    });
+    // Mid-song changes render additional keySig & meterSig elements in Verovio SVG
+    await expect
+      .poll(async () => await page1.locator('g.meterSig').count(), { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(4);
+
+    // 1c-ii. Verify interactive Tempo Popover (BPM update -> toolbar pill -> Undo restores cleanly)
+    const tempoBtn = page.getByTestId('toolbar-tempo-select');
+    const tempoBeforeText = await tempoBtn.innerText();
+    await tempoBtn.click();
+    await expect(page.getByTestId('toolbar-tempo-popover')).toBeVisible();
+    await page.getByTestId('toolbar-tempo-bpm-input').fill('116');
+    await page.getByTestId('toolbar-tempo-marking-allegro').click();
+    await page.getByTestId('toolbar-tempo-bpm-input').fill('116');
+    await page.getByTestId('toolbar-tempo-apply-btn').click();
+    await expect(tempoBtn).toContainText('♩ = 116');
+    await page.getByTestId('undo-btn').click();
+    await expect(tempoBtn).toHaveText(tempoBeforeText);
+
+    // 1d. Verify Synth Volume boost slider & Copilot Settings direct API key field (PUT /api/copilot/config)
+    await expect(page.getByTestId('synth-volume-slider')).toBeVisible();
+    await page.getByTestId('inspector-tab-copilot').click();
+    await expect(page.getByTestId('copilot-configure-btn')).toContainText(
+      'Configure & Enable AI Refinement',
+    );
+    await page.getByTestId('copilot-configure-btn').click();
+    await expect(page.getByTestId('settings-modal')).toBeVisible();
+    await page.getByTestId('copilot-preset-gemini').click();
+    await expect(page.getByTestId('copilot-api-key-input')).toBeVisible();
+    await page.getByTestId('copilot-api-key-input').fill('test-memory-only-key-123');
+    await page.getByTestId('settings-save-btn').click();
+    await expect(page.getByTestId('export-toast')).toContainText('Studio settings saved', {
+      timeout: 10_000,
+    });
+    // Reset copilot back to disabled so we leave clean offline state
+    await page.getByTestId('copilot-configure-btn').click();
+    await page.getByTestId('copilot-preset-disabled').click();
+    await page.getByTestId('settings-save-btn').click();
 
     const liveScreenshotPath = process.env.RUBATO_LIVE_SCREENSHOT_PATH;
     if (liveScreenshotPath) {

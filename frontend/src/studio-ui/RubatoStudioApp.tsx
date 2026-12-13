@@ -46,6 +46,7 @@ export const RubatoStudioApp: React.FC = () => {
   const currentTimeMs = useStudioStore((s) => s.currentTimeMs);
   const playbackRate = useStudioStore((s) => s.playbackRate);
   const abBlend = useStudioStore((s) => s.abBlend);
+  const synthVolume = useStudioStore((s) => s.synthVolume);
   const loopEnabled = useStudioStore((s) => s.loopEnabled);
   const loopStartMs = useStudioStore((s) => s.loopStartMs);
   const loopEndMs = useStudioStore((s) => s.loopEndMs);
@@ -169,6 +170,7 @@ export const RubatoStudioApp: React.FC = () => {
     if (!engine || engine.isDisposed()) return;
     engine.setPlaybackRate(playbackRate);
     engine.setAbBlend(abBlend);
+    engine.setSynthGain(synthVolume);
     engine.setLoop(loopEnabled, loopStartMs, loopEndMs);
     engine.setRhSolo(rhSolo);
     engine.setRhMuted(rhMute);
@@ -178,6 +180,7 @@ export const RubatoStudioApp: React.FC = () => {
   }, [
     playbackRate,
     abBlend,
+    synthVolume,
     loopEnabled,
     loopStartMs,
     loopEndMs,
@@ -243,6 +246,20 @@ export const RubatoStudioApp: React.FC = () => {
     () => new Set(selectedDetail?.tiedPartnerNoteIds ?? []),
     [selectedDetail],
   );
+
+  // Real-time sounding ScoreNote IDs at the current playhead millisecond for glowing sheet-music highlight
+  const activeScoreNoteIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!isPlaying) return ids;
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return ids;
+    for (const active of engine.getActiveNotes(currentTimeMs)) {
+      for (const sid of active.scoreNoteIds) {
+        ids.add(sid);
+      }
+    }
+    return ids;
+  }, [isPlaying, currentTimeMs]);
 
   const handleAuditionPitch = useCallback((midi: number, hand: 'RH' | 'LH') => {
     engineRef.current?.auditionNote(midi, 82, 0.38, hand);
@@ -551,6 +568,11 @@ export const RubatoStudioApp: React.FC = () => {
                 verovioVersion={verovio.verovioVersion}
                 isRendering={verovio.isRendering}
                 uncertainCount={linkageIndex.uncertainNoteIds.length}
+                focusedMeasureNumber={
+                  selectedDetail?.measure.measureNumber ??
+                  playheadMeasureBeat.measureNumber ??
+                  1
+                }
               />
 
               {/* Tri-Linked Waveform & Beat-Warp Strip (Score & Edit Mode) */}
@@ -564,6 +586,7 @@ export const RubatoStudioApp: React.FC = () => {
                     performance={activeProject.performance}
                     tempoMap={activeProject.musicality?.tempoMap}
                     durationMs={totalDurationMs}
+                    audioDurationMs={activeTake?.durationMs}
                     currentTimeMs={currentTimeMs}
                     getPlayheadMs={() => engineRef.current?.getCurrentTimeMs() ?? currentTimeMs}
                     isPlaying={isPlaying}
@@ -608,12 +631,16 @@ export const RubatoStudioApp: React.FC = () => {
                         }
                       : null
                   }
+                  currentTimeMs={mode === 'score' ? currentTimeMs : undefined}
+                  activeScoreNoteIds={mode === 'score' ? activeScoreNoteIds : undefined}
+                  timeMap={timeMap}
                   isPlaying={isPlaying}
                   noteLookup={linkageIndex.noteById}
                   perfNoteLookup={linkageIndex.perfById}
                   linkedPartnerNoteIds={linkedPartnerNoteIds}
                   onSelectNote={handleSelectScoreNote}
                   onHoverNote={setHoveredNoteId}
+                  onSeekMs={handleSeekMs}
                   onCommitNotePitch={setNotePitchMidi}
                   onAuditionPitch={handleAuditionPitch}
                   onUpdateMetadata={updateMetadata}

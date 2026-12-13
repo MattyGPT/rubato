@@ -4,6 +4,7 @@ import type {
   PedalControlEvent,
   ProjectBundle,
   ScoreDocument,
+  ScoreNote,
 } from '@rubato/schema';
 import { PianoSynth } from './PianoSynth';
 import {
@@ -90,6 +91,7 @@ export class PlaybackEngine {
   private durationMs = 0;
   private playbackRate = 1.0;
   private abBlend = 1.0; // Default 100% synth until original audio is loaded
+  private synthMasterGain = 1.0;
   private loopEnabled = false;
   private loopStartMs = 0;
   private loopEndMs = 0;
@@ -210,37 +212,56 @@ export class PlaybackEngine {
           : DEFAULT_A4_HZ;
     this.applyTuning();
 
-    // Build bidirectional score-note linkage map by perfNoteId
-    const scoreNotesByPerfId = new Map<string, string[]>();
+    // Build bidirectional score-note linkage map by perfNoteId so playback reflects user edits
+    // (edited pitch, moved RH/LH staff, and deleted score notes) while preserving exact Layer 1 audio ms!
+    const scoreNotesByPerfId = new Map<string, ScoreNote[]>();
+    let totalScoreNotes = 0;
     for (const measure of bundle.score.measures) {
       for (const note of measure.notes) {
+        totalScoreNotes++;
         for (const pid of note.sourcePerfNoteIds) {
           let list = scoreNotesByPerfId.get(pid);
           if (!list) {
             list = [];
             scoreNotesByPerfId.set(pid, list);
           }
-          list.push(note.noteId);
+          list.push(note);
         }
       }
     }
 
     const events: ScheduledPlaybackNote[] = [];
     const assignments = bundle.musicality?.noteAssignments ?? {};
+    const hasLinkedScore = totalScoreNotes > 0 && scoreNotesByPerfId.size > 0;
 
     if (bundle.performance && bundle.performance.notes.length > 0) {
       for (const pn of bundle.performance.notes) {
         const assignment = assignments[pn.perfNoteId];
-        const linkedScoreIds = scoreNotesByPerfId.get(pn.perfNoteId) ?? [];
-        const hand: Hand = assignment?.hand ?? (pn.pitchMidi >= 60 ? 'RH' : 'LH');
+        const linkedScoreNotes = scoreNotesByPerfId.get(pn.perfNoteId) ?? [];
+
+        // If this Layer 1 note was quantized into the score and later deleted by the user, skip it
+        if (hasLinkedScore && assignment && linkedScoreNotes.length === 0) {
+          continue;
+        }
+
+        const primaryScoreNote = linkedScoreNotes[0];
+        const pitchMidi = primaryScoreNote
+          ? spelledPitchToMidi(primaryScoreNote.pitch)
+          : pn.pitchMidi;
+        const hand: Hand = primaryScoreNote
+          ? primaryScoreNote.staff === 1
+            ? 'RH'
+            : 'LH'
+          : (assignment?.hand ?? (pitchMidi >= 60 ? 'RH' : 'LH'));
+
         events.push({
           id: pn.perfNoteId,
           perfNoteId: pn.perfNoteId,
-          scoreNoteIds: linkedScoreIds,
+          scoreNoteIds: linkedScoreNotes.map((n) => n.noteId),
           onsetMs: pn.onsetMs,
           offsetMs: Math.max(pn.onsetMs + 30, pn.offsetMs),
           effectiveOffsetMs: Math.max(pn.offsetMs, pn.effectiveOffsetMs),
-          pitchMidi: pn.pitchMidi,
+          pitchMidi,
           velocity: pn.velocity,
           hand,
         });
@@ -574,6 +595,21 @@ export class PlaybackEngine {
     const next = this.abBlend < 0.5 ? 1.0 : 0.0;
     this.setAbBlend(next);
     return next;
+  }
+
+  /**
+   * Adjust Grand Piano Synth volume boost (0.0 .. 2.5; 1.0 = 100%, 2.0 = 200%).
+   */
+  public setSynthGain(gain: number): void {
+    const clamped = Number.isFinite(gain) ? Math.max(0, Math.min(2.5, gain)) : 1.0;
+    if (Math.abs(clamped - this.synthMasterGain) < 1e-6) return;
+    this.synthMasterGain = clamped;
+    this.synth.setMasterGain(clamped);
+    this.emitState();
+  }
+
+  public getSynthGain(): number {
+    return this.synthMasterGain;
   }
 
   public setLoop(enabled: boolean, startMs?: number, endMs?: number): void {

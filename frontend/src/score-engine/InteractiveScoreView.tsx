@@ -1,7 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PerformanceNote, ScoreDocument, ScoreMetadata, ScoreNote } from '@rubato/schema';
+import type { TimeMap } from '@/audio-player/timeMap';
 import { midiToSpelledPitch } from '@/store/commands';
 import { formatSpelledPitch, spelledPitchToMidi } from '@/store/linkageIndex';
+import {
+  buildMeasurePlayheadAnchors,
+  buildMeasureTimeSpans,
+  findActiveMeasureForTimeMs,
+  interpolateMeasurePlayheadX,
+  resolveNoteOnsetMs,
+  type MeasurePlayheadAnchor,
+} from './playheadSync';
 import { PAPER_SURFACES, type PaperSurfaceTheme } from './presets';
 
 export interface NoteHitBox {
@@ -53,12 +62,16 @@ export interface InteractiveScoreViewProps {
   selectedNoteId: string | null;
   hoveredNoteId: string | null;
   playheadPos?: PlayheadMeasurePos | null;
+  currentTimeMs?: number;
+  activeScoreNoteIds?: Set<string>;
+  timeMap?: TimeMap;
   isPlaying?: boolean;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
   onSelectNote: (noteId: string | null) => void;
   onHoverNote: (noteId: string | null) => void;
+  onSeekMs?: (audioMs: number) => void;
   onCommitNotePitch?: (noteId: string, newMidi: number) => void;
   onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
   onUpdateMetadata?: (patch: Partial<ScoreMetadata>) => void;
@@ -77,12 +90,16 @@ interface SingleScorePageProps {
   selectedNoteId: string | null;
   hoveredNoteId: string | null;
   playheadPos?: PlayheadMeasurePos | null;
+  currentTimeMs?: number;
+  activeScoreNoteIds?: Set<string>;
+  timeMap?: TimeMap;
   isPlaying: boolean;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
   onSelectNote: (noteId: string | null) => void;
   onHoverNote: (noteId: string | null) => void;
+  onSeekMs?: (audioMs: number) => void;
   onCommitNotePitch?: (noteId: string, newMidi: number) => void;
   onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
   onUpdateMetadata?: (patch: Partial<ScoreMetadata>) => void;
@@ -117,12 +134,16 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     selectedNoteId,
     hoveredNoteId,
     playheadPos,
+    currentTimeMs,
+    activeScoreNoteIds,
+    timeMap,
     isPlaying,
     noteLookup,
     perfNoteLookup,
     linkedPartnerNoteIds,
     onSelectNote,
     onHoverNote,
+    onSeekMs,
     onCommitNotePitch,
     onAuditionPitch,
     onUpdateMetadata,
@@ -166,11 +187,12 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         // Extract measure bounding boxes for 60fps playhead interpolation & pin badges
         const extractedMeasures: MeasureBox[] = [];
         const measureNodes = outerSvg.querySelectorAll<SVGGElement>('g.measure[id]');
-        let runningBeats = score.measures[0]?.timeSignature?.numerator ?? 4;
+        const ppq = score.ppq || 960;
         measureNodes.forEach((mEl) => {
           const mId = mEl.id;
           const mData = measureById.get(mId);
-          if (mData?.timeSignature) runningBeats = mData.timeSignature.numerator;
+          // Exact quarter-note beats from canonical durationTicks (fixes 6/8, 7/8, 11/16, etc.)
+          const beatsPerMeasure = (mData?.durationTicks || ppq * 4) / ppq;
           const mRect = mEl.getBoundingClientRect();
           if (mRect.width <= 0 || mRect.height <= 0) return;
           extractedMeasures.push({
@@ -180,7 +202,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
             y: (mRect.top - svgRect.top) * scaleY,
             w: mRect.width * scaleX,
             h: mRect.height * scaleY,
-            beatsPerMeasure: runningBeats,
+            beatsPerMeasure,
             userPinned: Boolean(mData?.userPinned),
             hasBreak: Boolean(mData?.systemBreakBefore || mData?.pageBreakBefore),
           });
@@ -349,17 +371,46 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       }
     }, [onHoverNote, dragState, onCommitNotePitch]);
 
+    // Precompute spatial-temporal measure boundaries before click/playhead handlers
+    const measureTimeSpans = useMemo(
+      () => (timeMap ? buildMeasureTimeSpans(score, timeMap) : null),
+      [score, timeMap],
+    );
+
     const handleClick = useCallback(
       (e: React.MouseEvent<HTMLDivElement>) => {
         if (dragState?.hasMoved) return;
         const id = resolveNoteIdFromTarget(e.target);
         if (id) {
           onSelectNote(id);
+          if (onSeekMs && timeMap) {
+            const note = noteLookup.get(id);
+            const hb = hitBoxMap.get(id);
+            if (note && hb) {
+              const span = measureTimeSpans?.get(hb.measureNumber);
+              const onsetMs = resolveNoteOnsetMs(
+                note,
+                span?.startTick ?? 0,
+                perfNoteLookup,
+                timeMap,
+              );
+              onSeekMs(onsetMs);
+            }
+          }
         } else if (!(e.target instanceof Element && e.target.closest('[data-inline-meta]'))) {
           onSelectNote(null);
         }
       },
-      [dragState, onSelectNote],
+      [
+        dragState,
+        onSelectNote,
+        onSeekMs,
+        timeMap,
+        measureTimeSpans,
+        noteLookup,
+        hitBoxMap,
+        perfNoteLookup,
+      ],
     );
 
     const startInlineEdit = (field: 'title' | 'subtitle' | 'composer') => {
@@ -388,17 +439,68 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     const hoveredBox =
       hoveredNoteId && hoveredNoteId !== selectedNoteId ? hitBoxMap.get(hoveredNoteId) : undefined;
 
-    // Compute 60fps playhead line coordinates if active playhead falls on a measure on this page
+    // Precompute spatial-temporal notehead anchors per measure so playhead crosses dead-center
+    // on each rendered notehead at its exact audio millisecond (unaffected by Clef/Key/TimeSig width)
+    const anchorsByMeasure = useMemo(() => {
+      const map = new Map<number, MeasurePlayheadAnchor[]>();
+      if (!timeMap || !measureTimeSpans) return map;
+      const byMeasure = new Map<number, NoteHitBox[]>();
+      for (const hb of hitBoxes) {
+        let arr = byMeasure.get(hb.measureNumber);
+        if (!arr) {
+          arr = [];
+          byMeasure.set(hb.measureNumber, arr);
+        }
+        arr.push(hb);
+      }
+      for (const mBox of measureBoxes) {
+        const mNotes = byMeasure.get(mBox.measureNumber) ?? [];
+        const span = measureTimeSpans.get(mBox.measureNumber);
+        map.set(
+          mBox.measureNumber,
+          buildMeasurePlayheadAnchors(mBox, mNotes, span, noteLookup, perfNoteLookup, timeMap),
+        );
+      }
+      return map;
+    }, [measureBoxes, hitBoxes, measureTimeSpans, noteLookup, perfNoteLookup, timeMap]);
+
+    // Compute 60fps audio-locked playhead line coordinates if active playhead falls on this page
     const playheadCoords = useMemo(() => {
+      if (!playheadPos && currentTimeMs === undefined) return null;
+      if (currentTimeMs !== undefined && measureTimeSpans) {
+        const mBox = findActiveMeasureForTimeMs(
+          currentTimeMs,
+          measureBoxes,
+          measureTimeSpans,
+          anchorsByMeasure,
+          playheadPos?.measureNumber,
+        );
+        if (!mBox) return null;
+        const anchors = anchorsByMeasure.get(mBox.measureNumber) ?? [];
+        const x = interpolateMeasurePlayheadX(
+          currentTimeMs,
+          mBox,
+          anchors,
+          playheadPos?.beat,
+        );
+        return { x, y1: mBox.y - 8, y2: mBox.y + mBox.h + 8 };
+      }
       if (!playheadPos) return null;
       const mBox = measureBoxes.find((m) => m.measureNumber === playheadPos.measureNumber);
       if (!mBox) return null;
-      const frac = Math.max(0, Math.min(1, (playheadPos.beat - 1) / Math.max(1, mBox.beatsPerMeasure)));
-      // Leave small clef/barline inset on left of measure
-      const insetLeft = Math.min(mBox.w * 0.14, 18);
-      const x = mBox.x + insetLeft + frac * Math.max(10, mBox.w - insetLeft - 4);
+      const x = interpolateMeasurePlayheadX(0, mBox, [], playheadPos.beat);
       return { x, y1: mBox.y - 8, y2: mBox.y + mBox.h + 8 };
-    }, [playheadPos, measureBoxes]);
+    }, [playheadPos, currentTimeMs, measureBoxes, measureTimeSpans, anchorsByMeasure]);
+
+    const activePlayingBoxes = useMemo(() => {
+      if (!isPlaying || !activeScoreNoteIds || activeScoreNoteIds.size === 0) return [];
+      const out: NoteHitBox[] = [];
+      for (const id of activeScoreNoteIds) {
+        const hb = hitBoxMap.get(id);
+        if (hb) out.push(hb);
+      }
+      return out;
+    }, [isPlaying, activeScoreNoteIds, hitBoxMap]);
 
     const dragLabel = dragState
       ? formatSpelledPitch(
@@ -544,6 +646,33 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                   />
                 </g>
               )}
+
+              {/* Real-Time Sounding Note Glow (highlights exact chord/notes sounding in audio) */}
+              {activePlayingBoxes.map((hb) => {
+                const pad = 5.5;
+                const accent = hb.staff === 1 ? '#3DB8A8' : '#E5A93C';
+                const fill =
+                  hb.staff === 1 ? 'rgba(61, 184, 168, 0.34)' : 'rgba(229, 169, 60, 0.34)';
+                return (
+                  <g
+                    key={`playing-${hb.noteId}`}
+                    className="active-playing-note"
+                    data-testid="active-playing-note"
+                    data-note-id={hb.noteId}
+                  >
+                    <rect
+                      x={hb.headX - pad}
+                      y={hb.headY - pad}
+                      width={hb.headW + pad * 2}
+                      height={hb.headH + pad * 2}
+                      rx={7}
+                      fill={fill}
+                      stroke={accent}
+                      strokeWidth={2.2}
+                    />
+                  </g>
+                );
+              })}
 
               {/* Confidence Audit Halos (amber ring on borderline detections) */}
               {showConfidenceOverlay &&
@@ -709,12 +838,16 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
   selectedNoteId,
   hoveredNoteId,
   playheadPos,
+  currentTimeMs,
+  activeScoreNoteIds,
+  timeMap,
   isPlaying = false,
   noteLookup,
   perfNoteLookup,
   linkedPartnerNoteIds,
   onSelectNote,
   onHoverNote,
+  onSeekMs,
   onCommitNotePitch,
   onAuditionPitch,
   onUpdateMetadata,
@@ -774,12 +907,16 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
               selectedNoteId={selectedNoteId}
               hoveredNoteId={hoveredNoteId}
               playheadPos={playheadPos}
+              currentTimeMs={currentTimeMs}
+              activeScoreNoteIds={activeScoreNoteIds}
+              timeMap={timeMap}
               isPlaying={isPlaying}
               noteLookup={noteLookup}
               perfNoteLookup={perfNoteLookup}
               linkedPartnerNoteIds={linkedPartnerNoteIds}
               onSelectNote={onSelectNote}
               onHoverNote={onHoverNote}
+              onSeekMs={onSeekMs}
               onCommitNotePitch={onCommitNotePitch}
               onAuditionPitch={onAuditionPitch}
               onUpdateMetadata={onUpdateMetadata}

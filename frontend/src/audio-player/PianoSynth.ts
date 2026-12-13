@@ -59,6 +59,7 @@ export class PianoSynth {
   private lhSolo = false;
   private rhBaseGain = 1.0;
   private lhBaseGain = 1.0;
+  private masterGain = 1.0;
   private auditionCounter = 0;
   private disposed = false;
 
@@ -124,16 +125,16 @@ export class PianoSynth {
     airShelf.frequency.value = 4600;
     airShelf.gain.value = -2.2;
 
-    // Master limiter/compressor prevents clipping on dense fortissimo chords
+    // Protective master limiter/compressor prevents clipping on dense fortissimo chords
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -10;
-    compressor.knee.value = 14;
-    compressor.ratio.value = 3.5;
-    compressor.attack.value = 0.004;
-    compressor.release.value = 0.14;
+    compressor.threshold.value = -6;
+    compressor.knee.value = 10;
+    compressor.ratio.value = 6;
+    compressor.attack.value = 0.002;
+    compressor.release.value = 0.12;
 
     this.outputNode = ctx.createGain();
-    this.outputNode.gain.value = 0.92;
+    this.outputNode.gain.value = 1.45 * this.masterGain;
 
     // Connect RH / LH -> Pan -> Body EQ
     if (lhPan && rhPan) {
@@ -252,6 +253,21 @@ export class PianoSynth {
 
   public getOutputNode(): GainNode | null {
     return this.outputNode;
+  }
+
+  /**
+   * Adjust post-compressor synth output volume multiplier (0.0 .. 2.5; default 1.0 = 100%).
+   */
+  public setMasterGain(gain: number): void {
+    const clamped = Number.isFinite(gain) ? Math.max(0, Math.min(2.5, gain)) : 1.0;
+    this.masterGain = clamped;
+    if (this.ctx && this.outputNode) {
+      this.outputNode.gain.setTargetAtTime(1.45 * clamped, this.ctx.currentTime, 0.012);
+    }
+  }
+
+  public getMasterGain(): number {
+    return this.masterGain;
   }
 
   /**
@@ -489,9 +505,11 @@ export class PianoSynth {
       startSec + filterDecaySec,
     );
 
-    // Piano amplitude envelope: crisp hammer attack + two-stage string decay
+    // Piano amplitude envelope: crisp hammer attack + full, punchy two-stage string decay
     const ampGain = ctx.createGain();
-    const peakGain = Math.pow(velNorm, 1.55) * 0.24 * (clampedMidi < 44 ? 1.12 : clampedMidi > 80 ? 0.85 : 1.0);
+    const peakGain =
+      (0.14 + Math.pow(velNorm, 1.25) * 0.54) *
+      (clampedMidi < 44 ? 1.12 : clampedMidi > 80 ? 0.88 : 1.0);
     const attackSec = 0.003 + (1 - velNorm) * 0.006;
     // Bass rings ~5.5s, treble rings ~1.1s
     const ringDecaySec = Math.max(0.95, 5.6 - ((clampedMidi - 21) / 87) * 4.5);

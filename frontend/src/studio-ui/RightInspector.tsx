@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -44,6 +45,8 @@ import {
   decodeTimeSigValue,
   encodeKeySigValue,
   encodeTimeSigValue,
+  getActiveKeySignatureAtMeasure,
+  getActiveTimeSignatureAtMeasure,
 } from '@/store/musicalityPresets';
 import { useStudioStore, type InspectorTab } from '@/store/useStudioStore';
 
@@ -114,10 +117,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const updateMusicalityParams = useStudioStore((s) => s.updateMusicalityParams);
   const setKeySignatureOverride = useStudioStore((s) => s.setKeySignatureOverride);
   const setTimeSignatureOverride = useStudioStore((s) => s.setTimeSignatureOverride);
+  const setMeasureKeySignature = useStudioStore((s) => s.setMeasureKeySignature);
+  const setMeasureTimeSignature = useStudioStore((s) => s.setMeasureTimeSignature);
   const requantizeUnlockedMeasures = useStudioStore((s) => s.requantizeUnlockedMeasures);
   const isRequantizing = useStudioStore((s) => s.isRequantizing);
 
   const copilotSettings = useStudioStore((s) => s.copilotSettings);
+  const copilotError = useStudioStore((s) => s.copilotError);
+  const clearCopilotError = useStudioStore((s) => s.clearCopilotError);
   const copilotSuggestions = useStudioStore((s) => s.copilotSuggestions);
   const isCopilotBusy = useStudioStore((s) => s.isCopilotBusy);
   const runCopilotPolish = useStudioStore((s) => s.runCopilotPolish);
@@ -150,6 +157,29 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const isCustomMeterOverride =
     mParams?.timeSigOverride != null &&
     !TIME_SIGNATURE_OPTIONS.some((o) => o.value === encodedMeterOverride);
+
+  // Per-measure mid-song Key & Meter controls in the Note tab
+  const totalMeasures = Math.max(1, score.measures.length);
+  const [fallbackBarNumber, setFallbackBarNumber] = useState<number>(1);
+  const activeBarNumber = Math.max(
+    1,
+    Math.min(totalMeasures, selectedDetail?.measure.measureNumber ?? fallbackBarNumber),
+  );
+  const activeBarMeasure =
+    score.measures.find((m) => m.measureNumber === activeBarNumber) ?? score.measures[0];
+  const barEffectiveKey = getActiveKeySignatureAtMeasure(score.measures, activeBarNumber);
+  const barEffectiveMeter = getActiveTimeSignatureAtMeasure(score.measures, activeBarNumber);
+  const barHasKeyChange = Boolean(activeBarNumber > 1 && activeBarMeasure?.keySignature != null);
+  const barHasMeterChange = Boolean(activeBarNumber > 1 && activeBarMeasure?.timeSignature != null);
+
+  const [barMeterNum, setBarMeterNum] = useState<string>(String(barEffectiveMeter.numerator));
+  const [barMeterDen, setBarMeterDen] = useState<TimeSignature['denominator']>(
+    barEffectiveMeter.denominator,
+  );
+  useEffect(() => {
+    setBarMeterNum(String(barEffectiveMeter.numerator));
+    setBarMeterDen(barEffectiveMeter.denominator);
+  }, [activeBarNumber, barEffectiveMeter.numerator, barEffectiveMeter.denominator]);
 
   const tabs: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
     { id: 'note', label: 'Note', icon: <Link2 className="h-3.5 w-3.5" /> },
@@ -529,6 +559,173 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 </p>
               </div>
             )}
+
+            {/* Mid-Song Measure Key & Meter Card */}
+            <div
+              className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 space-y-2.5"
+              data-testid="measure-key-meter-card"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                  <span>Measure {activeBarNumber} Key & Meter</span>
+                  {(barHasKeyChange || barHasMeterChange) && (
+                    <span
+                      data-testid="measure-midchange-badge"
+                      className="rounded bg-[#E5A93C]/18 px-1.5 py-0.5 text-[9px] font-semibold text-[#E5A93C]"
+                    >
+                      Change
+                    </span>
+                  )}
+                </div>
+                {!selectedDetail && (
+                  <div className="flex items-center gap-1 text-[10px] text-[#8E96AA]">
+                    <span>Bar</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={totalMeasures}
+                      step={1}
+                      aria-label="Target Measure Number"
+                      data-testid="measure-bar-input"
+                      value={activeBarNumber}
+                      onChange={(e) =>
+                        setFallbackBarNumber(
+                          Math.max(1, Math.min(totalMeasures, Number(e.target.value) || 1)),
+                        )
+                      }
+                      className="w-12 rounded border border-[#2A2F3D] bg-[#171A21] px-1 py-0.5 text-center font-mono-tabular text-[11px] text-[#FCFBF7]"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Per-measure Key Signature */}
+              <div className="flex items-center gap-1.5">
+                <select
+                  data-testid="measure-key-select"
+                  aria-label={`Key Signature at Bar ${activeBarNumber}`}
+                  value={encodeKeySigValue(barEffectiveKey)}
+                  onChange={(e) => {
+                    const ks = decodeKeySigValue(e.target.value);
+                    if (!ks) return;
+                    if (activeBarNumber === 1) {
+                      void setKeySignatureOverride(ks, true);
+                    } else {
+                      setMeasureKeySignature(activeBarNumber, ks);
+                    }
+                  }}
+                  className="flex-1 rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1 font-mono-tabular text-[11px] text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none cursor-pointer"
+                >
+                  <optgroup label="Major Keys">
+                    {MAJOR_KEY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Minor Keys">
+                    {MINOR_KEY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+                {barHasKeyChange && (
+                  <button
+                    type="button"
+                    data-testid="measure-key-clear-btn"
+                    title={`Remove key change at Bar ${activeBarNumber}`}
+                    onClick={() => setMeasureKeySignature(activeBarNumber, null)}
+                    className="rounded border border-[#E05263]/40 bg-[#E05263]/10 px-2 py-1 text-[10px] font-medium text-[#F4A1AC] hover:bg-[#E05263]/20 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {/* Per-measure Time Signature (Preset + Independent Custom Top/Bottom) */}
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  max={32}
+                  step={1}
+                  aria-label={`Time Signature Numerator at Bar ${activeBarNumber}`}
+                  data-testid="measure-meter-num-input"
+                  value={barMeterNum}
+                  onChange={(e) => setBarMeterNum(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const num = clampTimeSigNumerator(Number(barMeterNum));
+                      setBarMeterNum(String(num));
+                      if (activeBarNumber === 1) {
+                        void setTimeSignatureOverride(
+                          { numerator: num, denominator: barMeterDen },
+                          true,
+                        );
+                      } else {
+                        setMeasureTimeSignature(activeBarNumber, {
+                          numerator: num,
+                          denominator: barMeterDen,
+                        });
+                      }
+                    }
+                  }}
+                  className="w-14 rounded border border-[#2A2F3D] bg-[#171A21] px-1.5 py-1 text-center font-mono-tabular text-[11px] text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                />
+                <span className="font-mono-tabular text-xs font-semibold text-[#7D8599]">/</span>
+                <select
+                  aria-label={`Time Signature Denominator at Bar ${activeBarNumber}`}
+                  data-testid="measure-meter-den-select"
+                  value={barMeterDen}
+                  onChange={(e) =>
+                    setBarMeterDen(Number(e.target.value) as TimeSignature['denominator'])
+                  }
+                  className="w-14 rounded border border-[#2A2F3D] bg-[#171A21] px-1.5 py-1 text-center font-mono-tabular text-[11px] text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none cursor-pointer"
+                >
+                  {TIME_SIGNATURE_DENOMINATORS.map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  data-testid="measure-meter-apply-btn"
+                  onClick={() => {
+                    const num = clampTimeSigNumerator(Number(barMeterNum));
+                    setBarMeterNum(String(num));
+                    if (activeBarNumber === 1) {
+                      void setTimeSignatureOverride(
+                        { numerator: num, denominator: barMeterDen },
+                        true,
+                      );
+                    } else {
+                      setMeasureTimeSignature(activeBarNumber, {
+                        numerator: num,
+                        denominator: barMeterDen,
+                      });
+                    }
+                  }}
+                  className="rounded border border-[#E5A93C]/45 bg-[#E5A93C]/15 px-2.5 py-1 text-[10px] font-semibold text-[#E5A93C] hover:bg-[#E5A93C]/25 cursor-pointer"
+                >
+                  Set
+                </button>
+                {barHasMeterChange && (
+                  <button
+                    type="button"
+                    data-testid="measure-meter-clear-btn"
+                    title={`Remove meter change at Bar ${activeBarNumber}`}
+                    onClick={() => setMeasureTimeSignature(activeBarNumber, null)}
+                    className="rounded border border-[#E05263]/40 bg-[#E05263]/10 px-2 py-1 text-[10px] font-medium text-[#F4A1AC] hover:bg-[#E05263]/20 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
 
             {/* Dual-Truth Summary */}
             <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 text-[11px] font-mono-tabular text-[#C8CDD9] space-y-1">
@@ -1188,21 +1385,49 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   {copilotSettings.enabled ? copilotSettings.provider : 'Offline'}
                 </span>
               </div>
-              <p className="text-[11px] text-[#8E96AA]">
+              <p className="text-[11px] leading-relaxed text-[#8E96AA]">
                 {copilotSettings.enabled
                   ? `Connected provider: ${copilotSettings.provider} (${copilotSettings.model || 'default'}). All edits arrive as reviewable Undo/Redo diff patches.`
-                  : 'Disabled by default for 100% local-first privacy. Opt in via Tailscale Ollama (proartp16), OpenAI-compatible LAN, or Gemini API.'}
+                  : 'Use keyless Tailscale proartp16 Ollama for private LAN refinement, or paste a Gemini API key directly in Settings (held in memory only).'}
               </p>
               <button
                 type="button"
                 data-testid="copilot-configure-btn"
                 onClick={() => setSettingsModalOpen(true)}
-                className="flex w-full items-center justify-center gap-1.5 rounded border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:border-[#E5A93C]/50 cursor-pointer"
+                className={`flex w-full items-center justify-center gap-1.5 rounded py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  copilotSettings.enabled
+                    ? 'border border-[#2A2F3D] bg-[#212530] text-[#FCFBF7] hover:border-[#E5A93C]/50'
+                    : 'bg-[#E5A93C] text-[#101217] hover:bg-[#EEB752]'
+                }`}
               >
-                <Settings className="h-3.5 w-3.5 text-[#E5A93C]" />
-                <span>Configure Copilot & Tailscale GPU</span>
+                <Settings
+                  className={`h-3.5 w-3.5 ${copilotSettings.enabled ? 'text-[#E5A93C]' : 'text-[#101217]'}`}
+                />
+                <span>
+                  {copilotSettings.enabled
+                    ? 'Configure Copilot & Tailscale GPU'
+                    : 'Configure & Enable AI Refinement'}
+                </span>
               </button>
             </div>
+
+            {copilotError && (
+              <div
+                data-testid="copilot-error-banner"
+                className="flex items-start gap-2 rounded-lg border border-[#E05263]/45 bg-[#E05263]/10 p-2.5 text-[11px] text-[#F8B4BD]"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#E05263]" />
+                <div className="min-w-0 flex-1 break-words">{copilotError}</div>
+                <button
+                  type="button"
+                  aria-label="Dismiss copilot error"
+                  onClick={clearCopilotError}
+                  className="text-[#F4A1AC] hover:text-[#FCFBF7] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
             <button
               type="button"

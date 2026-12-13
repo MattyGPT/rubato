@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { getBundledNocturneBundle } from '@/data/nocturneFixture';
+import {
+  createSetMeasureKeySignatureCommand,
+  createSetMeasureTimeSignatureCommand,
+} from '@/store/commands';
 import { compileScoreToMei } from './meiCompiler';
 import { buildVerovioOptions, PAPER_PRESETS } from './presets';
 import { engraveMei, getVerovioToolkit } from './verovioCore';
@@ -143,5 +147,30 @@ describe('Verovio 6.x WASM Engraving & Single-Engine Vector PDF Pipeline', () =>
       expect(engraved.pages[0]).toContain('class="meterSig"');
       expect(engraved.pages[0]).toContain('class="keySig"');
     }
+  });
+
+  it('engraves mid-song Key Signature (Bar 2 -> G Major) and custom Time Signature (Bar 3 -> 7/8) <scoreDef> changes cleanly in Verovio', async () => {
+    const bundle = getBundledNocturneBundle();
+    bundle.score.measures = bundle.score.measures.slice(0, 6);
+    bundle.score.spanners = [];
+
+    const keyCmd = createSetMeasureKeySignatureCommand(bundle, 2, { fifths: 1, mode: 'major' })!;
+    keyCmd.apply(bundle);
+    const meterCmd = createSetMeasureTimeSignatureCommand(bundle, 3, {
+      numerator: 7,
+      denominator: 8,
+    })!;
+    meterCmd.apply(bundle);
+
+    const compiled = compileScoreToMei(bundle.score);
+    expect(compiled.meiXml).toContain('<scoreDef key.sig="1s" key.mode="major"/>');
+    expect(compiled.meiXml).toContain('<scoreDef meter.count="7" meter.unit="8"/>');
+
+    const opts = buildVerovioOptions(bundle.score.pageSetup, compiled.hasManualBreaks);
+    const engraved = await engraveMei(compiled.meiXml, opts);
+    expect(engraved.pageCount).toBeGreaterThanOrEqual(1);
+    const svg = engraved.pages.join('\n');
+    expect((svg.match(/class="keySig"/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect((svg.match(/class="meterSig"/g) ?? []).length).toBeGreaterThanOrEqual(4);
   });
 });

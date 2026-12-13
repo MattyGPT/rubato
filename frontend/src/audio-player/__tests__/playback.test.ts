@@ -200,6 +200,15 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     synth.setHandMix({ rhSolo: false, lhSolo: true });
     expect(synth.getEffectiveHandGains()).toEqual({ rhGain: 0, lhGain: 1 });
 
+    // Synth master volume boost (0.0 .. 2.5)
+    expect(synth.getMasterGain()).toBe(1.0);
+    synth.setMasterGain(1.75);
+    expect(synth.getMasterGain()).toBeCloseTo(1.75, 6);
+    synth.setMasterGain(5.0);
+    expect(synth.getMasterGain()).toBe(2.5);
+    synth.setMasterGain(-1.0);
+    expect(synth.getMasterGain()).toBe(0);
+
     synth.dispose();
   });
 
@@ -461,6 +470,34 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     engine.stop();
     expect(engine.getState().isPlaying).toBe(false);
     expect(engine.getCurrentTimeMs()).toBe(0);
+    engine.dispose();
+  });
+
+  it('reflects edited ScoreNote pitch/hand and skips deleted ScoreNotes while keeping exact Layer 1 audio onsetMs', () => {
+    const bundle = structuredClone(getBundledNocturneBundle());
+    const firstNote = bundle.score.measures[0].notes[0];
+    const secondNote = bundle.score.measures[0].notes[1];
+    const firstPerfId = firstNote.sourcePerfNoteIds[0];
+    const secondPerfId = secondNote.sourcePerfNoteIds[0];
+    const origPerf = bundle.performance!.notes.find((n) => n.perfNoteId === firstPerfId)!;
+
+    // Edit first note pitch to C6 (MIDI 84) & move to LH (staff 2), and delete second note from score
+    firstNote.pitch = { step: 'C', alter: 0, octave: 6 };
+    firstNote.staff = 2;
+    bundle.score.measures[0].notes.splice(1, 1);
+
+    const engine = new PlaybackEngine(null);
+    engine.loadProject(bundle);
+    const scheduled = engine.getScheduledNotes();
+
+    const firstScheduled = scheduled.find((n) => n.perfNoteId === firstPerfId);
+    expect(firstScheduled).toBeDefined();
+    expect(firstScheduled!.pitchMidi).toBe(84);
+    expect(firstScheduled!.hand).toBe('LH');
+    expect(firstScheduled!.onsetMs).toBe(origPerf.onsetMs);
+
+    // Deleted score note is skipped from synth scheduling
+    expect(scheduled.find((n) => n.perfNoteId === secondPerfId)).toBeUndefined();
     engine.dispose();
   });
 });

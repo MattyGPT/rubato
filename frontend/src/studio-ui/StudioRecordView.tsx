@@ -11,10 +11,12 @@ import {
   Radio,
   Sparkles,
   Square,
+  Timer,
   Upload,
   Volume2,
   VolumeX,
   Waves,
+  X,
 } from 'lucide-react';
 import {
   buildAuthenticatedUrl,
@@ -169,6 +171,8 @@ export const StudioRecordView: React.FC = () => {
   const [telemetryCount, setTelemetryCount] = useState<number>(0);
 
   const [recordingMode, setRecordingMode] = useState<'rubato' | 'metronome'>('rubato');
+  const [countdownPreset, setCountdownPreset] = useState<'off' | '3s' | '5s' | '10s'>('off');
+  const [countdownSecLeft, setCountdownSecLeft] = useState<number | null>(null);
   const [countInBars, setCountInBars] = useState<0 | 1 | 2>(0);
   const [audibleClick, setAudibleClick] = useState(false);
   const [autoTranscribeOnStop, setAutoTranscribeOnStop] = useState(true);
@@ -215,8 +219,37 @@ export const StudioRecordView: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+  const userSelectedDeviceRef = useRef<boolean>(false);
   const isRecordingRef = useRef<boolean>(false);
   isRecordingRef.current = isRecording;
+
+  const cancelCountdown = useCallback(() => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    setCountdownSecLeft(null);
+    setCountInBeat(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (countdownTimerRef.current !== null) {
+        window.clearInterval(countdownTimerRef.current);
+        countdownTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const cycleCountdownPreset = useCallback(() => {
+    const order: Array<'off' | '3s' | '5s' | '10s'> = ['off', '3s', '5s', '10s'];
+    setCountdownPreset((prev) => {
+      const next = order[(order.indexOf(prev) + 1) % order.length];
+      if (next !== 'off') setCountInBars(0);
+      return next;
+    });
+  }, []);
 
   const activeDevice = useMemo(
     () => devices.find((d) => d.deviceId === selectedDeviceId) ?? devices[0],
@@ -226,51 +259,44 @@ export const StudioRecordView: React.FC = () => {
   const [devicesLoaded, setDevicesLoaded] = useState<boolean>(false);
   const [recorderStatusChecked, setRecorderStatusChecked] = useState<boolean>(false);
 
-  // 1. Check active backend recorder status FIRST (survives reload/HMR), enumerate devices & ML providers
+  // 1. Check active backend recorder status & enumerate devices atomically (survives reload/HMR with zero race)
   useEffect(() => {
     if (!backendConnected) return;
     let cancelled = false;
 
-    getRecorderStatusApi()
-      .then((st) => {
-        if (cancelled) return;
-        if (st.isRecording) {
-          isRecordingRef.current = true;
-          setIsRecording(true);
-          setElapsedSec(st.elapsedSec);
-          pushToast(
-            'info',
-            'Reconnected to active recording',
-            'Click Stop when finished to save FLAC & transcribe.',
-          );
-        }
-        setRecorderStatusChecked(true);
-      })
-      .catch(() => {
+    Promise.all([
+      getRecorderStatusApi().catch(() => null),
+      listAudioDevicesApi().catch((err) => {
         if (!cancelled) {
-          setRecorderStatusChecked(true);
+          setDeviceWarning(err instanceof Error ? err.message : String(err));
         }
-      });
-
-    listAudioDevicesApi()
-      .then((res) => {
-        if (cancelled) return;
-        if (res.devices.length > 0) {
-          const withSim = res.devices.some((d) => d.isVirtual)
-            ? res.devices
-            : [...res.devices, VIRTUAL_TEST_DEVICE];
-          setDevices(withSim);
+        return null;
+      }),
+    ]).then(([st, res]) => {
+      if (cancelled) return;
+      if (st?.isRecording) {
+        isRecordingRef.current = true;
+        setIsRecording(true);
+        setElapsedSec(st.elapsedSec);
+        pushToast(
+          'info',
+          'Reconnected to active recording',
+          'Click Stop when finished to save FLAC & transcribe.',
+        );
+      }
+      if (res && res.devices.length > 0) {
+        const withSim = res.devices.some((d) => d.isVirtual)
+          ? res.devices
+          : [...res.devices, VIRTUAL_TEST_DEVICE];
+        setDevices(withSim);
+        if (!userSelectedDeviceRef.current) {
           setSelectedDeviceId(res.defaultInputDeviceId ?? res.devices[0].deviceId);
         }
         setDeviceWarning(res.warning);
-        setDevicesLoaded(true);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setDeviceWarning(err instanceof Error ? err.message : String(err));
-          setDevicesLoaded(true);
-        }
-      });
+      }
+      setRecorderStatusChecked(true);
+      setDevicesLoaded(true);
+    });
 
     Promise.all([listMlProvidersApi(), listMlWeightsApi()])
       .then(([provRes, weightRes]) => {
@@ -341,9 +367,10 @@ export const StudioRecordView: React.FC = () => {
     activeDevice?.name,
   ]);
 
-  // 3. Persistent ~30 fps WebSocket telemetry stream whenever monitoring OR recording
+  // 3. Persistent ~30 fps WebSocket telemetry stream whenever live monitor OR recording is active
+  const wantsTelemetryWs = backendConnected && (isMonitoringLive || isRecording);
   useEffect(() => {
-    if (!backendConnected || (!monitorEnabled && !isRecording)) {
+    if (!wantsTelemetryWs) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -354,44 +381,61 @@ export const StudioRecordView: React.FC = () => {
 
     if (typeof WebSocket === 'undefined') return;
     let closedByCleanup = false;
-    const ws = new WebSocket(buildWebSocketUrl('/api/audio/ws/telemetry'));
-    wsRef.current = ws;
+    let reconnectTimer: number | null = null;
+    let currentWs: WebSocket | null = null;
 
-    ws.onopen = () => {
-      if (!closedByCleanup) setWsConnected(true);
-    };
-    ws.onclose = () => {
-      if (!closedByCleanup) setWsConnected(false);
-    };
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data) as Record<string, unknown>;
-        if (msg.type === 'heartbeat') {
-          if (typeof msg.is_recording === 'boolean') setIsRecording(msg.is_recording);
-          return;
+    const connect = () => {
+      if (closedByCleanup) return;
+      const ws = new WebSocket(buildWebSocketUrl('/api/audio/ws/telemetry'));
+      currentWs = ws;
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!closedByCleanup) setWsConnected(true);
+      };
+      ws.onclose = () => {
+        if (closedByCleanup) return;
+        setWsConnected(false);
+        reconnectTimer = window.setTimeout(connect, 350);
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data) as Record<string, unknown>;
+          if (msg.type === 'heartbeat') {
+            if (typeof msg.is_recording === 'boolean') setIsRecording(msg.is_recording);
+            return;
+          }
+          setTelemetryCount((c) => c + 1);
+          setTelemetry((prev) => {
+            const parsed = parseTelemetryMessage(msg, prev);
+            if (parsed.waveLevel !== null) {
+              setWaveHistory((hist) => [...hist.slice(1), parsed.waveLevel!]);
+            }
+            if (parsed.elapsedSec !== null && isRecordingRef.current) {
+              setElapsedSec(parsed.elapsedSec);
+            }
+            return parsed.next;
+          });
+        } catch {
+          // Ignore malformed frame
         }
-        setTelemetryCount((c) => c + 1);
-        setTelemetry((prev) => {
-          const parsed = parseTelemetryMessage(msg, prev);
-          if (parsed.waveLevel !== null) {
-            setWaveHistory((hist) => [...hist.slice(1), parsed.waveLevel!]);
-          }
-          if (parsed.elapsedSec !== null && isRecording) {
-            setElapsedSec(parsed.elapsedSec);
-          }
-          return parsed.next;
-        });
-      } catch {
-        // Ignore malformed frame
-      }
+      };
     };
+
+    // Defer initial WebSocket open by 0ms so React 19 <StrictMode> mount -> unmount -> remount
+    // cancels the first timer cleanly instead of opening & immediately aborting a WebSocket upgrade
+    // through Vite's WS proxy.
+    reconnectTimer = window.setTimeout(connect, 0);
 
     return () => {
       closedByCleanup = true;
-      ws.close();
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      currentWs?.close();
       wsRef.current = null;
     };
-  }, [backendConnected, monitorEnabled, isRecording]);
+  }, [wantsTelemetryWs]);
 
   // Local elapsed clock while recording (and offline animated preview when backend is disconnected)
   useEffect(() => {
@@ -530,6 +574,12 @@ export const StudioRecordView: React.FC = () => {
   ]);
 
   const handleToggleRecord = useCallback(async () => {
+    // Clicking Record during an active countdown cancels it cleanly (never starts a duplicate timer)
+    if (countdownSecLeft !== null || countInBeat !== null) {
+      cancelCountdown();
+      return;
+    }
+
     if (isRecording) {
       setErrorBanner(null);
       if (backendConnected) {
@@ -584,15 +634,38 @@ export const StudioRecordView: React.FC = () => {
       return;
     }
 
-    if (countInBars > 0) {
+    if (countdownPreset !== 'off') {
+      const totalSec = countdownPreset === '3s' ? 3 : countdownPreset === '5s' ? 5 : 10;
+      let remaining = totalSec;
+      setCountdownSecLeft(remaining);
+      if (audibleClick) playClickTone(true);
+      countdownTimerRef.current = window.setInterval(() => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          if (countdownTimerRef.current !== null) {
+            window.clearInterval(countdownTimerRef.current);
+            countdownTimerRef.current = null;
+          }
+          setCountdownSecLeft(null);
+          if (audibleClick) playClickTone(true);
+          void beginCaptureNow();
+        } else {
+          setCountdownSecLeft(remaining);
+          if (audibleClick) playClickTone(false);
+        }
+      }, 1000);
+    } else if (countInBars > 0) {
       const totalBeats = countInBars * 4;
       let beat = 1;
       setCountInBeat(1);
       if (audibleClick) playClickTone(true);
-      const interval = window.setInterval(() => {
+      countdownTimerRef.current = window.setInterval(() => {
         beat += 1;
         if (beat > totalBeats) {
-          window.clearInterval(interval);
+          if (countdownTimerRef.current !== null) {
+            window.clearInterval(countdownTimerRef.current);
+            countdownTimerRef.current = null;
+          }
           setCountInBeat(null);
           void beginCaptureNow();
         } else {
@@ -604,10 +677,14 @@ export const StudioRecordView: React.FC = () => {
       await beginCaptureNow();
     }
   }, [
+    countdownSecLeft,
+    countInBeat,
+    cancelCountdown,
     isRecording,
     backendConnected,
     elapsedSec,
     autoTranscribeOnStop,
+    countdownPreset,
     countInBars,
     audibleClick,
     playClickTone,
@@ -758,12 +835,60 @@ export const StudioRecordView: React.FC = () => {
   return (
     <div
       className={`relative mx-auto max-w-6xl px-8 py-7 space-y-5 transition-all ${
-        countInBeat !== null
+        countInBeat !== null || countdownSecLeft !== null
           ? 'ring-4 ring-inset ring-[#E5A93C] bg-[#E5A93C]/[0.05]'
           : ''
       }`}
       data-testid="studio-record-view"
     >
+      {/* Prominent Pianist Countdown Banner (3s / 5s / 10s -> Auto-Record) */}
+      {countdownSecLeft !== null && (
+        <div
+          data-testid="visual-countdown-banner"
+          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border-2 border-[#E5A93C] bg-[#E5A93C]/18 px-6 py-4 text-[#FCFBF7] shadow-lg"
+        >
+          <div>
+            <div className="text-xs font-semibold uppercase tracking-widest text-[#E5A93C]">
+              Get Ready at the Piano · Recording Starts Automatically
+            </div>
+            <div className="mt-0.5 text-[11px] text-[#D5D9E4]">
+              {audibleClick
+                ? 'Audible cue beep ON (headphones recommended)'
+                : 'Acoustic-safe silent visual countdown (zero mic bleed)'}
+            </div>
+          </div>
+          <div className="flex items-center gap-4">
+            <span
+              data-testid="visual-countdown-number"
+              className="font-mono-tabular text-4xl font-extrabold text-[#E5A93C]"
+            >
+              {countdownSecLeft}…
+            </span>
+            <button
+              type="button"
+              onClick={() => setAudibleClick((v) => !v)}
+              title={audibleClick ? 'Mute countdown beep' : 'Enable countdown beep'}
+              className={`rounded-md border p-2 cursor-pointer ${
+                audibleClick
+                  ? 'border-[#3DB8A8] bg-[#3DB8A8]/15 text-[#3DB8A8]'
+                  : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA] hover:text-[#FCFBF7]'
+              }`}
+            >
+              {audibleClick ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              data-testid="studio-countdown-cancel-btn"
+              onClick={cancelCountdown}
+              className="flex items-center gap-1 rounded-md border border-[#E05263]/60 bg-[#171A21] px-3 py-1.5 text-xs font-semibold text-[#F4A1AC] hover:bg-[#E05263]/20 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>Cancel</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Acoustic-Safe Visual Flash Count-In Banner */}
       {countInBeat !== null && (
         <div
@@ -773,9 +898,18 @@ export const StudioRecordView: React.FC = () => {
           <span className="text-xs font-semibold uppercase tracking-widest text-[#E5A93C]">
             Acoustic-Safe Visual Count-In (Zero Mic Bleed)
           </span>
-          <span className="font-mono-tabular text-3xl font-bold text-[#E5A93C]">
-            Beat {((countInBeat - 1) % 4) + 1}
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="font-mono-tabular text-3xl font-bold text-[#E5A93C]">
+              Beat {((countInBeat - 1) % 4) + 1}
+            </span>
+            <button
+              type="button"
+              onClick={cancelCountdown}
+              className="rounded border border-[#E05263]/60 bg-[#171A21] px-2.5 py-1 text-xs font-medium text-[#F4A1AC] cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       )}
 
@@ -817,6 +951,25 @@ export const StudioRecordView: React.FC = () => {
             <span>Auto-Transcribe on Stop</span>
           </label>
 
+          {/* Prominent Countdown Button right next to Record (Off / 3s / 5s / 10s) */}
+          <button
+            type="button"
+            data-testid="studio-countdown-btn"
+            disabled={isRecording || isTranscribing || countdownSecLeft !== null}
+            onClick={cycleCountdownPreset}
+            title="Cycle pre-record countdown delay (Off / 3s / 5s / 10s) to walk to your piano bench"
+            className={`flex items-center gap-1.5 rounded-md border px-3 py-2 font-mono-tabular text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+              countdownPreset !== 'off'
+                ? 'border-[#E5A93C]/65 bg-[#E5A93C]/15 text-[#E5A93C] hover:bg-[#E5A93C]/25'
+                : 'border-[#2A2F3D] bg-[#14171E] text-[#D5D9E4] hover:border-[#E5A93C]/45 hover:text-[#FCFBF7]'
+            }`}
+          >
+            <Timer className="h-3.5 w-3.5" />
+            <span>
+              Countdown: {countdownPreset === 'off' ? 'Off' : countdownPreset}
+            </span>
+          </button>
+
           <button
             type="button"
             data-testid="studio-record-button"
@@ -825,18 +978,26 @@ export const StudioRecordView: React.FC = () => {
             className={`flex items-center gap-2 rounded-md px-4 py-2 text-xs font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-50 ${
               isRecording
                 ? 'bg-[#E05263] text-white hover:bg-[#EB6575]'
-                : 'border border-[#E05263]/65 bg-[#E05263]/18 text-[#FCFBF7] hover:bg-[#E05263]/30'
+                : countdownSecLeft !== null || countInBeat !== null
+                  ? 'border border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C] hover:bg-[#E5A93C]/30'
+                  : 'border border-[#E05263]/65 bg-[#E05263]/18 text-[#FCFBF7] hover:bg-[#E05263]/30'
             }`}
           >
             {isRecording ? (
               <Square className="h-3.5 w-3.5 fill-current" />
+            ) : countdownSecLeft !== null || countInBeat !== null ? (
+              <X className="h-3.5 w-3.5" />
             ) : (
               <Mic className="h-3.5 w-3.5 text-[#E05263]" />
             )}
             <span>
               {isRecording
                 ? `Stop & ${autoTranscribeOnStop ? 'Transcribe' : 'Save'} (${elapsedSec.toFixed(1)}s)`
-                : 'Start Recording'}
+                : countdownSecLeft !== null
+                  ? `Cancel Countdown (${countdownSecLeft}s)`
+                  : countInBeat !== null
+                    ? 'Cancel Count-In'
+                    : 'Start Recording'}
             </span>
           </button>
 
@@ -882,9 +1043,14 @@ export const StudioRecordView: React.FC = () => {
           <select
             aria-label="Microphone Input Device"
             data-testid="mic-device-select"
+            data-devices-loaded={devicesLoaded ? 'true' : 'false'}
+            disabled={backendConnected && !devicesLoaded}
             value={selectedDeviceId}
-            onChange={(e) => setSelectedDeviceId(Number(e.target.value))}
-            className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+            onChange={(e) => {
+              userSelectedDeviceRef.current = true;
+              setSelectedDeviceId(Number(e.target.value));
+            }}
+            className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1.5 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none disabled:opacity-60"
           >
             {devices.map((d) => (
               <option key={`${d.deviceId}-${d.name}`} value={d.deviceId} className="bg-[#171A21]">
@@ -930,9 +1096,12 @@ export const StudioRecordView: React.FC = () => {
                 <button
                   key={bars}
                   type="button"
-                  onClick={() => setCountInBars(bars)}
+                  onClick={() => {
+                    setCountInBars(bars);
+                    if (bars > 0) setCountdownPreset('off');
+                  }}
                   className={`rounded border px-2 py-0.5 font-mono-tabular cursor-pointer ${
-                    countInBars === bars
+                    countInBars === bars && countdownPreset === 'off'
                       ? 'border-[#E5A93C] bg-[#212530] text-[#E5A93C]'
                       : 'border-[#2A2F3D] bg-[#101217] text-[#8E96AA]'
                   }`}

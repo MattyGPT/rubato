@@ -8,7 +8,10 @@ export interface WaveformCanvasProps {
   audioBuffer?: AudioBuffer | null;
   performance?: PerformanceTranscription | null;
   tempoMap?: TempoMap | null;
+  /** Full timeline duration (ms), including trailing measure padding */
   durationMs?: number;
+  /** Exact Layer 0 FLAC audio duration (ms) spanned by `peaks` so real waveform peaks never stretch */
+  audioDurationMs?: number;
   currentTimeMs?: number;
   /** Optional 60fps synchronous getter from PlaybackEngine.getCurrentTimeMs() */
   getPlayheadMs?: () => number;
@@ -145,6 +148,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   performance = null,
   tempoMap = null,
   durationMs: externalDurationMs,
+  audioDurationMs: externalAudioDurationMs,
   currentTimeMs = 0,
   getPlayheadMs,
   isPlaying = false,
@@ -216,6 +220,23 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     return empty;
   }, [externalPeaks, audioBuffer, performance, totalDurationMs]);
 
+  // Exact duration (ms) represented by `normalizedPeaks`:
+  // Real FLAC peaks / AudioBuffer span [0, activeTake.durationMs] without stretching to padded measure end!
+  const peaksDurationMs = useMemo(() => {
+    if (externalPeaks && externalPeaks.length > 0) {
+      if (externalAudioDurationMs && externalAudioDurationMs > 0) {
+        return externalAudioDurationMs;
+      }
+      if (audioBuffer && audioBuffer.sampleRate > 0) {
+        return (audioBuffer.length / audioBuffer.sampleRate) * 1000;
+      }
+    }
+    if (audioBuffer && audioBuffer.sampleRate > 0) {
+      return (audioBuffer.length / audioBuffer.sampleRate) * 1000;
+    }
+    return totalDurationMs;
+  }, [externalPeaks, externalAudioDurationMs, audioBuffer, totalDurationMs]);
+
   const effectivePxPerSec = useMemo(() => {
     if (externalPxPerSec !== undefined && externalPxPerSec > 0) {
       return externalPxPerSec;
@@ -257,6 +278,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     normalizedPeaks,
     anchors,
     totalDurationMs,
+    peaksDurationMs,
     currentTimeMs,
     getPlayheadMs,
     isPlaying,
@@ -275,6 +297,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     normalizedPeaks,
     anchors,
     totalDurationMs,
+    peaksDurationMs,
     currentTimeMs,
     getPlayheadMs,
     isPlaying,
@@ -347,15 +370,15 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     ctx.lineTo(w, centerY);
     ctx.stroke();
 
-    // 4. Multi-Resolution Symmetric Waveform Silhouette
+    // 4. Multi-Resolution Symmetric Waveform Silhouette (strictly aligned to peaksDurationMs)
     const peaks = p.normalizedPeaks;
     const numPeaks = peaks.length;
-    if (numPeaks > 0) {
+    if (numPeaks > 0 && p.peaksDurationMs > 0) {
       const barStep = Math.max(1, Math.floor(w / 600));
       for (let x = 0; x < w; x += barStep) {
         const ms = p.xToMs(x);
-        if (ms < 0 || ms > p.totalDurationMs) continue;
-        const frac = ms / p.totalDurationMs;
+        if (ms < 0 || ms > p.peaksDurationMs) continue;
+        const frac = ms / p.peaksDurationMs;
         const idx = Math.min(numPeaks - 1, Math.max(0, Math.floor(frac * numPeaks)));
         const amp = peaks[idx];
         const barHalfH = Math.max(1, amp * halfAmp);

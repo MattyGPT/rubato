@@ -35,12 +35,16 @@ import {
   computeDurationTicks,
   createChangeDurationCommand,
   createChangeNotePitchCommand,
+  createClearMeasureTempoCommand,
   createCopilotPatchCommand,
   createDeleteNoteCommand,
   createEditBeatAnchorCommand,
   createFlipEnharmonicCommand,
   createInsertNoteCommand,
   createMoveNoteStaffCommand,
+  createSetMeasureKeySignatureCommand,
+  createSetMeasureTimeSignatureCommand,
+  createSetTempoCommand,
   createToggleMeasureBreakCommand,
   createTogglePinMeasureCommand,
   createToggleTieCommand,
@@ -48,6 +52,7 @@ import {
   createUpdateMusicalityParamsCommand,
   findNoteInBundle,
   midiToSpelledPitch,
+  type SetTempoCommandOptions,
   type StudioCommand,
 } from './commands';
 import { buildLinkageIndex, formatKeySignature, spelledPitchToMidi } from './linkageIndex';
@@ -92,6 +97,7 @@ interface StudioState {
   currentTimeMs: number;
   playbackRate: number;
   abBlend: number;
+  synthVolume: number;
   loopEnabled: boolean;
   loopStartMs: number;
   loopEndMs: number;
@@ -115,6 +121,8 @@ interface StudioState {
   libraryTagFilter: string | null;
   isRequantizing: boolean;
   copilotSettings: CopilotSettings;
+  copilotRuntimeApiKey: string;
+  copilotError: string | null;
   transcriptionSettings: TranscriptionProviderSettings;
   copilotSuggestions: CopilotSuggestion[];
   isCopilotBusy: boolean;
@@ -143,6 +151,7 @@ interface StudioState {
   setCurrentTimeMs: (ms: number) => void;
   setPlaybackRate: (rate: number) => void;
   setAbBlend: (blend: number) => void;
+  setSynthVolume: (vol: number) => void;
   flipAbBlend: () => void;
   setLoopEnabled: (enabled: boolean) => void;
   setLoopRange: (startMs: number, endMs: number) => void;
@@ -193,12 +202,18 @@ interface StudioState {
     override: TimeSignature | null,
     applyImmediately?: boolean,
   ) => Promise<void>;
+  setMeasureKeySignature: (measureNumber: number, keySignature: KeySignature | null) => void;
+  setMeasureTimeSignature: (measureNumber: number, timeSignature: TimeSignature | null) => void;
+  setTempo: (options: SetTempoCommandOptions) => void;
+  clearMeasureTempo: (measureNumber: number) => void;
   requantizeUnlockedMeasures: () => Promise<void>;
 
   // M5 Copilot & Settings
   updateCopilotSettings: (patch: Partial<CopilotSettings>) => void;
+  setCopilotRuntimeApiKey: (apiKey: string) => void;
+  clearCopilotError: () => void;
   updateTranscriptionSettings: (patch: Partial<TranscriptionProviderSettings>) => void;
-  saveCopilotSettingsToBackend: () => Promise<void>;
+  saveCopilotSettingsToBackend: (apiKeyOverride?: string) => Promise<boolean>;
   runCopilotPolish: () => Promise<void>;
   askCopilot: (prompt: string) => Promise<void>;
   acceptCopilotSuggestion: (suggestionId: string) => void;
@@ -238,6 +253,29 @@ const DEFAULT_TRANSCRIPTION_SETTINGS: TranscriptionProviderSettings = {
   executionDevice: 'auto',
 };
 
+const ACTIVE_PROJECT_STORAGE_KEY = 'rubato_active_project_id';
+
+function readRememberedProjectId(): string | null {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      return window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+  return null;
+}
+
+function writeRememberedProjectId(projectId: string): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, projectId);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
 let toastCounter = 0;
 
 export const useStudioStore = create<StudioState>()(
@@ -265,6 +303,7 @@ export const useStudioStore = create<StudioState>()(
     currentTimeMs: 0,
     playbackRate: 1.0,
     abBlend: 0.75,
+    synthVolume: 1.25,
     loopEnabled: false,
     loopStartMs: 0,
     loopEndMs: Math.min(14_000, initialDurationMs),
@@ -286,6 +325,8 @@ export const useStudioStore = create<StudioState>()(
     libraryTagFilter: null,
     isRequantizing: false,
     copilotSettings: DEFAULT_COPILOT_SETTINGS,
+    copilotRuntimeApiKey: '',
+    copilotError: null,
     transcriptionSettings: DEFAULT_TRANSCRIPTION_SETTINGS,
     copilotSuggestions: [],
     isCopilotBusy: false,
@@ -396,6 +437,11 @@ export const useStudioStore = create<StudioState>()(
     setAbBlend: (blend) =>
       set((s) => {
         s.abBlend = Math.max(0, Math.min(1, Math.round(blend * 100) / 100));
+      }),
+
+    setSynthVolume: (vol) =>
+      set((s) => {
+        s.synthVolume = Math.max(0, Math.min(2, Math.round((Number.isFinite(vol) ? vol : 1.25) * 100) / 100));
       }),
 
     flipAbBlend: () =>
@@ -1009,6 +1055,52 @@ export const useStudioStore = create<StudioState>()(
       }
     },
 
+    setMeasureKeySignature: (measureNumber, keySignature) => {
+      const state = get();
+      const cmd = createSetMeasureKeySignatureCommand(
+        state.activeProject,
+        measureNumber,
+        keySignature,
+      );
+      if (!cmd) return;
+      state.executeCommand(cmd);
+      const label = keySignature
+        ? `Key change at Bar ${measureNumber}: ${formatKeySignature(keySignature.fifths, keySignature.mode)}`
+        : `Cleared key change at Bar ${measureNumber}`;
+      state.pushToast('success', label, 'Re-spelled forward until next key change (Cmd/Ctrl+Z to undo)');
+    },
+
+    setMeasureTimeSignature: (measureNumber, timeSignature) => {
+      const state = get();
+      const cmd = createSetMeasureTimeSignatureCommand(
+        state.activeProject,
+        measureNumber,
+        timeSignature,
+      );
+      if (!cmd) return;
+      state.executeCommand(cmd);
+      const label = timeSignature
+        ? `Time signature at Bar ${measureNumber}: ${timeSignature.numerator}/${timeSignature.denominator}`
+        : `Cleared time signature change at Bar ${measureNumber}`;
+      state.pushToast('success', label, 'Applied forward until next meter change (Cmd/Ctrl+Z to undo)');
+    },
+
+    setTempo: (options) => {
+      const state = get();
+      const cmd = createSetTempoCommand(state.activeProject, options);
+      if (!cmd) return;
+      state.executeCommand(cmd);
+      state.pushToast('success', cmd.description, 'Cmd/Ctrl+Z to undo');
+    },
+
+    clearMeasureTempo: (measureNumber) => {
+      const state = get();
+      const cmd = createClearMeasureTempoCommand(state.activeProject, measureNumber);
+      if (!cmd) return;
+      state.executeCommand(cmd);
+      state.pushToast('success', cmd.description, 'Cmd/Ctrl+Z to undo');
+    },
+
     requantizeUnlockedMeasures: async () => {
       const state = get();
       const projectId = state.activeProject.manifest.projectId;
@@ -1107,6 +1199,18 @@ export const useStudioStore = create<StudioState>()(
     updateCopilotSettings: (patch) =>
       set((s) => {
         Object.assign(s.copilotSettings, patch);
+        s.copilotError = null;
+      }),
+
+    setCopilotRuntimeApiKey: (apiKey) =>
+      set((s) => {
+        s.copilotRuntimeApiKey = apiKey;
+        s.copilotError = null;
+      }),
+
+    clearCopilotError: () =>
+      set((s) => {
+        s.copilotError = null;
       }),
 
     updateTranscriptionSettings: (patch) =>
@@ -1114,22 +1218,41 @@ export const useStudioStore = create<StudioState>()(
         Object.assign(s.transcriptionSettings, patch);
       }),
 
-    saveCopilotSettingsToBackend: async () => {
+    saveCopilotSettingsToBackend: async (apiKeyOverride) => {
       const state = get();
+      const effectiveApiKey = (apiKeyOverride ?? state.copilotRuntimeApiKey).trim();
+      if (apiKeyOverride !== undefined && apiKeyOverride !== state.copilotRuntimeApiKey) {
+        set((s) => {
+          s.copilotRuntimeApiKey = apiKeyOverride;
+        });
+      }
       try {
         if (state.backendConnected) {
-          await updateCopilotConfigApi(state.copilotSettings);
+          await updateCopilotConfigApi(
+            state.copilotSettings,
+            effectiveApiKey || undefined,
+          );
         }
-      } catch {
-        // Offline local save is still kept in client state
+        set((s) => {
+          s.copilotError = null;
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set((s) => {
+          s.copilotError = msg;
+        });
+        state.pushToast('error', 'Failed to save Copilot settings', msg);
+        return false;
       }
+      const keyNote = effectiveApiKey ? ' · API key active in memory' : '';
       state.pushToast(
         'success',
         'Studio settings saved',
         state.copilotSettings.enabled
-          ? `Copilot: ${state.copilotSettings.provider} (${state.copilotSettings.model || 'default'})`
+          ? `Copilot: ${state.copilotSettings.provider} (${state.copilotSettings.model || 'default'})${keyNote}`
           : 'Copilot disabled · 100% offline local mode',
       );
+      return true;
     },
 
     runCopilotPolish: async () => {
@@ -1145,27 +1268,46 @@ export const useStudioStore = create<StudioState>()(
 
       set((s) => {
         s.isCopilotBusy = true;
+        s.copilotError = null;
       });
 
       const projectId = state.activeProject.manifest.projectId;
-      try {
-        if (state.backendConnected) {
-          await updateCopilotConfigApi(state.copilotSettings);
+      if (state.backendConnected) {
+        try {
+          await updateCopilotConfigApi(
+            state.copilotSettings,
+            state.copilotRuntimeApiKey.trim() || undefined,
+          );
           const data = await copilotPolishApi(
             projectId,
             state.copilotSettings.allowAudioExcerpts,
           );
+          const suggestions = data.suggestions ?? [];
           set((s) => {
-            s.copilotSuggestions = data.suggestions ?? [];
+            s.copilotSuggestions = suggestions;
             s.isCopilotBusy = false;
+            s.copilotError = null;
           });
+          if (suggestions.length === 0) {
+            state.pushToast(
+              'info',
+              'No polish patches suggested',
+              'Your score already looks clean to the active Copilot model.',
+            );
+          }
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set((s) => {
+            s.isCopilotBusy = false;
+            s.copilotError = msg;
+          });
+          state.pushToast('error', 'Copilot polish failed', msg);
           return;
         }
-      } catch {
-        // Fallback preview suggestion
       }
 
-      // Deterministic offline preview suggestions (still gated behind explicit user opt-in!)
+      // Deterministic offline preview suggestions (only when backend is offline)
       const previewSuggestions: CopilotSuggestion[] = [
         {
           suggestionId: `sug_expr_${Date.now()}`,
@@ -1230,25 +1372,40 @@ export const useStudioStore = create<StudioState>()(
 
       set((s) => {
         s.isCopilotBusy = true;
+        s.copilotError = null;
       });
 
       const projectId = state.activeProject.manifest.projectId;
-      try {
-        if (state.backendConnected) {
-          await updateCopilotConfigApi(state.copilotSettings);
+      if (state.backendConnected) {
+        try {
+          await updateCopilotConfigApi(
+            state.copilotSettings,
+            state.copilotRuntimeApiKey.trim() || undefined,
+          );
           const data = await copilotAskApi(
             projectId,
             prompt,
             state.copilotSettings.allowAudioExcerpts,
           );
+          const incoming = data.suggestions ?? [];
           set((s) => {
-            s.copilotSuggestions = [...(data.suggestions ?? []), ...s.copilotSuggestions];
+            s.copilotSuggestions = [...incoming, ...s.copilotSuggestions];
             s.isCopilotBusy = false;
+            s.copilotError = null;
           });
+          if (incoming.length === 0) {
+            state.pushToast('info', 'Copilot returned no editable patches for that prompt');
+          }
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          set((s) => {
+            s.isCopilotBusy = false;
+            s.copilotError = msg;
+          });
+          state.pushToast('error', 'Copilot request failed', msg);
           return;
         }
-      } catch {
-        // Offline preview fallback
       }
 
       const customSug: CopilotSuggestion = {
@@ -1336,10 +1493,7 @@ export const useStudioStore = create<StudioState>()(
       try {
         const list = await listProjectsApi();
         if (list.length > 0) {
-          const rememberedId =
-            typeof window !== 'undefined'
-              ? window.sessionStorage.getItem('rubato_active_project_id')
-              : null;
+          const rememberedId = readRememberedProjectId();
           const targetId =
             rememberedId && list.some((p) => p.projectId === rememberedId)
               ? rememberedId
@@ -1394,9 +1548,7 @@ export const useStudioStore = create<StudioState>()(
 
     selectProject: async (projectId) => {
       const state = get();
-      if (typeof window !== 'undefined') {
-        window.sessionStorage.setItem('rubato_active_project_id', projectId);
-      }
+      writeRememberedProjectId(projectId);
       if (projectId === state.activeProject.manifest.projectId && !state.backendConnected) return;
 
       if (state.backendConnected) {
@@ -1436,9 +1588,7 @@ export const useStudioStore = create<StudioState>()(
             composer: composer || 'Rubato Studio',
           });
           const summary = buildSummaryFromBundle(created);
-          if (typeof window !== 'undefined') {
-            window.sessionStorage.setItem('rubato_active_project_id', created.manifest.projectId);
-          }
+          writeRememberedProjectId(created.manifest.projectId);
           set((s) => {
             s.projectCache[created.manifest.projectId] = created;
             s.projects = [summary, ...s.projects.filter((p) => p.projectId !== created.manifest.projectId)];
@@ -1522,9 +1672,7 @@ export const useStudioStore = create<StudioState>()(
     },
 
     replaceActiveProject: (bundle) => {
-      if (typeof window !== 'undefined') {
-        window.sessionStorage.setItem('rubato_active_project_id', bundle.manifest.projectId);
-      }
+      writeRememberedProjectId(bundle.manifest.projectId);
       set((s) => {
         const id = bundle.manifest.projectId;
         s.activeProject = bundle;

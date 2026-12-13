@@ -11,6 +11,7 @@ import {
   SlidersHorizontal,
   Square,
   Undo2,
+  Volume2,
 } from 'lucide-react';
 import { useStudioStore } from '@/store/useStudioStore';
 
@@ -47,6 +48,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   const setPlaybackRate = useStudioStore((s) => s.setPlaybackRate);
   const abBlend = useStudioStore((s) => s.abBlend);
   const setAbBlend = useStudioStore((s) => s.setAbBlend);
+  const synthVolume = useStudioStore((s) => s.synthVolume);
+  const setSynthVolume = useStudioStore((s) => s.setSynthVolume);
   const flipAbBlend = useStudioStore((s) => s.flipAbBlend);
   const loopEnabled = useStudioStore((s) => s.loopEnabled);
   const setLoopEnabled = useStudioStore((s) => s.setLoopEnabled);
@@ -177,6 +180,28 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           >
             B
           </button>
+        </div>
+
+        {/* Grand Piano Synth Volume Boost (0%-200%) */}
+        <div
+          className="flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1"
+          title="Grand Piano Synth Volume (0%–200%)"
+        >
+          <Volume2 className="h-3 w-3 text-[#E5A93C]" />
+          <input
+            type="range"
+            aria-label="Synth Volume"
+            data-testid="synth-volume-slider"
+            min={0}
+            max={2}
+            step={0.05}
+            value={synthVolume}
+            onChange={(e) => setSynthVolume(Number(e.target.value))}
+            className="h-1 w-16 accent-[#E5A93C] cursor-pointer"
+          />
+          <span className="w-8 text-right font-mono-tabular text-[10px] text-[#D5D9E4]">
+            {Math.round(synthVolume * 100)}%
+          </span>
         </div>
 
         {/* RH / LH Solo Toggles */}
