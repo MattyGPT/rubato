@@ -8,7 +8,7 @@ import platform
 import secrets
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -509,3 +509,21 @@ def create_app(
         )
 
     return app
+
+
+class _LazyASGIApp:
+    """Lazy ASGI entrypoint for `uvicorn rubato.api.app:app` without import-time I/O."""
+
+    def __init__(self) -> None:
+        self._app: FastAPI | None = None
+
+    def _ensure(self) -> FastAPI:
+        if self._app is None:
+            self._app = create_app()
+        return self._app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        await self._ensure()(scope, receive, send)
+
+
+app = _LazyASGIApp()

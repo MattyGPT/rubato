@@ -1,0 +1,78 @@
+{
+  "name": "rubato-desktop",
+  "version": "0.1.0",
+  "description": "Rubato — Thin Electron Desktop Shell (M6) for the local-first acoustic piano studio",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json && electron .",
+    "package:linux": "tsc -p tsconfig.json && electron-builder --linux AppImage",
+    "package:mac": "tsc -p tsconfig.json && electron-builder --mac dmg",
+    "package:win": "tsc -p tsconfig.json && electron-builder --win nsis"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.8.2"
+  },
+  "build": {
+    "appId": "studio.rubato.desktop",
+    "productName": "Rubato",
+    "directories": {
+      "output": "out"
+    },
+    "files": [
+      "dist/**/*",
+      "../frontend/dist/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../backend",
+        "to": "backend",
+        "filter": [
+          "rubato/**/*",
+          "pyproject.toml",
+          "uv.lock",
+          ".python-version"
+        ]
+      }
+    ],
+    "fileAssociations": [
+      {
+        "ext": "pscribe",
+        "name": "Rubato Piano Project",
+        "description": "Rubato Non-Destructive Piano Studio Project",
+        "mimeType": "application/vnd.rubato.pscribe+zip",
+        "role": "Editor"
+      },
+      {
+        "ext": "musicxml",
+        "name": "MusicXML Score",
+        "description": "MusicXML 4.0 Sheet Music Document",
+        "mimeType": "application/vnd.recordare.musicxml+xml",
+        "role": "Editor"
+      },
+      {
+        "ext": "mxl",
+        "name": "Compressed MusicXML Score",
+        "description": "Compressed MusicXML 4.0 Archive",
+        "mimeType": "application/vnd.recordare.musicxml",
+        "role": "Editor"
+      }
+    ],
+    "linux": {
+      "target": ["AppImage"],
+      "category": "AudioVideo;Music"
+    },
+    "mac": {
+      "target": ["dmg"],
+      "category": "public.app-category.music",
+      "hardenedRuntime": true
+    },
+    "win": {
+      "target": ["nsis"]
+    }
+  }
+}
