@@ -55,6 +55,8 @@ ProjectCommandType = Literal[
     "update_page_setup",
     "update_musicality_params",
     "move_beat_anchor",
+    "set_measure_key_signature",
+    "set_measure_time_signature",
     "apply_copilot_patch",
     "snapshot",
 ]
@@ -556,7 +558,9 @@ class ProjectCommand(RubatoModel):
 
 class CopilotSuggestion(RubatoModel):
     suggestion_id: str = Field(min_length=1)
-    scope: Literal["expression", "chords", "slurs", "hand_split", "cleanup", "tempo_text"]
+    scope: Literal[
+        "expression", "chords", "slurs", "hand_split", "cleanup", "tempo_text", "meter_key"
+    ]
     title: str
     rationale: str
     start_measure: int = Field(ge=0)

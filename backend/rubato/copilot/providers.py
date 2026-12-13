@@ -43,7 +43,8 @@ Respond ONLY with a valid JSON object matching this exact schema:
 {
   "suggestions": [
     {
-      "scope": "tempo_text" | "chords" | "expression" | "slurs" | "hand_split" | "cleanup",
+      "scope": "tempo_text" | "chords" | "expression" | "slurs"
+               | "hand_split" | "cleanup" | "meter_key",
       "title": "Short summary (max 80 chars)",
       "rationale": "Concise musical justification",
       "startMeasure": 1,
@@ -51,7 +52,8 @@ Respond ONLY with a valid JSON object matching this exact schema:
       "commands": [
         {
           "commandType": "update_metadata" | "add_spanner" | "move_note_staff"
-                         | "modify_note_pitch" | "apply_copilot_patch",
+                         | "modify_note_pitch" | "set_measure_key_signature"
+                         | "set_measure_time_signature" | "apply_copilot_patch",
           "description": "Human-readable change",
           "payload": { ... }
         }
@@ -64,6 +66,10 @@ Rules:
 - Emit ONLY non-destructive reviewable diff patches.
 - Never invent noteIds not present in the provided score summary.
 - Keep startMeasure and endMeasure strictly within the score's measure range.
+- For set_measure_key_signature: payload is
+  {"measureNumber": int, "keySignature": {"fifths": -7..7, "mode": "major"|"minor"}}.
+- For set_measure_time_signature: payload is
+  {"measureNumber": int, "timeSignature": {"numerator": 1..32, "denominator": 1|2|4|8|16|32}}.
 - For apply_copilot_patch, payload.op must be one of:
   set_tempo_text, set_chord_symbol, refine_chord_symbol,
   add_dynamic, add_articulation, add_slur, set_character_direction.
@@ -155,6 +161,7 @@ def _build_user_prompt(
     score_ctx: dict[str, Any],
     user_prompt: str | None,
     allowed_scopes: set[str],
+    preserve_played_pitches: bool = True,
 ) -> str:
     task = (
         user_prompt.strip()
@@ -165,8 +172,17 @@ def _build_user_prompt(
             "tasteful phrasing slurs or dynamic nuance."
         )
     )
+    pitch_rule = (
+        "CRITICAL CONSTRAINT (preservePlayedPitches=true): NEVER alter the sounding MIDI piano "
+        "key of any note the pianist played (protect all intentional chromatic, natural, blue, "
+        "and jazz notes). You may ONLY use modify_note_pitch for enharmonic respelling of the "
+        "exact same piano key (e.g., F#4 <-> Gb4).\n"
+        if preserve_played_pitches
+        else "Pitch edits are permitted when musically justified (preservePlayedPitches=false).\n"
+    )
     return (
         f"Allowed scopes: {sorted(allowed_scopes)}\n"
+        f"{pitch_rule}"
         f"User instruction: {task}\n\n"
         f"Score summary JSON:\n{json.dumps(score_ctx, separators=(',', ':'))}"
     )
@@ -298,6 +314,84 @@ class MusicalityCopilotClient:
         except Exception as exc:
             return {"ok": False, "provider": cfg.provider, "message": str(exc)}
 
+    def list_models(
+        self,
+        *,
+        provider_override: str | None = None,
+        endpoint_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Discover available models from an Ollama or OpenAI-compatible LAN/Tailscale host.
+
+        Makes zero network calls when Copilot is disabled and no explicit endpoint/provider
+        override is requested.
+        """
+        cfg = self.state.settings
+        provider = provider_override or cfg.provider
+        if provider == "disabled" or (not cfg.enabled and not provider_override):
+            return {
+                "ok": False,
+                "models": [],
+                "detail": "Copilot is disabled (offline mode). No network calls were made.",
+            }
+
+        api_key = self.state.resolve_api_key()
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        try:
+            with self._client(timeout=min(8.0, cfg.timeout_seconds)) as client:
+                if provider == "ollama":
+                    base = (
+                        endpoint_override or cfg.endpoint_url or "http://127.0.0.1:11434"
+                    ).rstrip("/")
+                    resp = client.get(f"{base}/api/tags", headers=headers)
+                    resp.raise_for_status()
+                    raw_models = resp.json().get("models", [])
+                    models = [
+                        str(m.get("name"))
+                        for m in raw_models
+                        if isinstance(m, dict) and m.get("name")
+                    ]
+                    return {
+                        "ok": True,
+                        "models": models,
+                        "detail": f"Found {len(models)} Ollama model(s) at {base}.",
+                    }
+
+                if provider in ("openai_compatible", "openai"):
+                    default_base = (
+                        "https://api.openai.com/v1"
+                        if provider == "openai"
+                        else "http://127.0.0.1:11434/v1"
+                    )
+                    base = (endpoint_override or cfg.endpoint_url or default_base).rstrip("/")
+                    resp = client.get(f"{base}/models", headers=headers)
+                    resp.raise_for_status()
+                    raw_data = resp.json().get("data", [])
+                    models = [
+                        str(m.get("id"))
+                        for m in raw_data
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+                    return {
+                        "ok": True,
+                        "models": models,
+                        "detail": f"Found {len(models)} model(s) at {base}.",
+                    }
+
+                return {
+                    "ok": False,
+                    "models": [],
+                    "detail": (
+                        f"Model listing is supported for ollama and openai_compatible "
+                        f"(got {provider!r})."
+                    ),
+                }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "models": [],
+                "detail": f"Failed to fetch models from {provider}: {exc}",
+            }
+
     def _invoke_provider_raw(
         self,
         prompt: str,
@@ -420,14 +514,25 @@ class MusicalityCopilotClient:
         user_prompt: str | None = None,
         audio_excerpt_path: Path | None = None,
         allowed_scopes: set[str] | None = None,
+        preserve_played_pitches: bool = True,
     ) -> PatchValidationResult:
         """Invoke the enabled LLM provider and return strictly validated diff patches."""
         self._ensure_enabled()
         scopes = allowed_scopes if allowed_scopes is not None else set(ALLOWED_SCOPES)
         score_ctx = build_symbolic_score_context(score, musicality)
-        prompt = _build_user_prompt(score_ctx, user_prompt, scopes)
+        prompt = _build_user_prompt(
+            score_ctx,
+            user_prompt,
+            scopes,
+            preserve_played_pitches=preserve_played_pitches,
+        )
         raw_response = self._invoke_provider_raw(prompt, audio_excerpt_path=audio_excerpt_path)
-        return validate_copilot_response(raw_response, score, allowed_scopes=scopes)
+        return validate_copilot_response(
+            raw_response,
+            score,
+            allowed_scopes=scopes,
+            preserve_played_pitches=preserve_played_pitches,
+        )
 
 
 def generate_offline_mock_suggestions(

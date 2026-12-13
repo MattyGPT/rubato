@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import platform
 import secrets
@@ -25,7 +26,8 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 from rubato import __version__
 from rubato.schema import (
@@ -103,6 +105,8 @@ def create_app(
     seed_sample: bool | None = None,
     sample_fixture_dir: Path | None = None,
     mount_extensions: bool = True,
+    serve_static: bool | None = None,
+    frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create a configured Rubato FastAPI application."""
     cfg = settings or RubatoSettings.from_env()
@@ -640,6 +644,71 @@ def create_app(
         _mount_optional_router(
             app, "rubato.copilot.router", "/api/copilot", auth_deps, mounted_routers
         )
+
+    # ------------------------------------------------------------------
+    # Standalone Zero-HMR Static Frontend Serving (RUBATO_SERVE_STATIC=1)
+    # ------------------------------------------------------------------
+
+    static_enabled = (
+        serve_static
+        if serve_static is not None
+        else os.environ.get("RUBATO_SERVE_STATIC", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    if static_enabled:
+        dist_env = os.environ.get("RUBATO_FRONTEND_DIST")
+        dist_dir = (
+            frontend_dist_dir
+            if frontend_dist_dir is not None
+            else (
+                Path(dist_env).expanduser()
+                if dist_env
+                else Path(__file__).resolve().parents[3] / "frontend" / "dist"
+            )
+        ).resolve()
+        index_html_path = dist_dir / "index.html"
+        if index_html_path.is_file():
+            assets_dir = dist_dir / "assets"
+            if assets_dir.is_dir():
+                app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+            def _render_index_with_token() -> HTMLResponse:
+                html = index_html_path.read_text(encoding="utf-8")
+                if cfg.auth_enabled:
+                    tok_js = json.dumps(cfg.auth_token)
+                    snippet = f"<script>window.__RUBATO_TOKEN__={tok_js};</script>"
+                    if "</head>" in html:
+                        html = html.replace("</head>", f"  {snippet}\n</head>", 1)
+                    else:
+                        html = f"{snippet}\n{html}"
+                return HTMLResponse(
+                    content=html,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            @app.get("/", include_in_schema=False)
+            def serve_index_root() -> HTMLResponse:
+                return _render_index_with_token()
+
+            @app.get("/{full_path:path}", include_in_schema=False)
+            def serve_static_or_spa(full_path: str) -> Response:
+                if (
+                    full_path == "api"
+                    or full_path.startswith("api/")
+                    or full_path == "ws"
+                    or full_path.startswith("ws/")
+                ):
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+                candidate = (dist_dir / full_path).resolve()
+                try:
+                    candidate.relative_to(dist_dir)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid static path."
+                    ) from exc
+                if candidate.is_file():
+                    return FileResponse(candidate)
+                return _render_index_with_token()
 
     return app
 

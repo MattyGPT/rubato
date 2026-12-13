@@ -14,7 +14,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import Field
 
 from rubato.schema import CopilotSettings, RubatoModel
@@ -36,12 +36,14 @@ class CopilotConfigUpdateRequest(RubatoModel):
 class CopilotPolishRequest(RubatoModel):
     allowed_scopes: list[str] | None = None
     include_audio_excerpt: bool = False
+    preserve_played_pitches: bool = True
 
 
 class CopilotAskRequest(RubatoModel):
     prompt: str = Field(min_length=1, max_length=2000)
     allowed_scopes: list[str] | None = None
     include_audio_excerpt: bool = False
+    preserve_played_pitches: bool = True
 
 
 def _get_library(request: Request) -> ProjectLibrary:
@@ -94,6 +96,20 @@ async def test_copilot_connection() -> dict[str, Any]:
     return await asyncio.to_thread(client.test_connection)
 
 
+@router.get("/copilot/models")
+async def list_copilot_models(
+    provider: str | None = Query(default=None),
+    endpoint_url: str | None = Query(default=None, alias="endpointUrl"),
+) -> dict[str, Any]:
+    """List models from LAN/Tailscale Ollama or OpenAI-compatible hosts (0 calls if disabled)."""
+    client = get_copilot_client()
+    return await asyncio.to_thread(
+        client.list_models,
+        provider_override=provider,
+        endpoint_override=endpoint_url,
+    )
+
+
 @router.post("/projects/{project_id}/copilot/polish")
 async def copilot_polish_project(
     project_id: str,
@@ -128,6 +144,7 @@ async def copilot_polish_project(
             user_prompt=None,
             audio_excerpt_path=audio_path,
             allowed_scopes=scopes,
+            preserve_played_pitches=req.preserve_played_pitches,
         )
     except CopilotDisabledError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -174,6 +191,7 @@ async def copilot_ask_project(
             user_prompt=req.prompt,
             audio_excerpt_path=audio_path,
             allowed_scopes=scopes,
+            preserve_played_pitches=req.preserve_played_pitches,
         )
     except CopilotDisabledError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

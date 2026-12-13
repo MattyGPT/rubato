@@ -25,7 +25,7 @@ from rubato.schema import (
 )
 
 ALLOWED_SCOPES: frozenset[str] = frozenset(
-    {"expression", "chords", "slurs", "hand_split", "cleanup", "tempo_text"}
+    {"expression", "chords", "slurs", "hand_split", "cleanup", "tempo_text", "meter_key"}
 )
 ALLOWED_COMMAND_TYPES: frozenset[str] = frozenset(
     {
@@ -34,9 +34,21 @@ ALLOWED_COMMAND_TYPES: frozenset[str] = frozenset(
         "update_spanner",
         "move_note_staff",
         "modify_note_pitch",
+        "set_measure_key_signature",
+        "set_measure_time_signature",
         "apply_copilot_patch",
     }
 )
+ALLOWED_TIME_SIG_DENOMINATORS: frozenset[int] = frozenset({1, 2, 4, 8, 16, 32})
+STEP_TO_SEMITONE: dict[str, int] = {
+    "C": 0,
+    "D": 2,
+    "E": 4,
+    "F": 5,
+    "G": 7,
+    "A": 9,
+    "B": 11,
+}
 ALLOWED_METADATA_FIELDS: frozenset[str] = frozenset(
     {"title", "subtitle", "tempoText", "tempo_text", "tags"}
 )
@@ -94,12 +106,22 @@ def extract_json_payload(raw_text: str) -> Any:
         return json.loads(text[start : end + 1])
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _spelled_to_midi(step: str, alter: int, octave: int) -> int:
+    return (octave + 1) * 12 + STEP_TO_SEMITONE[step] + alter
+
+
 def _validate_command(
     raw_cmd: Any,
     *,
     valid_note_ids: set[str],
+    note_midi_by_id: dict[str, int],
     max_measure: int,
     cmd_index: int,
+    preserve_played_pitches: bool = True,
 ) -> tuple[ProjectCommand | None, str | None]:
     """Validate a single candidate command against strict non-destructive rules."""
     if not isinstance(raw_cmd, dict):
@@ -139,11 +161,102 @@ def _validate_command(
         octave = pitch.get("octave")
         if (
             step not in ALLOWED_PITCH_STEPS
+            or not _is_strict_int(alter)
             or alter not in (-2, -1, 0, 1, 2)
-            or not isinstance(octave, int)
+            or not _is_strict_int(octave)
             or not (0 <= octave <= 8)
         ):
             return None, f"modify_note_pitch invalid pitch {pitch!r}"
+        if preserve_played_pitches:
+            orig_midi = note_midi_by_id.get(note_id)
+            new_midi = _spelled_to_midi(step, alter, octave)
+            if orig_midi is not None and new_midi != orig_midi:
+                return (
+                    None,
+                    f"modify_note_pitch rejected (preservePlayedPitches=True): note {note_id!r} "
+                    f"sounding MIDI {orig_midi} cannot be altered to {new_midi}; "
+                    f"only enharmonic respelling is allowed.",
+                )
+
+    elif cmd_type == "set_measure_key_signature":
+        m = payload.get("measureNumber", payload.get("measure"))
+        if not _is_strict_int(m) or m < 1 or m > max_measure:
+            return (
+                None,
+                f"set_measure_key_signature measure {m!r} out of bounds 1..{max_measure}",
+            )
+        has_ks_key = "keySignature" in payload or "key_signature" in payload
+        raw_ks = (
+            payload.get("keySignature", payload.get("key_signature"))
+            if has_ks_key
+            else (
+                {"fifths": payload.get("fifths"), "mode": payload.get("mode", "major")}
+                if "fifths" in payload
+                else None
+            )
+        )
+        if raw_ks is None:
+            if m == 1:
+                return None, "set_measure_key_signature cannot clear Bar 1 key signature."
+            payload = {"measureNumber": m, "keySignature": None}
+        else:
+            if not isinstance(raw_ks, dict):
+                return None, "set_measure_key_signature keySignature must be an object or null."
+            fifths = raw_ks.get("fifths")
+            mode = raw_ks.get("mode", "major")
+            if not _is_strict_int(fifths) or not (-7 <= fifths <= 7):
+                return None, f"set_measure_key_signature invalid fifths {fifths!r} (must be -7..7)"
+            if mode not in ("major", "minor"):
+                return None, f"set_measure_key_signature invalid mode {mode!r}"
+            payload = {
+                "measureNumber": m,
+                "keySignature": {"fifths": fifths, "mode": mode},
+            }
+
+    elif cmd_type == "set_measure_time_signature":
+        m = payload.get("measureNumber", payload.get("measure"))
+        if not _is_strict_int(m) or m < 1 or m > max_measure:
+            return (
+                None,
+                f"set_measure_time_signature measure {m!r} out of bounds 1..{max_measure}",
+            )
+        has_ts_key = "timeSignature" in payload or "time_signature" in payload
+        raw_ts = (
+            payload.get("timeSignature", payload.get("time_signature"))
+            if has_ts_key
+            else (
+                {
+                    "numerator": payload.get("numerator"),
+                    "denominator": payload.get("denominator"),
+                }
+                if "numerator" in payload
+                else None
+            )
+        )
+        if raw_ts is None:
+            if m == 1:
+                return None, "set_measure_time_signature cannot clear Bar 1 time signature."
+            payload = {"measureNumber": m, "timeSignature": None}
+        else:
+            if not isinstance(raw_ts, dict):
+                return None, "set_measure_time_signature timeSignature must be an object or null."
+            num = raw_ts.get("numerator")
+            den = raw_ts.get("denominator")
+            if not _is_strict_int(num) or not (1 <= num <= 32):
+                return (
+                    None,
+                    f"set_measure_time_signature invalid numerator {num!r} (must be 1..32)",
+                )
+            if not _is_strict_int(den) or den not in ALLOWED_TIME_SIG_DENOMINATORS:
+                return (
+                    None,
+                    f"set_measure_time_signature invalid denominator {den!r} "
+                    f"(must be one of 1, 2, 4, 8, 16, 32)",
+                )
+            payload = {
+                "measureNumber": m,
+                "timeSignature": {"numerator": num, "denominator": den},
+            }
 
     elif cmd_type in ("add_spanner", "update_spanner"):
         kind = payload.get("kind")
@@ -208,6 +321,7 @@ def validate_copilot_response(
     score: ScoreDocument,
     *,
     allowed_scopes: set[str] | None = None,
+    preserve_played_pitches: bool = True,
 ) -> PatchValidationResult:
     """Parse and strictly validate LLM Copilot JSON into safe ``CopilotSuggestion[]``."""
     result = PatchValidationResult()
@@ -236,6 +350,11 @@ def validate_copilot_response(
 
     max_measure = max((m.measure_number for m in score.measures), default=1)
     valid_note_ids = {n.note_id for m in score.measures for n in m.notes}
+    note_midi_by_id = {
+        n.note_id: _spelled_to_midi(n.pitch.step, n.pitch.alter, n.pitch.octave)
+        for m in score.measures
+        for n in m.notes
+    }
 
     for idx, item in enumerate(raw_suggestions):
         if not isinstance(item, dict):
@@ -272,8 +391,10 @@ def validate_copilot_response(
             cmd, err = _validate_command(
                 rc,
                 valid_note_ids=valid_note_ids,
+                note_midi_by_id=note_midi_by_id,
                 max_measure=max_measure,
                 cmd_index=c_idx,
+                preserve_played_pitches=preserve_played_pitches,
             )
             if err is not None:
                 cmd_errors.append(err)

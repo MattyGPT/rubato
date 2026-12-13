@@ -72,6 +72,8 @@ export type ProjectCommandType =
   | "update_page_setup"
   | "update_musicality_params"
   | "move_beat_anchor"
+  | "set_measure_key_signature"
+  | "set_measure_time_signature"
   | "apply_copilot_patch"
   | "snapshot";
 
@@ -568,7 +570,14 @@ export interface ProjectCommand {
 
 export interface CopilotSuggestion {
   suggestionId: string;
-  scope: "expression" | "chords" | "slurs" | "hand_split" | "cleanup" | "tempo_text";
+  scope:
+    | "expression"
+    | "chords"
+    | "slurs"
+    | "hand_split"
+    | "cleanup"
+    | "tempo_text"
+    | "meter_key";
   title: string;
   rationale: string;
   startMeasure: number;
