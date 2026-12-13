@@ -29,6 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from rubato import __version__
 from rubato.schema import (
     HealthResponse,
+    PinnedOverrides,
     ProjectBundle,
     ProjectCommand,
     ProjectCreateRequest,
@@ -41,6 +42,18 @@ from rubato.storage import (
     ProjectLibrary,
     ProjectNotFoundError,
     PscribeFormatError,
+)
+from rubato.storage.history import (
+    PinsUpdateRequest,
+    SnapshotCreateRequest,
+    SnapshotNotFoundError,
+    SnapshotSummary,
+    VersionSnapshot,
+    apply_pins_update,
+    create_snapshot,
+    delete_snapshot,
+    list_snapshots,
+    restore_snapshot,
 )
 
 from .config import RubatoSettings
@@ -326,6 +339,123 @@ def create_app(
         return saved
 
     # ------------------------------------------------------------------
+    # Named Version Snapshots & Measure/Note Pinning
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/projects/{project_id}/snapshots",
+        response_model=list[SnapshotSummary],
+        dependencies=auth_deps,
+        tags=["history"],
+    )
+    def get_project_snapshots(project_id: str) -> list[SnapshotSummary]:
+        try:
+            library.get_project(project_id)
+            return list_snapshots(library.get_project_dir(project_id))
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/projects/{project_id}/snapshots",
+        response_model=VersionSnapshot,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=auth_deps,
+        tags=["history"],
+    )
+    def create_project_snapshot(
+        project_id: str,
+        req: SnapshotCreateRequest,
+    ) -> VersionSnapshot:
+        try:
+            bundle = library.get_project(project_id)
+            return create_snapshot(
+                library.get_project_dir(project_id),
+                bundle,
+                name=req.name,
+                description=req.description,
+            )
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/projects/{project_id}/snapshots/{snapshot_id}/restore",
+        response_model=ProjectBundle,
+        dependencies=auth_deps,
+        tags=["history"],
+    )
+    async def restore_project_snapshot(project_id: str, snapshot_id: str) -> ProjectBundle:
+        try:
+            bundle = library.get_project(project_id)
+            restored = restore_snapshot(library.get_project_dir(project_id), bundle, snapshot_id)
+        except (InvalidProjectIdError, PscribeFormatError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (ProjectNotFoundError, SnapshotNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(
+            project_id,
+            "snapshot_restored",
+            {"snapshotId": snapshot_id, "updatedAtIso": restored.manifest.updated_at_iso},
+        )
+        return restored
+
+    @app.delete(
+        "/api/projects/{project_id}/snapshots/{snapshot_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        dependencies=auth_deps,
+        tags=["history"],
+    )
+    def delete_project_snapshot(project_id: str, snapshot_id: str) -> Response:
+        try:
+            library.get_project(project_id)
+            delete_snapshot(library.get_project_dir(project_id), snapshot_id)
+        except (InvalidProjectIdError, PscribeFormatError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (ProjectNotFoundError, SnapshotNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @app.get(
+        "/api/projects/{project_id}/pins",
+        response_model=PinnedOverrides,
+        dependencies=auth_deps,
+        tags=["history"],
+    )
+    def get_project_pins(project_id: str) -> PinnedOverrides:
+        try:
+            return library.get_project(project_id).pinned_overrides
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.put(
+        "/api/projects/{project_id}/pins",
+        response_model=ProjectBundle,
+        dependencies=auth_deps,
+        tags=["history"],
+    )
+    async def update_project_pins(project_id: str, req: PinsUpdateRequest) -> ProjectBundle:
+        try:
+            bundle = library.get_project(project_id)
+            updated = apply_pins_update(library.get_project_dir(project_id), bundle, req)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(
+            project_id,
+            "pins_updated",
+            {"pinnedMeasures": updated.pinned_overrides.pinned_measure_numbers},
+        )
+        return updated
+
+    # ------------------------------------------------------------------
     # WebSocket Project Event Hub (/ws/{project_id})
     # ------------------------------------------------------------------
 
@@ -368,5 +498,14 @@ def create_app(
     if mount_extensions:
         _mount_optional_router(app, "rubato.audio.router", "/api/audio", auth_deps, mounted_routers)
         _mount_optional_router(app, "rubato.ml.router", "/api/ml", auth_deps, mounted_routers)
+        _mount_optional_router(
+            app, "rubato.musicality.router", "/api/musicality", auth_deps, mounted_routers
+        )
+        _mount_optional_router(
+            app, "rubato.export.router", "/api/projects", auth_deps, mounted_routers
+        )
+        _mount_optional_router(
+            app, "rubato.copilot.router", "/api/copilot", auth_deps, mounted_routers
+        )
 
     return app
