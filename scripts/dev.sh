@@ -2,8 +2,9 @@
 # Rubato — Turnkey Local Studio Launcher
 # Boots the authenticated Python 3.12 FastAPI backend and Vite React 19 Studio UI.
 # Usage:
-#   ./scripts/dev.sh           # Interactive local studio (Ctrl+C shuts down both cleanly)
-#   ./scripts/dev.sh --check   # Automated smoke check: boot, verify health+auth+UI, exit 0
+#   ./scripts/dev.sh                  # Interactive local studio (Ctrl+C shuts down both cleanly)
+#   RUBATO_AUTO_PORT=1 ./scripts/dev.sh  # Automatically pick free ports if 8765/5173 are busy
+#   ./scripts/dev.sh --check          # Automated smoke check: boot, verify health+auth+UI, exit 0
 
 set -euo pipefail
 
@@ -18,8 +19,58 @@ if [[ "${1:-}" == "--check" ]]; then
   CHECK_MODE=1
 fi
 
+RUBATO_AUTO_PORT="${RUBATO_AUTO_PORT:-0}"
+
 pick_free_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+port_in_use() {
+  local port="$1"
+  python3 - "$port" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.25)
+try:
+    in_use = s.connect_ex(("127.0.0.1", port)) == 0
+finally:
+    s.close()
+sys.exit(0 if in_use else 1)
+PY
+}
+
+describe_port_owner() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp "sport = :${port}" 2>/dev/null | tail -n +2 || true
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true
+  fi
+}
+
+ensure_port_available() {
+  local label="$1"
+  local var_name="$2"
+  local port="${!var_name}"
+  if port_in_use "${port}"; then
+    if [[ "${RUBATO_AUTO_PORT}" == "1" ]]; then
+      local new_port
+      new_port="$(pick_free_port)"
+      echo "Notice: ${label} port ${port} is already in use; RUBATO_AUTO_PORT=1 selected free port ${new_port}." >&2
+      printf -v "${var_name}" '%s' "${new_port}"
+      return 0
+    fi
+    local owner
+    owner="$(describe_port_owner "${port}")"
+    echo "Error: ${label} port 127.0.0.1:${port} is already in use (possible stale Rubato/uvicorn/vite process)." >&2
+    if [[ -n "${owner}" ]]; then
+      echo "Listening process:" >&2
+      echo "${owner}" >&2
+    fi
+    echo "Stop the existing process first, or run with RUBATO_AUTO_PORT=1 ./scripts/dev.sh (or ${var_name}=<free_port>)." >&2
+    exit 1
+  fi
 }
 
 if [[ "${CHECK_MODE}" -eq 1 ]]; then
@@ -33,6 +84,9 @@ else
   CLEANUP_DATA_DIR=0
 fi
 
+ensure_port_available "Rubato API" RUBATO_API_PORT
+ensure_port_available "Rubato Studio UI" RUBATO_UI_PORT
+
 RUBATO_AUTH_TOKEN="${RUBATO_AUTH_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
 export RUBATO_AUTH_TOKEN
 if [[ -n "${RUBATO_DATA_DIR:-}" ]]; then
@@ -44,17 +98,28 @@ UI_LOG="$(mktemp -t rubato-ui-XXXXXX.log)"
 API_PID=""
 UI_PID=""
 
+terminate_group() {
+  local pid="$1"
+  if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
+    return 0
+  fi
+  kill -TERM -- "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      wait "${pid}" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+  kill -KILL -- "-${pid}" 2>/dev/null || kill -KILL "${pid}" 2>/dev/null || true
+  wait "${pid}" 2>/dev/null || true
+}
+
 cleanup() {
   local exit_code=$?
   trap - EXIT INT TERM
-  if [[ -n "${UI_PID}" ]] && kill -0 "${UI_PID}" 2>/dev/null; then
-    kill -TERM -- "-${UI_PID}" 2>/dev/null || kill -TERM "${UI_PID}" 2>/dev/null || true
-    wait "${UI_PID}" 2>/dev/null || true
-  fi
-  if [[ -n "${API_PID}" ]] && kill -0 "${API_PID}" 2>/dev/null; then
-    kill -TERM -- "-${API_PID}" 2>/dev/null || kill -TERM "${API_PID}" 2>/dev/null || true
-    wait "${API_PID}" 2>/dev/null || true
-  fi
+  terminate_group "${UI_PID}"
+  terminate_group "${API_PID}"
   rm -f "${API_LOG}" "${UI_LOG}"
   if [[ "${CLEANUP_DATA_DIR}" -eq 1 && -n "${RUBATO_DATA_DIR:-}" && -d "${RUBATO_DATA_DIR}" ]]; then
     rm -rf "${RUBATO_DATA_DIR}"
@@ -79,13 +144,13 @@ else
 fi
 
 echo "Starting Rubato backend on http://127.0.0.1:${RUBATO_API_PORT} ..."
-setsid uv run --directory "${BACKEND_DIR}" uvicorn rubato.api.app:app \
+setsid uv run --no-sync --directory "${BACKEND_DIR}" uvicorn rubato.api.app:app \
   --host 127.0.0.1 \
   --port "${RUBATO_API_PORT}" \
   --log-level warning >"${API_LOG}" 2>&1 &
 API_PID=$!
 
-# Wait for backend health check
+# Wait for backend health AND authenticated /api/projects check (verifies matching token!)
 API_READY=0
 for _ in $(seq 1 60); do
   if ! kill -0 "${API_PID}" 2>/dev/null; then
@@ -93,15 +158,47 @@ for _ in $(seq 1 60); do
     cat "${API_LOG}" >&2
     exit 1
   fi
-  if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${RUBATO_API_PORT}/api/health', timeout=1)" >/dev/null 2>&1; then
+  CHECK_RC=0
+  python3 - "${RUBATO_API_PORT}" "${RUBATO_AUTH_TOKEN}" <<'PY' || CHECK_RC=$?
+import sys, urllib.error, urllib.request
+port, token = sys.argv[1], sys.argv[2]
+base = f"http://127.0.0.1:{port}"
+try:
+    with urllib.request.urlopen(f"{base}/api/health", timeout=1) as r:
+        if r.status != 200:
+            sys.exit(2)
+except Exception:
+    sys.exit(2)
+
+req = urllib.request.Request(
+    f"{base}/api/projects",
+    headers={"Authorization": f"Bearer {token}"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=1) as r:
+        if r.status == 200:
+            sys.exit(0)
+        sys.exit(2)
+except urllib.error.HTTPError as exc:
+    if exc.code == 401:
+        sys.exit(3)
+    sys.exit(2)
+except Exception:
+    sys.exit(2)
+PY
+  if [[ "${CHECK_RC}" -eq 0 ]]; then
     API_READY=1
     break
+  elif [[ "${CHECK_RC}" -eq 3 ]]; then
+    echo "Error: Backend on 127.0.0.1:${RUBATO_API_PORT} rejected this session's RUBATO_AUTH_TOKEN (HTTP 401)." >&2
+    echo "Another stale uvicorn process may be listening on port ${RUBATO_API_PORT}." >&2
+    exit 1
   fi
   sleep 0.25
 done
 
 if [[ "${API_READY}" -ne 1 ]]; then
-  echo "Error: Timed out waiting for Rubato backend health check." >&2
+  echo "Error: Timed out waiting for Rubato backend authenticated health check." >&2
   cat "${API_LOG}" >&2
   exit 1
 fi
@@ -157,11 +254,16 @@ with urllib.request.urlopen(req, timeout=3) as r:
     assert info["authEnabled"] is True
     assert "rubato.export.router" in info["mountedRouters"]
 
+req_p = urllib.request.Request(f"{api}/api/projects", headers={"Authorization": f"Bearer {token}"})
+with urllib.request.urlopen(req_p, timeout=3) as r:
+    projects = json.loads(r.read().decode())
+    assert isinstance(projects, list) and len(projects) >= 1
+
 with urllib.request.urlopen(f"{ui}/", timeout=3) as r:
     html = r.read().decode()
     assert "Rubato" in html
 
-print(f"Rubato --check OK: API={api} (routers={len(info['mountedRouters'])}) UI={ui}")
+print(f"Rubato --check OK: API={api} (routers={len(info['mountedRouters'])}, projects={len(projects)}) UI={ui}")
 PY
   exit 0
 fi
