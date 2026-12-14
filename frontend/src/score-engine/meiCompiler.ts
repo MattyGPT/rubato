@@ -636,12 +636,19 @@ function renderSpannerXml(
       return `<hairpin ${attrs.join(' ')}/>`;
     }
     case 'pedal': {
-      const form = sp.pedalStyle ?? 'line';
+      const style = sp.pedalStyle ?? 'line';
+      if (style === 'pedstar') {
+        // Classic Ped. / * notation: emit Ped. down glyph in startMeasure (release * is emitted in endMeasure)
+        return `<pedal ${idAttr} staff="2" dir="down" form="pedstar" tstamp="${startTstamp}"/>`;
+      }
+      // Verovio 6.4.1 renders MEI form="pedline" as crisp Ped. + non-overlapping bracket line;
+      // form="line" renders a modern bracket without text.
+      const meiForm = style === 'altpedstar' ? 'pedline' : 'line';
       const attrs = [
         idAttr,
         `staff="2"`,
         `dir="down"`,
-        `form="${form}"`,
+        `form="${meiForm}"`,
         `tstamp="${startTstamp}"`,
         `tstamp2="${tstamp2}"`,
       ];
@@ -689,8 +696,9 @@ export function compileScoreToMei(score: ScoreDocument): MeiCompileResult {
     measureTimeSigs.set(m.measureNumber, runningTs);
   }
 
-  // Index explicit spanners by starting measure
+  // Index explicit spanners by starting measure (and pedstar '*' releases by ending measure)
   const spannersByMeasure = new Map<number, ScoreSpanner[]>();
+  const pedalReleasesByMeasure = new Map<number, ScoreSpanner[]>();
   const explicitTieStarts = new Set<string>();
   for (const sp of score.spanners) {
     if (sp.kind === 'tie' && sp.startNoteId) {
@@ -702,6 +710,15 @@ export function compileScoreToMei(score: ScoreDocument): MeiCompileResult {
       spannersByMeasure.set(sp.startMeasure, arr);
     }
     arr.push(sp);
+
+    if (sp.kind === 'pedal' && sp.pedalStyle === 'pedstar') {
+      let relArr = pedalReleasesByMeasure.get(sp.endMeasure);
+      if (!relArr) {
+        relArr = [];
+        pedalReleasesByMeasure.set(sp.endMeasure, relArr);
+      }
+      relArr.push(sp);
+    }
   }
 
   const implicitTiesByMeasure = resolveImplicitTies(score, explicitTieStarts);
@@ -892,6 +909,15 @@ export function compileScoreToMei(score: ScoreDocument): MeiCompileResult {
     for (const sp of measureSpanners) {
       const xml = renderSpannerXml(sp, score.ppq, measureTimeSigs);
       if (xml) controlEvents.push(xml);
+    }
+
+    // Classic pedstar '*' release glyphs ending in this measure
+    const pedalReleases = pedalReleasesByMeasure.get(measure.measureNumber) ?? [];
+    for (const sp of pedalReleases) {
+      const endTstamp = formatTstamp(sp.endTick, score.ppq, activeTimeSig);
+      controlEvents.push(
+        `<pedal xml:id="${escapeXml(sp.spannerId)}_up" staff="2" dir="up" form="pedstar" tstamp="${endTstamp}"/>`,
+      );
     }
 
     // Implicit note-level ties starting in this measure

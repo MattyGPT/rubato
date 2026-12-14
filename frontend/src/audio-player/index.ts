@@ -22,8 +22,11 @@ export {
 } from './TimeStretchPlayer';
 
 export {
+  MAX_PEDAL_SUSTAIN_MS,
   PlaybackEngine,
+  computePedalSustainedOffsetMs,
   type ActivePlaybackNote,
+  type PedalSpanMs,
   type PlaybackState,
   type PlaybackStateListener,
   type ScheduledPlaybackNote,

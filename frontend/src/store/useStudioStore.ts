@@ -44,6 +44,7 @@ import {
   createInsertNoteCommand,
   createMoveNoteStaffCommand,
   createSetMeasureKeySignatureCommand,
+  createSetMeasurePedalCommand,
   createSetMeasureTimeSignatureCommand,
   createSetTempoCommand,
   createToggleMeasureBreakCommand,
@@ -53,6 +54,7 @@ import {
   createUpdateMusicalityParamsCommand,
   findNoteInBundle,
   midiToSpelledPitch,
+  type PedalStyleKind,
   type SetTempoCommandOptions,
   type StudioCommand,
 } from './commands';
@@ -61,6 +63,7 @@ import {
   computeMeasureDurationTicks,
   respellPitchForKeySignature,
 } from './musicalityPresets';
+import { parseOfflineCopilotCommand } from './offlineCopilot';
 
 export type StudioMode = 'library' | 'studio' | 'score' | 'engrave';
 export type InspectorTab = 'note' | 'musicality' | 'engraving' | 'copilot';
@@ -206,6 +209,7 @@ interface StudioState {
   ) => Promise<void>;
   setMeasureKeySignature: (measureNumber: number, keySignature: KeySignature | null) => void;
   setMeasureTimeSignature: (measureNumber: number, timeSignature: TimeSignature | null) => void;
+  setMeasurePedal: (measureNumber: number, pedalStyle: PedalStyleKind | null) => void;
   setTempo: (options: SetTempoCommandOptions) => void;
   clearMeasureTempo: (measureNumber: number) => void;
   requantizeUnlockedMeasures: () => Promise<void>;
@@ -1089,6 +1093,14 @@ export const useStudioStore = create<StudioState>()(
       state.pushToast('success', label, 'Applied forward until next meter change (Cmd/Ctrl+Z to undo)');
     },
 
+    setMeasurePedal: (measureNumber, pedalStyle) => {
+      const state = get();
+      const cmd = createSetMeasurePedalCommand(state.activeProject, measureNumber, pedalStyle);
+      if (!cmd) return;
+      state.executeCommand(cmd);
+      state.pushToast('success', cmd.description, 'Cmd/Ctrl+Z to undo');
+    },
+
     setTempo: (options) => {
       const state = get();
       const cmd = createSetTempoCommand(state.activeProject, options);
@@ -1371,12 +1383,28 @@ export const useStudioStore = create<StudioState>()(
     askCopilot: async (prompt) => {
       const state = get();
       if (!prompt.trim()) return;
+
+      // 100% Offline Built-In Musical Command Assistant (instant, zero LLM calls)
       if (!state.copilotSettings.enabled) {
-        state.pushToast(
-          'info',
-          'Enable Musicality Copilot in Settings first',
-          'Core Rubato stays 100% offline unless you explicitly opt in.',
-        );
+        const offlineSuggestions = parseOfflineCopilotCommand(prompt, state.activeProject);
+        if (offlineSuggestions.length > 0) {
+          set((s) => {
+            s.copilotSuggestions = [...offlineSuggestions, ...s.copilotSuggestions];
+            s.copilotError = null;
+          });
+          state.pushToast(
+            'success',
+            `Offline command ready: ${offlineSuggestions[0].title}`,
+            'Review & click Accept below (Undoable via Ctrl/Cmd+Z)',
+          );
+        } else {
+          const hint =
+            'Offline Command Mode understood no matching edit. Try: "add a pedal symbol at the beginning", "use Ped. symbol for all pedals", "add mf at bar 2", "add cresc from bar 1 to bar 4", "change key to G major at bar 5", "change time signature to 7/8 at bar 3", or enable Ollama/Gemini in Settings.';
+          set((s) => {
+            s.copilotError = hint;
+          });
+          state.pushToast('info', 'Offline command not recognized', 'Check supported syntax in Copilot panel');
+        }
         return;
       }
 
@@ -1410,6 +1438,16 @@ export const useStudioStore = create<StudioState>()(
           return;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const localFallback = parseOfflineCopilotCommand(prompt, state.activeProject);
+          if (localFallback.length > 0) {
+            set((s) => {
+              s.copilotSuggestions = [...localFallback, ...s.copilotSuggestions];
+              s.isCopilotBusy = false;
+              s.copilotError = `LLM unavailable (${msg}) — generated instant offline patch instead.`;
+            });
+            state.pushToast('info', `Offline fallback ready: ${localFallback[0].title}`);
+            return;
+          }
           set((s) => {
             s.isCopilotBusy = false;
             s.copilotError = msg;
@@ -1417,6 +1455,16 @@ export const useStudioStore = create<StudioState>()(
           state.pushToast('error', 'Copilot request failed', msg);
           return;
         }
+      }
+
+      const offlineMatches = parseOfflineCopilotCommand(prompt, state.activeProject);
+      if (offlineMatches.length > 0) {
+        set((s) => {
+          s.copilotSuggestions = [...offlineMatches, ...s.copilotSuggestions];
+          s.isCopilotBusy = false;
+          s.copilotError = null;
+        });
+        return;
       }
 
       const customSug: CopilotSuggestion = {
@@ -1432,7 +1480,7 @@ export const useStudioStore = create<StudioState>()(
             commandType: 'apply_copilot_patch',
             timestampIso: new Date().toISOString(),
             description: prompt.slice(0, 60),
-            payload: { measureNumber: 1, text: prompt.slice(0, 32) },
+            payload: { op: 'set_character_direction', measureNumber: 1, text: prompt.slice(0, 32) },
             inversePayload: {},
             source: 'copilot',
           },

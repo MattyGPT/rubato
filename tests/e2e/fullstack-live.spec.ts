@@ -491,6 +491,27 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     await page.getByTestId('copilot-preset-disabled').click();
     await page.getByTestId('settings-save-btn').click();
 
+    // 1e. Verify Built-In 100% Offline Musical Command Mode ("add a pedal symbol at the beginning") -> Accept -> real Verovio Ped. glyph (#E650)
+    await expect(page.getByTestId('copilot-mode-label')).toContainText('Offline Command Mode');
+    await page
+      .getByTestId('copilot-prompt-input')
+      .fill('add a pedal symbol at the beginning');
+    await page.getByTestId('copilot-ask-submit-btn').click();
+    await expect(page.getByTestId('copilot-accept-btn').first()).toBeVisible();
+    await page.getByTestId('copilot-accept-btn').first().click();
+    await expect
+      .poll(async () => await page1.locator('g.pedal').count(), { timeout: 10_000 })
+      .toBeGreaterThan(0);
+    await expect
+      .poll(
+        async () => {
+          const html = await page1.innerHTML();
+          return html.includes('#E650-');
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+
     const liveScreenshotPath = process.env.RUBATO_LIVE_SCREENSHOT_PATH;
     if (liveScreenshotPath) {
       await page.screenshot({ path: liveScreenshotPath, fullPage: false });

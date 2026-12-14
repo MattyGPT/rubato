@@ -25,25 +25,28 @@ import {
   respellPitchForKeySignature,
 } from './musicalityPresets';
 
+export type StudioCommandType =
+  | 'change_note_pitch'
+  | 'move_note_staff'
+  | 'flip_enharmonic'
+  | 'toggle_tie'
+  | 'delete_note'
+  | 'insert_note'
+  | 'change_duration'
+  | 'update_metadata'
+  | 'toggle_pin_measure'
+  | 'toggle_measure_break'
+  | 'edit_beat_anchor'
+  | 'update_musicality_params'
+  | 'set_measure_key_signature'
+  | 'set_measure_time_signature'
+  | 'set_measure_pedal'
+  | 'set_tempo'
+  | 'apply_copilot_patch';
+
 export interface StudioCommand {
   id: string;
-  type:
-    | 'change_note_pitch'
-    | 'move_note_staff'
-    | 'flip_enharmonic'
-    | 'toggle_tie'
-    | 'delete_note'
-    | 'insert_note'
-    | 'change_duration'
-    | 'update_metadata'
-    | 'toggle_pin_measure'
-    | 'toggle_measure_break'
-    | 'edit_beat_anchor'
-    | 'update_musicality_params'
-    | 'set_measure_key_signature'
-    | 'set_measure_time_signature'
-    | 'set_tempo'
-    | 'apply_copilot_patch';
+  type: StudioCommandType;
   description: string;
   timestampIso: string;
   apply: (bundle: ProjectBundle) => void;
@@ -751,6 +754,91 @@ export function createSetTempoCommand(
   };
 }
 
+export type PedalStyleKind = 'pedstar' | 'line' | 'altpedstar';
+
+export function normalizePedalStyle(raw: unknown, fallback: PedalStyleKind = 'pedstar'): PedalStyleKind {
+  if (typeof raw !== 'string') return fallback;
+  const s = raw.trim().toLowerCase();
+  if (s === 'pedstar' || s === 'ped_star' || s === 'ped' || s === 'symbol' || s === 'star') {
+    return 'pedstar';
+  }
+  if (s === 'altpedstar' || s === 'pedline' || s === 'ped_line' || s === 'ped_bracket') {
+    return 'altpedstar';
+  }
+  if (s === 'line' || s === 'bracket' || s === 'brackets') {
+    return 'line';
+  }
+  return fallback;
+}
+
+export function createSetMeasurePedalCommand(
+  bundle: ProjectBundle,
+  measureNumber: number,
+  pedalStyle: PedalStyleKind | null,
+): StudioCommand | null {
+  const m = bundle.score.measures.find((mm) => mm.measureNumber === measureNumber);
+  if (!m) return null;
+
+  const beforeScore = structuredClone(bundle.score);
+  const beforeMusicality = structuredClone(bundle.musicality);
+  const styleLabel =
+    pedalStyle === 'pedstar'
+      ? 'Ped. *'
+      : pedalStyle === 'altpedstar'
+        ? 'Ped. Line'
+        : pedalStyle === 'line'
+          ? 'Bracket'
+          : 'Clear';
+  const desc =
+    pedalStyle === null
+      ? `Remove pedal at bar ${measureNumber}`
+      : `Set pedal at bar ${measureNumber} to ${styleLabel}`;
+
+  return {
+    id: makeId('cmd'),
+    type: 'set_measure_pedal',
+    description: desc,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      const targetM = b.score.measures.find((mm) => mm.measureNumber === measureNumber);
+      if (!targetM) return;
+      if (pedalStyle === null) {
+        b.score.spanners = b.score.spanners.filter(
+          (sp) => !(sp.kind === 'pedal' && sp.startMeasure === measureNumber),
+        );
+        return;
+      }
+      const existing = b.score.spanners.find(
+        (sp) => sp.kind === 'pedal' && sp.startMeasure === measureNumber,
+      );
+      if (existing) {
+        existing.pedalStyle = pedalStyle;
+      } else {
+        b.score.spanners.push({
+          spannerId: makeId('sp_pedal'),
+          kind: 'pedal',
+          staff: 2,
+          voice: null,
+          startMeasure: measureNumber,
+          startTick: 0,
+          endMeasure: measureNumber,
+          endTick: Math.max(0, targetM.durationTicks - 480),
+          startNoteId: null,
+          endNoteId: null,
+          pedalStyle,
+        });
+      }
+      if (b.musicality && b.musicality.params.pedalNotationStyle === 'hidden') {
+        b.musicality.params.pedalNotationStyle = pedalStyle === 'pedstar' ? 'ped_star' : 'bracket';
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+      b.musicality = structuredClone(beforeMusicality);
+    },
+  };
+}
+
 export function createClearMeasureTempoCommand(
   bundle: ProjectBundle,
   measureNumber: number,
@@ -1329,6 +1417,163 @@ export function applyCopilotCommandsToBundle(
           curvedir,
         });
         appliedCount++;
+        continue;
+      }
+
+      if (op === 'add_pedal') {
+        const sm = Math.max(
+          1,
+          Math.min(
+            maxMeasure,
+            Math.round(
+              readNumber(
+                payload.startMeasure ??
+                  payload.start_measure ??
+                  payload.measureNumber ??
+                  payload.measure,
+              ) ?? 1,
+            ),
+          ),
+        );
+        const explicitEm = readNumber(payload.endMeasure ?? payload.end_measure);
+        const em = Math.max(sm, Math.min(maxMeasure, Math.round(explicitEm ?? sm)));
+        const pedalStyle = normalizePedalStyle(
+          payload.pedalStyle ?? payload.pedal_style ?? payload.style,
+          'pedstar',
+        );
+        const endM = bundle.score.measures.find((m) => m.measureNumber === em);
+        const startM = bundle.score.measures.find((m) => m.measureNumber === sm);
+        const startTick =
+          readNumber(payload.startTick ?? payload.start_tick) ?? 0;
+        const endTick =
+          readNumber(payload.endTick ?? payload.end_tick) ??
+          Math.max(0, (endM?.durationTicks ?? bundle.score.ppq * 4) - 480);
+
+        const existing = bundle.score.spanners.find(
+          (sp) => sp.kind === 'pedal' && sp.startMeasure === sm,
+        );
+        if (existing) {
+          existing.pedalStyle = pedalStyle;
+          if (explicitEm !== null) {
+            existing.endMeasure = em;
+            existing.endTick = Math.max(
+              0,
+              Math.min(endM?.durationTicks ?? 3840, Math.round(endTick)),
+            );
+          }
+        } else {
+          bundle.score.spanners.push({
+            spannerId: makeId('sp_pedal_cp'),
+            kind: 'pedal',
+            staff: 2,
+            voice: null,
+            startMeasure: sm,
+            startTick: Math.max(
+              0,
+              Math.min(startM?.durationTicks ?? 3840, Math.round(startTick)),
+            ),
+            endMeasure: em,
+            endTick: Math.max(0, Math.min(endM?.durationTicks ?? 3840, Math.round(endTick))),
+            startNoteId: null,
+            endNoteId: null,
+            pedalStyle,
+          });
+        }
+        if (bundle.musicality && bundle.musicality.params.pedalNotationStyle === 'hidden') {
+          bundle.musicality.params.pedalNotationStyle =
+            pedalStyle === 'pedstar' ? 'ped_star' : 'bracket';
+        }
+        appliedCount++;
+        continue;
+      }
+
+      if (op === 'set_pedal_style') {
+        const pedalStyle = normalizePedalStyle(
+          payload.pedalStyle ?? payload.pedal_style ?? payload.style,
+          'pedstar',
+        );
+        const applyToAll = Boolean(payload.applyToAll ?? payload.apply_to_all ?? false);
+        const targetBar = readNumber(
+          payload.measureNumber ?? payload.measure ?? payload.startMeasure ?? payload.start_measure,
+        );
+
+        if (applyToAll || targetBar === null) {
+          let updatedAny = false;
+          for (const sp of bundle.score.spanners) {
+            if (sp.kind === 'pedal') {
+              sp.pedalStyle = pedalStyle;
+              updatedAny = true;
+            }
+          }
+          if (!updatedAny && bundle.score.measures.length > 0) {
+            const m1 = bundle.score.measures[0];
+            bundle.score.spanners.push({
+              spannerId: makeId('sp_pedal_cp'),
+              kind: 'pedal',
+              staff: 2,
+              voice: null,
+              startMeasure: 1,
+              startTick: 0,
+              endMeasure: 1,
+              endTick: Math.max(0, m1.durationTicks - 480),
+              startNoteId: null,
+              endNoteId: null,
+              pedalStyle,
+            });
+          }
+          if (bundle.musicality) {
+            bundle.musicality.params.pedalNotationStyle =
+              pedalStyle === 'pedstar' ? 'ped_star' : 'bracket';
+          }
+          appliedCount++;
+          continue;
+        }
+
+        const clampedBar = Math.max(1, Math.min(maxMeasure, Math.round(targetBar)));
+        const existingAtBar = bundle.score.spanners.filter(
+          (sp) => sp.kind === 'pedal' && sp.startMeasure === clampedBar,
+        );
+        if (existingAtBar.length > 0) {
+          for (const sp of existingAtBar) sp.pedalStyle = pedalStyle;
+        } else {
+          const m = bundle.score.measures.find((mm) => mm.measureNumber === clampedBar);
+          if (m) {
+            bundle.score.spanners.push({
+              spannerId: makeId('sp_pedal_cp'),
+              kind: 'pedal',
+              staff: 2,
+              voice: null,
+              startMeasure: clampedBar,
+              startTick: 0,
+              endMeasure: clampedBar,
+              endTick: Math.max(0, m.durationTicks - 480),
+              startNoteId: null,
+              endNoteId: null,
+              pedalStyle,
+            });
+          }
+        }
+        appliedCount++;
+        continue;
+      }
+
+      if (op === 'remove_pedal' || op === 'clear_pedal') {
+        const applyToAll = Boolean(payload.applyToAll ?? payload.apply_to_all ?? false);
+        const targetBar = readNumber(
+          payload.measureNumber ?? payload.measure ?? payload.startMeasure ?? payload.start_measure,
+        );
+        const beforeLen = bundle.score.spanners.length;
+        if (applyToAll) {
+          bundle.score.spanners = bundle.score.spanners.filter((sp) => sp.kind !== 'pedal');
+        } else if (targetBar !== null) {
+          const b = Math.round(targetBar);
+          bundle.score.spanners = bundle.score.spanners.filter(
+            (sp) => !(sp.kind === 'pedal' && sp.startMeasure === b),
+          );
+        }
+        if (bundle.score.spanners.length !== beforeLen) {
+          appliedCount++;
+        }
         continue;
       }
 

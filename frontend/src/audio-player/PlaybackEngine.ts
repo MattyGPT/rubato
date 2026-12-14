@@ -20,6 +20,83 @@ import {
   TimeStretchPlayer,
 } from './TimeStretchPlayer';
 
+export interface PedalSpanMs {
+  startMs: number;
+  endMs: number;
+}
+
+export const MAX_PEDAL_SUSTAIN_MS = 6500;
+const RE_STRIKE_GAP_MS = 15;
+const CC64_DOWN_THRESHOLD = 64;
+
+/**
+ * Compute the exact sounding release timestamp (ms) of a piano note given active
+ * sustain pedal spans and optional next re-strike of the same MIDI pitch.
+ *
+ * If the key release (`offsetMs`) occurs while a sustain pedal span is depressed
+ * (`span.startMs <= offsetMs && offsetMs < span.endMs`), the dampers stay lifted
+ * until `span.endMs` (clamped just before `nextSamePitchOnsetMs - 15` on key re-strike,
+ * and capped at `onsetMs + 6500` natural piano string decay).
+ */
+export function computePedalSustainedOffsetMs(
+  onsetMs: number,
+  offsetMs: number,
+  pedalSpans: ReadonlyArray<PedalSpanMs>,
+  nextSamePitchOnsetMs?: number | null,
+): number {
+  const dryOffMs = Math.max(onsetMs + 30, offsetMs);
+  let sustainedEndMs = dryOffMs;
+
+  for (const span of pedalSpans) {
+    if (span.endMs <= span.startMs) continue;
+    if (span.startMs <= dryOffMs && dryOffMs < span.endMs) {
+      sustainedEndMs = Math.max(sustainedEndMs, span.endMs);
+    }
+  }
+
+  if (sustainedEndMs <= dryOffMs) {
+    return dryOffMs;
+  }
+
+  sustainedEndMs = Math.min(sustainedEndMs, onsetMs + MAX_PEDAL_SUSTAIN_MS);
+
+  if (
+    typeof nextSamePitchOnsetMs === 'number' &&
+    Number.isFinite(nextSamePitchOnsetMs) &&
+    nextSamePitchOnsetMs > onsetMs
+  ) {
+    const reStrikeCap = Math.max(onsetMs + 30, nextSamePitchOnsetMs - RE_STRIKE_GAP_MS);
+    sustainedEndMs = Math.min(sustainedEndMs, reStrikeCap);
+  }
+
+  return Math.max(onsetMs + 30, sustainedEndMs);
+}
+
+function derivePedalSpansFromEvents(
+  pedalEvents: ReadonlyArray<PedalControlEvent>,
+  fallbackEndMs: number,
+): PedalSpanMs[] {
+  const spans: PedalSpanMs[] = [];
+  let downAtMs: number | null = null;
+  for (const ev of pedalEvents) {
+    if (ev.pedalType !== 'sustain') continue;
+    if (ev.value >= CC64_DOWN_THRESHOLD) {
+      if (downAtMs === null) {
+        downAtMs = ev.timeMs;
+      }
+    } else if (downAtMs !== null) {
+      if (ev.timeMs > downAtMs) {
+        spans.push({ startMs: downAtMs, endMs: ev.timeMs });
+      }
+      downAtMs = null;
+    }
+  }
+  if (downAtMs !== null && fallbackEndMs > downAtMs) {
+    spans.push({ startMs: downAtMs, endMs: fallbackEndMs });
+  }
+  return spans;
+}
+
 export interface ScheduledPlaybackNote {
   id: string;
   perfNoteId: string | null;
@@ -85,7 +162,9 @@ export class PlaybackEngine {
 
   private timeMap: TimeMap = new TimeMap();
   private scheduledNotes: ScheduledPlaybackNote[] = [];
+  private pedalSpansMs: PedalSpanMs[] = [];
   private pedalEvents: PedalControlEvent[] = [];
+  private scorePedalProjects = new Set<string>();
 
   private isPlaying = false;
   private durationMs = 0;
@@ -275,11 +354,88 @@ export class PlaybackEngine {
     }
 
     events.sort((a, b) => a.onsetMs - b.onsetMs || a.pitchMidi - b.pitchMidi);
-    this.scheduledNotes = events;
 
-    this.pedalEvents = [...(bundle.performance?.pedalEvents ?? [])]
-      .filter((e) => e.pedalType === 'sustain')
-      .sort((a, b) => a.timeMs - b.timeMs);
+    // Build authoritative sustain pedal spans:
+    // Layer 3 ScoreSpanner(kind === 'pedal') takes full precedence so adding/editing/clearing
+    // Ped. markings in the score immediately changes what PianoSynth sustains!
+    const measureStartMap = buildMeasureStartTickMap(bundle.score);
+    const scorePedalSpanners = bundle.score.spanners.filter((s) => s.kind === 'pedal');
+    const fallbackEndMs = Math.max(
+      activeTake?.durationMs ?? 0,
+      this.timeMap.getDurationMs(),
+      events.reduce((max, ev) => Math.max(max, ev.offsetMs), 0),
+    );
+
+    if (scorePedalSpanners.length > 0) {
+      this.scorePedalProjects.add(nextProjectId);
+      const spans: PedalSpanMs[] = [];
+      for (const sp of scorePedalSpanners) {
+        const mStartTick = measureStartMap.get(sp.startMeasure) ?? 0;
+        const mEndTick = measureStartMap.get(sp.endMeasure) ?? mStartTick;
+        const startMs = this.timeMap.tickToAudioMs(mStartTick + Math.max(0, sp.startTick));
+        const endMs = this.timeMap.tickToAudioMs(mEndTick + Math.max(0, sp.endTick));
+        if (endMs > startMs) {
+          spans.push({ startMs, endMs });
+        }
+      }
+      spans.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      this.pedalSpansMs = spans;
+      this.pedalEvents = spans
+        .flatMap((span, idx): PedalControlEvent[] => [
+          {
+            eventId: `score_ped_dn_${idx}`,
+            pedalType: 'sustain',
+            timeMs: span.startMs,
+            value: 127,
+            confidence: 1,
+          },
+          {
+            eventId: `score_ped_up_${idx}`,
+            pedalType: 'sustain',
+            timeMs: span.endMs,
+            value: 0,
+            confidence: 1,
+          },
+        ])
+        .sort((a, b) => a.timeMs - b.timeMs || a.value - b.value);
+    } else {
+      const scoreClearedPedals =
+        bundle.score.measures.length > 0 &&
+        (this.scorePedalProjects.has(nextProjectId) ||
+          (bundle.musicality?.pedalSpans.length ?? 0) > 0 ||
+          bundle.musicality?.params.pedalNotationStyle === 'hidden');
+      const perfPedals = [...(bundle.performance?.pedalEvents ?? [])]
+        .filter((e) => e.pedalType === 'sustain')
+        .sort((a, b) => a.timeMs - b.timeMs);
+
+      if (!scoreClearedPedals && perfPedals.length > 0) {
+        this.pedalEvents = perfPedals;
+        this.pedalSpansMs = derivePedalSpansFromEvents(perfPedals, fallbackEndMs);
+      } else {
+        this.pedalEvents = [];
+        this.pedalSpansMs = [];
+      }
+    }
+
+    // Compute exact pedal-sustained sounding release per note (with same-pitch re-strike clamp)
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      let nextSamePitchOnsetMs: number | null = null;
+      for (let j = i + 1; j < events.length; j++) {
+        if (events[j].pitchMidi === ev.pitchMidi && events[j].onsetMs > ev.onsetMs) {
+          nextSamePitchOnsetMs = events[j].onsetMs;
+          break;
+        }
+      }
+      ev.effectiveOffsetMs = computePedalSustainedOffsetMs(
+        ev.onsetMs,
+        ev.offsetMs,
+        this.pedalSpansMs,
+        nextSamePitchOnsetMs,
+      );
+    }
+
+    this.scheduledNotes = events;
 
     // Derive total duration from take, TimeMap, and last note release
     const lastNoteEndMs = events.reduce(
@@ -723,6 +879,10 @@ export class PlaybackEngine {
     return active;
   }
 
+  public getPedalSpansMs(): ReadonlyArray<PedalSpanMs> {
+    return this.pedalSpansMs;
+  }
+
   public getState(): PlaybackState {
     return {
       isPlaying: this.isPlaying,
@@ -853,18 +1013,7 @@ export class PlaybackEngine {
     const latencyCompSec = this.stretchPlayer.getLatencyMs() / 1000;
     const audioNowSec = this.ctx ? this.ctx.currentTime : nowSec;
 
-    // Schedule CC64 sustain pedal transitions inside lookahead window
-    for (const ev of this.pedalEvents) {
-      if (ev.timeMs <= this.lastScheduledMs) continue;
-      if (ev.timeMs > effectiveEndMs) break;
-      const targetTimeSec =
-        audioNowSec +
-        (ev.timeMs - currentMs) / (1000 * this.playbackRate) +
-        latencyCompSec;
-      this.synth.setSustainPedal(ev.value, Math.max(audioNowSec, targetTimeSec));
-    }
-
-    // Schedule PianoSynth note-on & note-off events inside lookahead window
+    // Schedule PianoSynth note-on & sample-accurate pedal-sustained note-off inside lookahead window
     for (const note of this.scheduledNotes) {
       if (note.onsetMs <= this.lastScheduledMs) continue;
       if (note.onsetMs > effectiveEndMs) break;
@@ -873,13 +1022,13 @@ export class PlaybackEngine {
         audioNowSec +
         (note.onsetMs - currentMs) / (1000 * this.playbackRate) +
         latencyCompSec;
-      const offMs =
+      const soundingOffMs =
         this.loopEnabled && this.loopEndMs > this.loopStartMs + 50
-          ? Math.min(note.offsetMs, this.loopEndMs)
-          : note.offsetMs;
+          ? Math.min(note.effectiveOffsetMs, this.loopEndMs)
+          : note.effectiveOffsetMs;
       const offSec =
         audioNowSec +
-        (offMs - currentMs) / (1000 * this.playbackRate) +
+        (soundingOffMs - currentMs) / (1000 * this.playbackRate) +
         latencyCompSec;
 
       const voiceKey = `${note.id}_${Math.round(note.onsetMs)}`;
@@ -887,8 +1036,19 @@ export class PlaybackEngine {
         this.scheduledVoiceKeys.add(voiceKey);
         const safeOnSec = Math.max(audioNowSec, onSec);
         const safeOffSec = Math.max(safeOnSec + 0.03, offSec);
-        this.synth.noteOn(voiceKey, note.pitchMidi, note.velocity, note.hand, safeOnSec);
-        this.synth.noteOff(voiceKey, safeOffSec);
+        const pedaledDurationSec =
+          note.effectiveOffsetMs > note.offsetMs + 10 ? safeOffSec - safeOnSec : undefined;
+        this.synth.noteOn(
+          voiceKey,
+          note.pitchMidi,
+          note.velocity,
+          note.hand,
+          safeOnSec,
+          pedaledDurationSec,
+        );
+        // Pass ignoreSustain=true because soundingOffMs already reflects the exact sample-accurate
+        // sustain pedal release (avoiding any JS lookahead race with synchronous sustainValue!).
+        this.synth.noteOff(voiceKey, safeOffSec, true);
       }
     }
 

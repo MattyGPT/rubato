@@ -173,4 +173,64 @@ describe('Verovio 6.x WASM Engraving & Single-Engine Vector PDF Pipeline', () =>
     expect((svg.match(/class="keySig"/g) ?? []).length).toBeGreaterThanOrEqual(4);
     expect((svg.match(/class="meterSig"/g) ?? []).length).toBeGreaterThanOrEqual(4);
   });
+
+  it('renders crisp SMuFL Ped. (#E650), release * (#E655), bracket line, and Ped. Line (altpedstar) glyphs in Verovio 6.4.1', async () => {
+    const bundle = getBundledNocturneBundle();
+    bundle.score.measures = bundle.score.measures.slice(0, 4);
+
+    // 1. Classic Ped. * (pedstar) -> emits dir="down" + dir="up" rendering #E650 & #E655 with zero stray bar
+    bundle.score.spanners = [
+      {
+        spannerId: 'ped_classic_1',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 1,
+        startTick: 0,
+        endMeasure: 2,
+        endTick: 2880,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'pedstar',
+      },
+    ];
+    const pedstarMei = compileScoreToMei(bundle.score);
+    expect(pedstarMei.meiXml).toContain('dir="down" form="pedstar"');
+    expect(pedstarMei.meiXml).toContain('dir="up" form="pedstar"');
+    const pedstarSvg = (
+      await engraveMei(
+        pedstarMei.meiXml,
+        buildVerovioOptions(bundle.score.pageSetup, pedstarMei.hasManualBreaks),
+      )
+    ).pages.join('\n');
+    expect(pedstarSvg).toContain('class="pedal"');
+    expect(pedstarSvg).toContain('#E650-');
+    expect(pedstarSvg).toContain('#E655-');
+
+    // 2. Ped. Line (altpedstar -> MEI form="pedline") -> renders #E650 Ped. + clean non-overlapping line
+    bundle.score.spanners[0].pedalStyle = 'altpedstar';
+    const pedlineMei = compileScoreToMei(bundle.score);
+    expect(pedlineMei.meiXml).toContain('form="pedline"');
+    const pedlineSvg = (
+      await engraveMei(
+        pedlineMei.meiXml,
+        buildVerovioOptions(bundle.score.pageSetup, pedlineMei.hasManualBreaks),
+      )
+    ).pages.join('\n');
+    expect(pedlineSvg).toContain('class="pedal"');
+    expect(pedlineSvg).toContain('#E650-');
+
+    // 3. Modern Bracket (line) -> renders bracket rects without E650 text
+    bundle.score.spanners[0].pedalStyle = 'line';
+    const lineMei = compileScoreToMei(bundle.score);
+    expect(lineMei.meiXml).toContain('form="line"');
+    const lineSvg = (
+      await engraveMei(
+        lineMei.meiXml,
+        buildVerovioOptions(bundle.score.pageSetup, lineMei.hasManualBreaks),
+      )
+    ).pages.join('\n');
+    expect(lineSvg).toContain('class="pedal"');
+    expect(lineSvg).not.toContain('#E650-');
+  });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { TempoMap } from '@rubato/schema';
 import { getBundledNocturneBundle } from '@/data/nocturneFixture';
 import {
+  MAX_PEDAL_SUSTAIN_MS,
   PianoSynth,
   PlaybackEngine,
   TimeMap,
@@ -9,6 +10,7 @@ import {
   a4HzToCentsOffset,
   centsOffsetToRatio,
   computeConstantPowerGains,
+  computePedalSustainedOffsetMs,
   computeWsolaLatencyMs,
   midiToFrequencyHz,
 } from '@/audio-player';
@@ -498,6 +500,147 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
 
     // Deleted score note is skipped from synth scheduling
     expect(scheduled.find((n) => n.perfNoteId === secondPerfId)).toBeUndefined();
+    engine.dispose();
+  });
+
+  it('sustains synth notes across ScoreSpanner(kind="pedal"), restores dry release on removal, and clamps same-pitch re-strike', () => {
+    // 1. Pure computePedalSustainedOffsetMs math
+    const spans = [{ startMs: 0, endMs: 4000 }];
+    // Quarter note 0..500ms sustained to 4000ms lift
+    expect(computePedalSustainedOffsetMs(0, 500, spans)).toBe(4000);
+    // Natural piano string decay cap at onsetMs + 6500ms
+    expect(
+      computePedalSustainedOffsetMs(100, 600, [{ startMs: 0, endMs: 20_000 }]),
+    ).toBe(100 + MAX_PEDAL_SUSTAIN_MS);
+    // Re-striking the same pitch at 1500ms trims the previous sustained voice to 1485ms
+    expect(computePedalSustainedOffsetMs(0, 500, spans, 1500)).toBe(1485);
+    // Note releasing outside any pedal span stays crisp dry
+    expect(computePedalSustainedOffsetMs(4100, 4600, spans)).toBe(4600);
+
+    // 2. End-to-end PlaybackEngine score-authoritative pedal spans (Bar 1 -> Bar 2 lift)
+    const bundle = structuredClone(getBundledNocturneBundle());
+    bundle.performance = null; // Score-only synthetic playback via TimeMap
+    bundle.score.measures = bundle.score.measures.slice(0, 2);
+    // Place two notes in Bar 1: C4 quarter at beat 1 (tick 0..960), and re-struck C4 at beat 3 (tick 1920..2880), plus G4 at beat 1 (tick 0..960)
+    bundle.score.measures[0].notes = [
+      {
+        noteId: 'n_c4_1',
+        sourcePerfNoteIds: [],
+        pitch: { step: 'C', alter: 0, octave: 4 },
+        accidentalDisplay: 'auto',
+        onsetTick: 0,
+        durationTicks: 960,
+        notatedDuration: 'quarter',
+        dots: 0,
+        tupletId: null,
+        grace: null,
+        staff: 1,
+        voice: 1,
+        chordGroupId: null,
+        tieStart: false,
+        tieStop: false,
+        stemDirection: 'auto',
+        articulations: [],
+        fingering: null,
+        playbackVelocity: 84,
+        userPinned: false,
+      },
+      {
+        noteId: 'n_g4_1',
+        sourcePerfNoteIds: [],
+        pitch: { step: 'G', alter: 0, octave: 4 },
+        accidentalDisplay: 'auto',
+        onsetTick: 0,
+        durationTicks: 960,
+        notatedDuration: 'quarter',
+        dots: 0,
+        tupletId: null,
+        grace: null,
+        staff: 1,
+        voice: 1,
+        chordGroupId: null,
+        tieStart: false,
+        tieStop: false,
+        stemDirection: 'auto',
+        articulations: [],
+        fingering: null,
+        playbackVelocity: 84,
+        userPinned: false,
+      },
+      {
+        noteId: 'n_c4_2',
+        sourcePerfNoteIds: [],
+        pitch: { step: 'C', alter: 0, octave: 4 },
+        accidentalDisplay: 'auto',
+        onsetTick: 1920,
+        durationTicks: 960,
+        notatedDuration: 'quarter',
+        dots: 0,
+        tupletId: null,
+        grace: null,
+        staff: 1,
+        voice: 1,
+        chordGroupId: null,
+        tieStart: false,
+        tieStop: false,
+        stemDirection: 'auto',
+        articulations: [],
+        fingering: null,
+        playbackVelocity: 84,
+        userPinned: false,
+      },
+    ];
+    bundle.score.measures[1].notes = [];
+    bundle.score.spanners = [
+      {
+        spannerId: 'ped_bar1_to_bar2',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 1,
+        startTick: 0,
+        endMeasure: 2,
+        endTick: 1920,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'pedstar',
+      },
+    ];
+
+    const engine = new PlaybackEngine(null);
+    engine.loadProject(bundle);
+
+    const pedalSpans = engine.getPedalSpansMs();
+    expect(pedalSpans).toHaveLength(1);
+    const liftMs = pedalSpans[0].endMs;
+    expect(liftMs).toBeGreaterThan(2000);
+
+    const schedWithPedal = engine.getScheduledNotes();
+    const g4Pedaled = schedWithPedal.find((n) => n.scoreNoteIds.includes('n_g4_1'))!;
+    const c4First = schedWithPedal.find((n) => n.scoreNoteIds.includes('n_c4_1'))!;
+    const c4Second = schedWithPedal.find((n) => n.scoreNoteIds.includes('n_c4_2'))!;
+
+    // G4 (not re-struck) sustains all the way to the Bar 2 pedal lift (*)
+    expect(g4Pedaled.effectiveOffsetMs).toBeCloseTo(liftMs, 1);
+    expect(g4Pedaled.effectiveOffsetMs).toBeGreaterThan(g4Pedaled.offsetMs + 1000);
+
+    // First C4 is cleanly trimmed 15 ms before the second C4 re-strike while pedal is down
+    expect(c4First.effectiveOffsetMs).toBeCloseTo(c4Second.onsetMs - 15, 1);
+    // Second C4 sustains all the way to the Bar 2 pedal lift (*)
+    expect(c4Second.effectiveOffsetMs).toBeCloseTo(liftMs, 1);
+
+    // 3. Removing the ScoreSpanner returns every note immediately to its crisp dry offsetMs
+    bundle.score.spanners = [];
+    engine.loadProject(bundle);
+    expect(engine.getPedalSpansMs()).toHaveLength(0);
+    const schedDry = engine.getScheduledNotes();
+    const g4Dry = schedDry.find((n) => n.scoreNoteIds.includes('n_g4_1'))!;
+    const c4FirstDry = schedDry.find((n) => n.scoreNoteIds.includes('n_c4_1'))!;
+    const c4SecondDry = schedDry.find((n) => n.scoreNoteIds.includes('n_c4_2'))!;
+    expect(g4Dry.effectiveOffsetMs).toBeCloseTo(g4Dry.offsetMs, 1);
+    expect(c4FirstDry.effectiveOffsetMs).toBeCloseTo(c4FirstDry.offsetMs, 1);
+    expect(c4SecondDry.effectiveOffsetMs).toBeCloseTo(c4SecondDry.offsetMs, 1);
+
     engine.dispose();
   });
 });

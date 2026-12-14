@@ -5,6 +5,7 @@ import { getBundledNocturneBundle } from '@/data/nocturneFixture';
 import { compileScoreToMei } from '@/score-engine/meiCompiler';
 import { findNoteInBundle } from './commands';
 import { spelledPitchToMidi } from './linkageIndex';
+import { parseOfflineCopilotCommand } from './offlineCopilot';
 import { useStudioStore } from './useStudioStore';
 
 function makeCommand(
@@ -299,5 +300,138 @@ describe('Wave 5 Copilot Patch Application, MEI Compilation & Lossless Undo', ()
         else prevWindow.__RUBATO_TOKEN__ = prevToken;
       }
     }
+  });
+
+  it('runs Built-In 100% Offline Musical Command Mode (pedal symbol at beginning, dynamics, key, 7/8 meter, chords, tempo) with Accept + Undo round-trip', async () => {
+    const bundle = getBundledNocturneBundle();
+    // Pre-seed a bracket pedal at Bar 1 (mirroring user Velvet Pitch recording) to prove update-without-duplication
+    bundle.score.spanners = [
+      {
+        spannerId: 'sp_existing_bar1',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 1,
+        startTick: 0,
+        endMeasure: 1,
+        endTick: 2880,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'line',
+      },
+    ];
+    useStudioStore.getState().replaceActiveProject(bundle);
+    useStudioStore.getState().updateCopilotSettings({ enabled: false, provider: 'disabled' });
+    useStudioStore.setState({ copilotSuggestions: [], copilotError: null });
+
+    const beforeScoreJson = JSON.stringify(useStudioStore.getState().activeProject.score);
+
+    // 1. Exact user phrasing: "make there be a pedal symbol at the beginning"
+    await useStudioStore
+      .getState()
+      .askCopilot('make there be a pedal symbol at the beginning');
+    const pedSugs = useStudioStore.getState().copilotSuggestions;
+    expect(pedSugs.length).toBe(1);
+    expect(pedSugs[0].status).toBe('pending');
+    expect(pedSugs[0].commands[0].payload.op).toBe('add_pedal');
+    expect(pedSugs[0].commands[0].payload.pedalStyle).toBe('pedstar');
+
+    // Accept updates existing bar-1 pedal in-place to pedstar (no duplicate!)
+    useStudioStore.getState().acceptCopilotSuggestion(pedSugs[0].suggestionId);
+    const bar1Pedals = useStudioStore
+      .getState()
+      .activeProject.score.spanners.filter((s) => s.kind === 'pedal' && s.startMeasure === 1);
+    expect(bar1Pedals).toHaveLength(1);
+    expect(bar1Pedals[0].pedalStyle).toBe('pedstar');
+    expect(compileScoreToMei(useStudioStore.getState().activeProject.score).meiXml).toContain(
+      'dir="down" form="pedstar"',
+    );
+
+    // Undo restores exact prior bracket state
+    useStudioStore.getState().undo();
+    expect(JSON.stringify(useStudioStore.getState().activeProject.score)).toBe(beforeScoreJson);
+
+    // 2. "change time signature to 7/8 at bar 3" -> Accept + Undo
+    await useStudioStore.getState().askCopilot('change time signature to 7/8 at bar 3');
+    const meterSug = useStudioStore.getState().copilotSuggestions[0];
+    expect(meterSug.commands[0].commandType).toBe('set_measure_time_signature');
+    useStudioStore.getState().acceptCopilotSuggestion(meterSug.suggestionId);
+    expect(useStudioStore.getState().activeProject.score.measures[2].timeSignature).toEqual({
+      numerator: 7,
+      denominator: 8,
+    });
+    expect(useStudioStore.getState().activeProject.score.measures[2].durationTicks).toBe(3360);
+    useStudioStore.getState().undo();
+    expect(useStudioStore.getState().activeProject.score.measures[2].timeSignature).toBeNull();
+
+    // 3. "add mf at bar 2" -> Accept + Undo
+    await useStudioStore.getState().askCopilot('add mf at bar 2');
+    const dynSug = useStudioStore.getState().copilotSuggestions[0];
+    expect(dynSug.commands[0].payload.op).toBe('add_dynamic');
+    useStudioStore.getState().acceptCopilotSuggestion(dynSug.suggestionId);
+    expect(
+      useStudioStore
+        .getState()
+        .activeProject.score.measures[1].dynamics.some((d) => d.marking === 'mf'),
+    ).toBe(true);
+    useStudioStore.getState().undo();
+    expect(JSON.stringify(useStudioStore.getState().activeProject.score)).toBe(beforeScoreJson);
+
+    // 4. Verify remaining offline command parsers directly (key, chord, hairpin, tempo, style switch, remove)
+    const proj = useStudioStore.getState().activeProject;
+    expect(parseOfflineCopilotCommand('change key to G major at bar 5', proj)[0].commands[0].payload).toMatchObject({
+      measureNumber: 5,
+      fifths: 1,
+      mode: 'major',
+    });
+    expect(parseOfflineCopilotCommand('add chord Cm9 at bar 1', proj)[0].commands[0].payload).toMatchObject({
+      op: 'set_chord_symbol',
+      measureNumber: 1,
+      symbol: 'Cm9',
+    });
+    expect(parseOfflineCopilotCommand('add cresc from bar 1 to bar 4', proj)[0].commands[0].payload).toMatchObject({
+      kind: 'hairpin',
+      hairpinForm: 'cres',
+      startMeasure: 1,
+      endMeasure: 4,
+    });
+    expect(parseOfflineCopilotCommand('set tempo to 84 bpm', proj)[0].commands[0].payload).toMatchObject({
+      op: 'set_tempo_text',
+      measureNumber: 1,
+      bpm: 84,
+    });
+    expect(parseOfflineCopilotCommand('use Ped. symbol for all pedals', proj)[0].commands[0].payload).toMatchObject({
+      op: 'set_pedal_style',
+      pedalStyle: 'pedstar',
+      applyToAll: true,
+    });
+    expect(parseOfflineCopilotCommand('remove pedal at bar 1', proj)[0].commands[0].payload).toMatchObject({
+      op: 'remove_pedal',
+      measureNumber: 1,
+    });
+
+    // 5. Direct 1-click Measure Pedal button command + Undo
+    useStudioStore.getState().setMeasurePedal(2, 'altpedstar');
+    expect(
+      useStudioStore
+        .getState()
+        .activeProject.score.spanners.some(
+          (s) => s.kind === 'pedal' && s.startMeasure === 2 && s.pedalStyle === 'altpedstar',
+        ),
+    ).toBe(true);
+    useStudioStore.getState().setMeasurePedal(2, null);
+    expect(
+      useStudioStore
+        .getState()
+        .activeProject.score.spanners.some((s) => s.kind === 'pedal' && s.startMeasure === 2),
+    ).toBe(false);
+    useStudioStore.getState().undo();
+    expect(
+      useStudioStore
+        .getState()
+        .activeProject.score.spanners.some(
+          (s) => s.kind === 'pedal' && s.startMeasure === 2 && s.pedalStyle === 'altpedstar',
+        ),
+    ).toBe(true);
   });
 });

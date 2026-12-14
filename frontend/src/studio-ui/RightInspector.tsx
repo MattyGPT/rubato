@@ -119,6 +119,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const setTimeSignatureOverride = useStudioStore((s) => s.setTimeSignatureOverride);
   const setMeasureKeySignature = useStudioStore((s) => s.setMeasureKeySignature);
   const setMeasureTimeSignature = useStudioStore((s) => s.setMeasureTimeSignature);
+  const setMeasurePedal = useStudioStore((s) => s.setMeasurePedal);
   const requantizeUnlockedMeasures = useStudioStore((s) => s.requantizeUnlockedMeasures);
   const isRequantizing = useStudioStore((s) => s.isRequantizing);
 
@@ -173,6 +174,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const barEffectiveMeter = getActiveTimeSignatureAtMeasure(score.measures, activeBarNumber);
   const barHasKeyChange = Boolean(activeBarNumber > 1 && activeBarMeasure?.keySignature != null);
   const barHasMeterChange = Boolean(activeBarNumber > 1 && activeBarMeasure?.timeSignature != null);
+  const barPedalSpanner = score.spanners.find(
+    (sp) => sp.kind === 'pedal' && sp.startMeasure === activeBarNumber,
+  );
+  const activeBarPedalStyle = barPedalSpanner ? (barPedalSpanner.pedalStyle ?? 'line') : null;
 
   const [barMeterNum, setBarMeterNum] = useState<string>(String(barEffectiveMeter.numerator));
   const [barMeterDen, setBarMeterDen] = useState<TimeSignature['denominator']>(
@@ -726,6 +731,56 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     Clear
                   </button>
                 )}
+              </div>
+              {/* Per-measure 1-Click Sustain Pedal Controls */}
+              <div className="space-y-1.5 border-t border-[#212530] pt-2">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                  <span>Pedal at Bar {activeBarNumber}</span>
+                  {activeBarPedalStyle && (
+                    <span className="font-mono-tabular text-[9px] text-[#3DB8A8]">
+                      {activeBarPedalStyle === 'pedstar'
+                        ? 'Ped. *'
+                        : activeBarPedalStyle === 'altpedstar'
+                          ? 'Ped. Line'
+                          : 'Bracket'}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      { id: 'pedstar', label: 'Ped. *' },
+                      { id: 'line', label: 'Bracket' },
+                      { id: 'altpedstar', label: 'Ped. Line' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = activeBarPedalStyle === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`measure-pedal-${opt.id}-btn`}
+                        onClick={() => setMeasurePedal(activeBarNumber, opt.id)}
+                        className={`rounded border py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                          active
+                            ? 'border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C]'
+                            : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#3E465B] hover:text-[#FCFBF7]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    data-testid="measure-pedal-clear-btn"
+                    disabled={!activeBarPedalStyle}
+                    onClick={() => setMeasurePedal(activeBarNumber, null)}
+                    className="rounded border border-[#E05263]/40 bg-[#E05263]/10 py-1 text-[10px] font-medium text-[#F4A1AC] hover:bg-[#E05263]/20 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1475,20 +1530,39 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               }}
               className="space-y-2"
             >
+              <div className="flex items-center justify-between text-[10px]">
+                <span
+                  data-testid="copilot-mode-label"
+                  className={`font-semibold uppercase tracking-wider ${
+                    copilotSettings.enabled ? 'text-[#3DB8A8]' : 'text-[#E5A93C]'
+                  }`}
+                >
+                  {copilotSettings.enabled
+                    ? `Ask ${copilotSettings.provider} Copilot`
+                    : 'Offline Command Mode (Instant · Zero LLM)'}
+                </span>
+              </div>
               <textarea
                 rows={2}
                 data-testid="copilot-prompt-input"
                 value={copilotPrompt}
                 onChange={(e) => setCopilotPrompt(e.target.value)}
-                placeholder='Ask e.g. "Add dolce phrasing at bar 17" or "Suggest jazz chord extensions"'
+                placeholder={
+                  copilotSettings.enabled
+                    ? 'Ask e.g. "Add a pedal symbol at the beginning" or "Suggest jazz chord extensions"'
+                    : 'Try e.g. "Add a pedal symbol at the beginning", "Add mf at bar 2", "Change time signature to 7/8 at bar 3"'
+                }
                 className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] p-2.5 text-xs text-[#FCFBF7] placeholder:text-[#666F84] focus:border-[#E5A93C] focus:outline-none"
               />
               <button
                 type="submit"
+                data-testid="copilot-ask-submit-btn"
                 disabled={isCopilotBusy || !copilotPrompt.trim()}
                 className="w-full rounded-md border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] disabled:opacity-40 cursor-pointer"
               >
-                Generate Reviewable Diff Patch
+                {copilotSettings.enabled
+                  ? 'Generate Reviewable Diff Patch'
+                  : 'Run Offline Command (Reviewable Patch)'}
               </button>
             </form>
 

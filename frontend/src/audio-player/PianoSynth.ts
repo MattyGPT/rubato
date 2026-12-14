@@ -421,6 +421,7 @@ export class PianoSynth {
     velocity: number,
     hand: Hand = pitchMidi >= 60 ? 'RH' : 'LH',
     atTimeSec?: number,
+    pedaledDurationSec?: number,
   ): void {
     const ctx = this.ensureAudioGraph();
     if (!ctx || !this.rhGainNode || !this.lhGainNode) return;
@@ -511,16 +512,31 @@ export class PianoSynth {
       (0.14 + Math.pow(velNorm, 1.25) * 0.54) *
       (clampedMidi < 44 ? 1.12 : clampedMidi > 80 ? 0.88 : 1.0);
     const attackSec = 0.003 + (1 - velNorm) * 0.006;
-    // Bass rings ~5.5s, treble rings ~1.1s
-    const ringDecaySec = Math.max(0.95, 5.6 - ((clampedMidi - 21) / 87) * 4.5);
+    // Bass rings ~5.6s, treble rings ~1.1s; when sustained by pedal, extend lush string ring until damper drop
+    const baseRingDecaySec = Math.max(0.95, 5.6 - ((clampedMidi - 21) / 87) * 4.5);
+    const hasPedalTail =
+      typeof pedaledDurationSec === 'number' &&
+      Number.isFinite(pedaledDurationSec) &&
+      pedaledDurationSec > 0.15;
+    const ringDecaySec = hasPedalTail
+      ? Math.max(baseRingDecaySec, Math.min(7.2, pedaledDurationSec + 0.85))
+      : baseRingDecaySec;
 
     ampGain.gain.setValueAtTime(0.0001, startSec);
     ampGain.gain.linearRampToValueAtTime(peakGain, startSec + attackSec);
     // Natural pluck-to-singing drop
+    const singingStartSec = startSec + attackSec + Math.min(0.22, ringDecaySec * 0.14);
     ampGain.gain.exponentialRampToValueAtTime(
       Math.max(0.0002, peakGain * 0.56),
-      startSec + attackSec + Math.min(0.22, ringDecaySec * 0.14),
+      singingStartSec,
     );
+    if (hasPedalTail && startSec + pedaledDurationSec > singingStartSec + 0.05) {
+      // Warm sustained piano string resonance while dampers are lifted
+      ampGain.gain.exponentialRampToValueAtTime(
+        Math.max(0.0002, peakGain * 0.14),
+        startSec + pedaledDurationSec,
+      );
+    }
     ampGain.gain.exponentialRampToValueAtTime(0.0001, startSec + ringDecaySec);
 
     // Connect oscillators -> filter -> ampGain -> hand bus
