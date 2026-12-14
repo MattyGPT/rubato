@@ -150,6 +150,7 @@ export interface AcousticProfile {
 
 export interface AudioTake {
   takeId: string;
+  label?: string | null;
   filePath: string;
   recordedAtIso: string;
   durationMs: number;
@@ -598,7 +599,7 @@ export interface CopilotSettings {
   /** Strictly disabled by default for 100% local-first privacy. */
   enabled: boolean;
   provider: CopilotProviderId;
-  /** Remote LAN/Tailscale Ollama or OpenAI-compatible URL (e.g. http://proartp16:11434) */
+  /** Local or remote LAN/Tailscale Ollama / OpenAI-compatible URL (e.g. http://127.0.0.1:11434 or http://gpu-host.tailnet.ts.net:11434) */
   endpointUrl?: string | null;
   model?: string | null;
   apiKeyEnvVar?: string | null;

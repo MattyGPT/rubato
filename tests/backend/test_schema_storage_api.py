@@ -74,12 +74,12 @@ def test_copilot_and_transcription_settings_defaults() -> None:
     tailscale_copilot = CopilotSettings(
         enabled=True,
         provider="ollama",
-        endpoint_url="http://proartp16:11434",
+        endpoint_url="http://gpu-host.tailnet.ts.net:11434",
         model="qwen2.5:14b",
         is_remote_tailscale_or_lan=True,
     )
     wire = tailscale_copilot.model_dump()
-    assert wire["endpointUrl"] == "http://proartp16:11434"
+    assert wire["endpointUrl"] == "http://gpu-host.tailnet.ts.net:11434"
     assert wire["isRemoteTailscaleOrLan"] is True
 
     gemini_copilot = CopilotSettings(

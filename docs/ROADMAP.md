@@ -139,7 +139,7 @@ rubato/
 *De-risks: Safe, non-destructive AI musicality refinement while preserving 100% offline privacy and reliability.*
 
 - **Deliverables:**
-  - `backend/copilot`: Pluggable `MusicalityCopilotProvider` supporting **remote LAN / Tailscale Ollama & OpenAI-compatible endpoints** (e.g., a dedicated GPU host like `proartp16` over Tailscale), **Gemini API** (multimodal audio + symbolic), Anthropic Claude, and OpenAI (disabled by default; zero network calls unless explicitly configured & triggered).
+  - `backend/copilot`: Pluggable `MusicalityCopilotProvider` supporting **local LLM servers (`localhost`)**, **remote LAN / Tailscale Ollama & OpenAI-compatible endpoints** (e.g., a dedicated GPU host over Tailscale), **Gemini API** (multimodal audio + symbolic), Anthropic Claude, and OpenAI (disabled by default; zero network calls unless explicitly configured & triggered).
   - **Copilot Drawer & Diff Overlay:** One-click *"Polish Musicality"* (tempo/character text, extended jazz/Roman chord symbols, phrasing slurs, articulation & ambiguous hand-split tie-breaking) + natural-language command bar. Every suggestion is A/B previewable and Accept/Rejectable via the Command Stack.
   - **Library Mode:** Visual project dashboard with thumbnails, tags, search/filter (title/composer/key), quick audio preview, duplicate/archive.
   - **Dual Capture (Acoustic + Hardware USB/Bluetooth MIDI):** Simultaneous `python-rtmidi` + `sounddevice` capture for digital/hybrid pianos.

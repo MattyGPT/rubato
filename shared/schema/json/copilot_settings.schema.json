@@ -1,6 +1,6 @@
 {
   "additionalProperties": false,
-  "description": "Optional Stage 3 LLM Musicality Copilot settings (strictly disabled by default).\n\nSupports remote LAN / Tailscale Ollama and OpenAI-compatible GPU hosts\n(e.g. `http://proartp16:11434` or `http://100.x.y.z:8000/v1`),\nas well as Gemini API, Anthropic Claude, and OpenAI.",
+  "description": "Optional Stage 3 LLM Musicality Copilot settings (strictly disabled by default).\n\nSupports remote LAN / Tailscale Ollama and OpenAI-compatible GPU hosts\n(e.g. `http://127.0.0.1:11434`, `http://gpu-host.tailnet.ts.net:11434`, or `http://100.x.y.z:8000/v1`),\nas well as Gemini API, Anthropic Claude, and OpenAI.",
   "properties": {
     "enabled": {
       "default": false,

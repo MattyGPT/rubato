@@ -3,7 +3,7 @@
 Designed to be mounted cleanly into ``rubato.api.app`` via
 ``app.include_router(ml_router)``. Also exposes the exact ``/api/ml/transcribe``
 contract consumed by ``RemoteHttpTranscriptionProvider`` when offloading GPU
-inference to a LAN/Tailscale peer (e.g., ``proartp16``).
+inference to a LAN/Tailscale peer (e.g., ``gpu-host.tailnet.ts.net``).
 """
 
 from __future__ import annotations
@@ -30,7 +30,8 @@ router = APIRouter(prefix="/api/ml", tags=["ml"])
 
 class RemoteProviderConfigRequest(BaseModel):
     base_url: str | None = Field(
-        default=None, description="Remote LAN/Tailscale base URL, e.g. http://proartp16:8421"
+        default=None,
+        description="Remote LAN/Tailscale base URL, e.g. http://gpu-host.tailnet.ts.net:8421",
     )
     bearer_token: str | None = Field(default=None)
     remote_provider_id: str = Field(default="local_transkun_v2")

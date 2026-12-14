@@ -148,6 +148,7 @@ class AcousticProfile(RubatoModel):
 
 class AudioTake(RubatoModel):
     take_id: str = Field(min_length=1)
+    label: str | None = None
     file_path: str
     recorded_at_iso: str
     duration_ms: float = Field(ge=0.0)
@@ -573,7 +574,7 @@ class CopilotSettings(RubatoModel):
     """Optional Stage 3 LLM Musicality Copilot settings (strictly disabled by default).
 
     Supports remote LAN / Tailscale Ollama and OpenAI-compatible GPU hosts
-    (e.g. `http://proartp16:11434` or `http://100.x.y.z:8000/v1`),
+    (e.g. `http://127.0.0.1:11434`, `http://gpu-host.tailnet.ts.net:11434`, or `http://100.x.y.z:8000/v1`),
     as well as Gemini API, Anthropic Claude, and OpenAI.
     """
 

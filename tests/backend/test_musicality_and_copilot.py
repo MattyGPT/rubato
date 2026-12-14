@@ -736,7 +736,7 @@ def test_copilot_tailscale_ollama_openai_compat_and_multimodal_gemini(tmp_path: 
         }
     )
 
-    # 1. Tailscale / LAN Ollama (http://proartp16:11434)
+    # 1. Tailscale / LAN Ollama (http://gpu-host.tailnet.ts.net:11434)
     ollama_reqs: list[httpx.Request] = []
 
     def ollama_handler(req: httpx.Request) -> httpx.Response:
@@ -752,7 +752,7 @@ def test_copilot_tailscale_ollama_openai_compat_and_multimodal_gemini(tmp_path: 
             settings=CopilotSettings(
                 enabled=True,
                 provider="ollama",
-                endpoint_url="http://proartp16:11434",
+                endpoint_url="http://gpu-host.tailnet.ts.net:11434",
                 model="qwen2.5:14b",
                 is_remote_tailscale_or_lan=True,
             )
@@ -762,9 +762,11 @@ def test_copilot_tailscale_ollama_openai_compat_and_multimodal_gemini(tmp_path: 
     assert ollama_client.test_connection()["ok"] is True
     ol_res = ollama_client.suggest_refinements(score, user_prompt="Polish chords")
     assert len(ol_res.suggestions) == 1
-    assert any(r.url.host == "proartp16" and r.url.path == "/api/chat" for r in ollama_reqs)
+    assert any(
+        r.url.host == "gpu-host.tailnet.ts.net" and r.url.path == "/api/chat" for r in ollama_reqs
+    )
 
-    # 2. Tailscale / LAN OpenAI-compatible (http://proartp16:11434/v1)
+    # 2. Tailscale / LAN OpenAI-compatible (http://gpu-host.tailnet.ts.net:11434/v1)
     oai_reqs: list[httpx.Request] = []
 
     def oai_handler(req: httpx.Request) -> httpx.Response:
@@ -783,7 +785,7 @@ def test_copilot_tailscale_ollama_openai_compat_and_multimodal_gemini(tmp_path: 
             settings=CopilotSettings(
                 enabled=True,
                 provider="openai_compatible",
-                endpoint_url="http://proartp16:11434/v1",
+                endpoint_url="http://gpu-host.tailnet.ts.net:11434/v1",
                 model="qwen2.5:14b",
                 is_remote_tailscale_or_lan=True,
             ),
@@ -930,7 +932,7 @@ def test_musicality_and_copilot_fastapi_routers(tmp_path: Path) -> None:
                 "settings": {
                     "enabled": True,
                     "provider": "ollama",
-                    "endpointUrl": "http://proartp16:11434",
+                    "endpointUrl": "http://gpu-host.tailnet.ts.net:11434",
                     "model": "qwen2.5:14b",
                     "isRemoteTailscaleOrLan": True,
                 }

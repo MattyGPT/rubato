@@ -6,9 +6,9 @@ user explicitly opts in and triggers a Copilot action.
 
 First-class supported providers:
   - ``ollama``: Local or remote LAN / Tailscale Ollama server
-    (e.g. ``http://proartp16:11434``)
-  - ``openai_compatible``: Remote LAN / Tailscale OpenAI-compatible server
-    (vLLM, llama.cpp, Ollama ``/v1``, e.g. ``http://proartp16:11434/v1``)
+    (e.g. ``http://127.0.0.1:11434`` or ``http://gpu-host.tailnet.ts.net:11434``)
+  - ``openai_compatible``: Local or remote LAN / Tailscale OpenAI-compatible server
+    (vLLM, llama.cpp, LM Studio, Ollama ``/v1``, e.g. ``http://gpu-host.tailnet.ts.net:11434/v1``)
   - ``gemini``: Google Gemini API (symbolic JSON + optional base64 audio excerpt
     multimodal input when ``allow_audio_excerpts=True``!)
   - ``anthropic``: Anthropic Claude Messages API

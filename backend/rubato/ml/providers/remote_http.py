@@ -2,7 +2,7 @@
 
 Enables optional offload of Stage 1 polyphonic piano transcription to a
 dedicated GPU workstation on the user's LAN or Tailscale tailnet (for example,
-``http://proartp16:8421`` or ``https://proartp16.tailnet.ts.net``) while
+``http://gpu-host:8421`` or ``https://gpu-host.tailnet.ts.net``) while
 keeping 100% of core Rubato operation offline by default.
 
 Expected remote server endpoints (identical to Rubato's own ``/api/ml`` router!):
@@ -155,7 +155,7 @@ class RemoteHttpTranscriptionProvider:
         if not self.config.base_url:
             raise RuntimeError(
                 "Remote HTTP transcription provider requires a configured base_url "
-                "(e.g. http://proartp16:8421)."
+                "(e.g. http://gpu-host.tailnet.ts.net:8421)."
             )
 
         import httpx

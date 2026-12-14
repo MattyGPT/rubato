@@ -44,6 +44,10 @@ class ProjectNotFoundError(FileNotFoundError):
     """Raised when a requested project ID does not exist in the workspace library."""
 
 
+class TakeNotFoundError(FileNotFoundError):
+    """Raised when a requested audio take ID does not exist on a project."""
+
+
 class InvalidProjectIdError(ValueError):
     """Raised when a project ID contains unsafe or invalid characters."""
 
@@ -307,3 +311,105 @@ class ProjectLibrary:
             raise ProjectNotFoundError(f"Project not found: {project_id}")
         append_command_log(pdir, command)
         return command
+
+    def activate_take(self, project_id: str, take_id: str) -> ProjectBundle:
+        """Set `take_id` as the project's active Layer 0 take and persist atomically."""
+        existing = self.get_project(project_id)
+        if not any(t.take_id == take_id for t in existing.audio_meta.takes):
+            raise TakeNotFoundError(f"Take not found on project '{project_id}': {take_id}")
+        new_audio_meta = existing.audio_meta.model_copy(update={"active_take_id": take_id})
+        new_manifest = existing.manifest.model_copy(update={"active_take_id": take_id})
+        updated = existing.model_copy(
+            update={"audio_meta": new_audio_meta, "manifest": new_manifest}
+        )
+        pdir = self.get_project_dir(project_id)
+        written_manifest = write_pscribe_dir(pdir, updated)
+        return updated.model_copy(update={"manifest": written_manifest})
+
+    def update_take(
+        self,
+        project_id: str,
+        take_id: str,
+        *,
+        label: str | None = None,
+        label_provided: bool = False,
+        device_name: str | None = None,
+    ) -> ProjectBundle:
+        """Update take metadata (`label`, `device_name`) and persist atomically."""
+        existing = self.get_project(project_id)
+        found = False
+        updated_takes = []
+        for take in existing.audio_meta.takes:
+            if take.take_id != take_id:
+                updated_takes.append(take)
+                continue
+            found = True
+            updates: dict[str, object] = {}
+            if label_provided:
+                cleaned = label.strip() if isinstance(label, str) else None
+                updates["label"] = cleaned or None
+            if device_name is not None and device_name.strip():
+                updates["device_name"] = device_name.strip()
+            updated_takes.append(take.model_copy(update=updates) if updates else take)
+
+        if not found:
+            raise TakeNotFoundError(f"Take not found on project '{project_id}': {take_id}")
+
+        new_audio_meta = existing.audio_meta.model_copy(update={"takes": updated_takes})
+        updated = existing.model_copy(update={"audio_meta": new_audio_meta})
+        pdir = self.get_project_dir(project_id)
+        written_manifest = write_pscribe_dir(pdir, updated)
+        return updated.model_copy(update={"manifest": written_manifest})
+
+    def delete_take(self, project_id: str, take_id: str) -> ProjectBundle:
+        """Remove a Layer 0 take, unlink unreferenced project audio/peaks files, and persist."""
+        existing = self.get_project(project_id)
+        target = next((t for t in existing.audio_meta.takes if t.take_id == take_id), None)
+        if target is None:
+            raise TakeNotFoundError(f"Take not found on project '{project_id}': {take_id}")
+
+        remaining_takes = [t for t in existing.audio_meta.takes if t.take_id != take_id]
+        remaining_regions = [r for r in existing.audio_meta.comp_regions if r.take_id != take_id]
+
+        # Only unlink files strictly inside project_dir that are not referenced by another take
+        pdir = self.get_project_dir(project_id).resolve()
+        referenced_paths = {t.file_path for t in remaining_takes} | {
+            t.peaks_path for t in remaining_takes if t.peaks_path
+        }
+        checksums = dict(existing.manifest.checksums)
+
+        for rel_or_abs in (target.file_path, target.peaks_path):
+            if not rel_or_abs or rel_or_abs in referenced_paths:
+                continue
+            cand = Path(rel_or_abs)
+            resolved = (cand if cand.is_absolute() else (pdir / cand)).resolve()
+            try:
+                rel_key = resolved.relative_to(pdir).as_posix()
+            except ValueError:
+                continue
+            if resolved.is_file():
+                resolved.unlink(missing_ok=True)
+            checksums.pop(rel_key, None)
+
+        next_active = existing.audio_meta.active_take_id
+        if next_active == take_id or not any(t.take_id == next_active for t in remaining_takes):
+            next_active = remaining_takes[-1].take_id if remaining_takes else None
+
+        new_audio_meta = existing.audio_meta.model_copy(
+            update={
+                "takes": remaining_takes,
+                "comp_regions": remaining_regions,
+                "active_take_id": next_active,
+            }
+        )
+        new_manifest = existing.manifest.model_copy(
+            update={
+                "active_take_id": next_active,
+                "checksums": checksums,
+            }
+        )
+        updated = existing.model_copy(
+            update={"audio_meta": new_audio_meta, "manifest": new_manifest}
+        )
+        written_manifest = write_pscribe_dir(pdir, updated)
+        return updated.model_copy(update={"manifest": written_manifest})

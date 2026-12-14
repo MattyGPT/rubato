@@ -31,7 +31,7 @@ Most transcription tools discard your real performance the moment they emit roug
 2. **Musicality-First, Non-Destructive Transcription:** Rubato tempo curves, sustain pedal (`Ped. *` / brackets), calibrated dynamics (`ppp`–`fff`), key- & voice-leading-aware enharmonic spelling, playable-span LH/RH hand separation, multi-voice polyphony, and chord symbols are live, re-computable parameters that protect user-pinned bars (`L`) byte-for-byte.
 3. **Tri-Linked Synchronized Editing:** **Sheet Music ↔ Piano Roll (w/ CQT Spectrogram) ↔ Beat-Warp Waveform** stay locked to a single `AudioContext` master clock with sub-pixel notehead playhead interpolation, score-driven sustain pedal synthesis, pitch-preserving slow-down (`0.25×–1.50×`), and automatic A4 micro-tuning lock.
 4. **Publication-Grade Single-Engine Engraving:** True 1:1 WYSIWYG parity between on-screen Print Preview and crisp multi-page **Vector PDF** using **Verovio 6.x WASM** + SMuFL typography (**Leland**, **Bravura**, **Petaluma**).
-5. **100% Local-First Core + Built-In Offline Commands + Optional Pluggable LLM Copilot:** Zero cloud paywalls or mandatory uploads. Everyday editing commands run locally in **0 ms**, while an opt-in Stage 3 Musicality Copilot supports **remote LAN / Tailscale Ollama & OpenAI-compatible GPU hosts** (e.g. `proartp16`), **Google Gemini multimodal**, Claude, and OpenAI—strictly emitting reviewable, undoable diff patches that preserve every played piano key by default.
+5. **100% Local-First Core + Built-In Offline Commands + Optional Pluggable LLM Copilot:** Zero cloud paywalls or mandatory uploads. Everyday editing commands run locally in **0 ms**, while an opt-in Stage 3 Musicality Copilot supports a **Local LLM Server** (`http://127.0.0.1:11434` — Ollama, LM Studio, or llama.cpp), **remote LAN / Tailscale GPU hosts** (your own Tailnet URL), **Google Gemini multimodal**, Claude, and OpenAI—strictly emitting reviewable, undoable diff patches that preserve every played piano key by default.
 
 ---
 
@@ -57,8 +57,8 @@ Most transcription tools discard your real performance the moment they emit roug
 
 ![Musicality Copilot Offline Command Mode](docs/screenshots/04-copilot-and-settings.png)
 
-### 5. Engine & Copilot Settings (Tailscale `proartp16` Ollama · Gemini Multimodal · Local AMT)
-*Disabled by default for 100% offline privacy. Configure 1-click presets for remote LAN / Tailscale **Ollama** (`proartp16`), **OpenAI-compatible** GPU servers (with 1-click **Fetch Models**), **Google Gemini API** (symbolic + optional 20s valid mono FLAC multimodal audio excerpt), Anthropic Claude, or OpenAI—plus Stage 1 AMT provider selection and remote GPU offload.*
+### 5. Engine & Copilot Settings (Local LLM · Tailscale/LAN Remote · Gemini Multimodal · Model Installer)
+*Disabled by default for 100% offline privacy. Configure 1-click presets for a **Local LLM Server (This Machine)** (`http://127.0.0.1:11434`, LM Studio, or llama.cpp), **Tailscale / LAN Remote LLM** (enter your own Tailnet hostname/IP + 1-click **Fetch Models**), **OpenAI-compatible** servers, **Google Gemini API** (symbolic + optional 20s valid mono FLAC multimodal audio excerpt), Anthropic Claude, or OpenAI—plus Stage 1 AMT provider selection and guided dependency/model installation.*
 
 ![Engine & Copilot Settings Modal](docs/screenshots/05-settings-tailscale-gemini.png)
 
@@ -118,7 +118,7 @@ Projects live as atomic unpacked `.pscribe/` directories during editing (temp fi
   - **SMF Type 1 MIDI (`.mid`)** — Import & Export in both *Expressive Human* (Layer 1 ms + CC64) and *Score-Quantized* (Track 0 Conductor, Track 1 RH, Track 2 LH) modes.
   - **Offline Audio Mixdown (`.wav` 24-bit, `.flac` 24-bit, `.mp3` 320 kbps)** — Original, Grand Piano Synth, equal-power A/B Blend, or pitch-preserving slowed practice track.
   - **MEI 5.1 (`.mei`)** & portable **`.pscribe`** project archives.
-- **Built-In Offline Command Mode & Optional Stage 3 LLM Copilot:** Instant 0 ms offline commands (`"add pedal pause marks"`, `"add a pedal symbol at the beginning"`, `"break pedal at chord changes"`, `"change time signature to 7/8 at bar 3"`, `"add mf at bar 2"`, etc.) plus optional remote LAN/Tailscale Ollama (`proartp16`), OpenAI-compatible, Gemini multimodal, Claude, and OpenAI—guarded by **Preserve Played Pitches**, strict timeouts, and a live **Cancel** button.
+- **Built-In Offline Command Mode & Optional Stage 3 LLM Copilot:** Instant 0 ms offline commands (`"add pedal pause marks"`, `"add a pedal symbol at the beginning"`, `"break pedal at chord changes"`, `"change time signature to 7/8 at bar 3"`, `"add mf at bar 2"`, etc.) plus optional **Local LLM Server** (`localhost`), remote LAN/Tailscale Ollama or OpenAI-compatible servers, Gemini multimodal, Claude, and OpenAI—guarded by **Preserve Played Pitches**, strict timeouts, and a live **Cancel** button.
 
 ---
 
@@ -156,19 +156,23 @@ See [`desktop/README.md`](desktop/README.md) for M6 cross-platform Electron pack
 
 ## Configuring Optional Providers
 
-### Remote LAN / Tailscale LLM (e.g. `proartp16` Ollama or OpenAI-Compatible)
+### Local LLM Server (This Machine — 100% Private)
 1. Click the **Settings** gear icon in the top bar → **Stage 3 Musicality Copilot**.
-2. Select **Tailscale / Remote Ollama (`proartp16`)** or **OpenAI-Compatible LAN/Tailscale**.
-3. Enter your endpoint (e.g. `http://proartp16:11434` or `http://proartp16:11434/v1`), click **Fetch Models** to pick an installed model in 1 click, click **Test Connection**, and **Save Settings**.
+2. Select **Local LLM Server (This Machine)** (`http://127.0.0.1:11434` for Ollama, or pick quick localhost presets for LM Studio `:1234/v1` / llama.cpp `:8080/v1`).
+3. Click **Fetch Models** (or pull a model via the Dependency Setup panel), **Test Connection**, and **Save Settings**.
+
+### Remote LAN / Tailscale LLM (Your Own Tailnet GPU Host)
+1. Click the **Settings** gear icon in the top bar → **Stage 3 Musicality Copilot**.
+2. Select **Tailscale / LAN Remote LLM** or **OpenAI-Compatible LAN/Tailscale**.
+3. Enter your Tailnet endpoint (e.g. `http://gpu-host.tailnet.ts.net:11434` or `http://100.x.y.z:11434/v1`), click **Fetch Models** to pick an installed model in 1 click, click **Test Connection**, and **Save Settings**.
 
 ### Google Gemini API (Symbolic + Optional 20s Multimodal Audio Excerpt)
 1. Open **Settings** → **Google Gemini API**.
 2. Paste your API key into the memory-only **API Key (Direct)** input (or export `GEMINI_API_KEY` in your shell) and optionally enable **Allow Audio Excerpts**.
 
-### Local AMT Engines (`Transkun V2` + `Basic Pitch ONNX`)
-- **Transkun V2** (`transkun==2.0.1` on CPU-only `torch 2.15.0+cpu`, zero CUDA bloat) is installed in `backend/.venv` and runs automatically as the primary SOTA engine.
-- **Basic Pitch ONNX** (Apache-2.0 commercial-clean fallback) caches cleanly in `~/.cache/rubato/models/local_basic_pitch/` (or set `RUBATO_MODEL_CACHE_DIR`).
-- To offload transcription to a dedicated GPU host over Tailscale, configure **Remote Tailscale AMT GPU URL** in Settings (`http://proartp16:8421`).
+### Local AMT Engines (`Transkun V2` + `Basic Pitch ONNX`) & Guided First-Run Installer
+- On first launch (or anytime via **Settings → Check & Install Dependencies**), Rubato probes local dependencies and offers explicit approval-gated 1-click auto-installation for **Transkun V2** (`torch` CPU-only + `transkun` isolated inside Rubato's venv), **Basic Pitch ONNX** (Apache-2.0 commercial-clean fallback cached in `~/.cache/rubato/models/`), and optional local Ollama models.
+- To offload transcription to a dedicated GPU host over Tailscale, configure **Remote Tailscale AMT GPU URL** in Settings (e.g. `http://gpu-host.tailnet.ts.net:8421` or `http://100.x.y.z:8421`).
 
 ---
 

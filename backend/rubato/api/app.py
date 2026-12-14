@@ -38,6 +38,7 @@ from rubato.schema import (
     ProjectCreateRequest,
     ProjectSummary,
     ProjectUpdateRequest,
+    RubatoModel,
     SystemInfoResponse,
 )
 from rubato.storage import (
@@ -45,6 +46,7 @@ from rubato.storage import (
     ProjectLibrary,
     ProjectNotFoundError,
     PscribeFormatError,
+    TakeNotFoundError,
 )
 from rubato.storage.history import (
     PinsUpdateRequest,
@@ -60,6 +62,14 @@ from rubato.storage.history import (
 )
 
 from .config import RubatoSettings
+from .dependencies import (
+    DependencyInstallerManager,
+    DependencyInstallError,
+    DependencyInstallJob,
+    DependencyInstallRequest,
+    DependencyJobNotFoundError,
+    DependencyProbeResponse,
+)
 from .ws import ProjectEventHub
 
 
@@ -70,6 +80,11 @@ def _extract_bearer_token(authorization: str | None) -> str | None:
     if len(parts) == 2 and parts[0].lower() == "bearer":
         return parts[1].strip()
     return None
+
+
+class TakeUpdateRequest(RubatoModel):
+    label: str | None = None
+    device_name: str | None = None
 
 
 def _mount_optional_router(
@@ -125,6 +140,7 @@ def create_app(
         sample_fixture_dir=sample_fixture_dir,
     )
     ws_hub = ProjectEventHub()
+    dep_manager = DependencyInstallerManager()
 
     app = FastAPI(
         title="Rubato Studio API",
@@ -161,6 +177,7 @@ def create_app(
     app.state.settings = cfg
     app.state.library = library
     app.state.ws_hub = ws_hub
+    app.state.dep_manager = dep_manager
     app.state.auth_token = cfg.auth_token
     app.state.mounted_routers = mounted_routers
 
@@ -190,6 +207,46 @@ def create_app(
             transcription=cfg.transcription,
             mounted_routers=list(mounted_routers),
         )
+
+    @app.get(
+        "/api/system/dependencies",
+        response_model=DependencyProbeResponse,
+        dependencies=auth_deps,
+        tags=["system"],
+    )
+    def get_system_dependencies() -> DependencyProbeResponse:
+        """Probe host availability of local AMT engines, ffmpeg, and optional Ollama LLM."""
+        mgr: DependencyInstallerManager = app.state.dep_manager
+        return mgr.probe()
+
+    @app.post(
+        "/api/system/dependencies/install",
+        response_model=DependencyInstallJob,
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=auth_deps,
+        tags=["system"],
+    )
+    def install_system_dependency(req: DependencyInstallRequest) -> DependencyInstallJob:
+        """Start a strictly allowlisted background dependency install (requires approve=true)."""
+        mgr: DependencyInstallerManager = app.state.dep_manager
+        try:
+            return mgr.start_install(req)
+        except DependencyInstallError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/system/dependencies/jobs/{job_id}",
+        response_model=DependencyInstallJob,
+        dependencies=auth_deps,
+        tags=["system"],
+    )
+    def get_dependency_install_job(job_id: str) -> DependencyInstallJob:
+        """Poll progress and live logs for a dependency installation job."""
+        mgr: DependencyInstallerManager = app.state.dep_manager
+        try:
+            return mgr.get_job(job_id)
+        except DependencyJobNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
     # Projects CRUD, Commands & `.pscribe` Portable ZIP Import/Export
@@ -438,6 +495,90 @@ def create_app(
             }
         )
         return out
+
+    # ------------------------------------------------------------------
+    # Multi-Take Management (Activate, Rename/Update, Delete)
+    # ------------------------------------------------------------------
+
+    @app.put(
+        "/api/projects/{project_id}/takes/{take_id}/activate",
+        response_model=ProjectBundle,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    async def activate_project_take(project_id: str, take_id: str) -> ProjectBundle:
+        """Set `take_id` as the active Layer 0 audio take on the project."""
+        try:
+            updated = library.activate_take(project_id, take_id)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (ProjectNotFoundError, TakeNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(
+            project_id,
+            "take_activated",
+            {"takeId": take_id, "updatedAtIso": updated.manifest.updated_at_iso},
+        )
+        return updated
+
+    @app.patch(
+        "/api/projects/{project_id}/takes/{take_id}",
+        response_model=ProjectBundle,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    async def update_project_take(
+        project_id: str,
+        take_id: str,
+        req: TakeUpdateRequest,
+    ) -> ProjectBundle:
+        """Update a Layer 0 take's display label or deviceName."""
+        try:
+            updated = library.update_take(
+                project_id,
+                take_id,
+                label=req.label,
+                label_provided="label" in req.model_fields_set,
+                device_name=req.device_name,
+            )
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (ProjectNotFoundError, TakeNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(
+            project_id,
+            "take_updated",
+            {"takeId": take_id, "updatedAtIso": updated.manifest.updated_at_iso},
+        )
+        return updated
+
+    @app.delete(
+        "/api/projects/{project_id}/takes/{take_id}",
+        response_model=ProjectBundle,
+        dependencies=auth_deps,
+        tags=["projects"],
+    )
+    async def delete_project_take(project_id: str, take_id: str) -> ProjectBundle:
+        """Remove a Layer 0 take, unlink its unreferenced FLAC/peaks, and select next active."""
+        try:
+            updated = library.delete_take(project_id, take_id)
+        except InvalidProjectIdError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (ProjectNotFoundError, TakeNotFoundError) as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+        await ws_hub.broadcast(
+            project_id,
+            "take_deleted",
+            {
+                "takeId": take_id,
+                "activeTakeId": updated.audio_meta.active_take_id,
+                "updatedAtIso": updated.manifest.updated_at_iso,
+            },
+        )
+        return updated
 
     @app.get(
         "/api/projects/{project_id}/commands",

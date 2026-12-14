@@ -275,13 +275,13 @@ def test_copilot_list_models_ollama_and_offline_guard(tmp_path: Path) -> None:
     assert offline_res["models"] == []
     assert seen_urls == []
 
-    # Remote Tailscale Ollama (`proartp16`) -> discovers models cleanly
+    # Remote Tailscale Ollama -> discovers models cleanly
     ollama_client = MusicalityCopilotClient(
         state=CopilotRuntimeState(
             settings=CopilotSettings(
                 enabled=True,
                 provider="ollama",
-                endpoint_url="http://proartp16:11434",
+                endpoint_url="http://gpu-host.tailnet.ts.net:11434",
                 is_remote_tailscale_or_lan=True,
             )
         ),
@@ -290,12 +290,12 @@ def test_copilot_list_models_ollama_and_offline_guard(tmp_path: Path) -> None:
     ollama_res = ollama_client.list_models()
     assert ollama_res["ok"] is True
     assert ollama_res["models"] == ["qwen2.5:14b", "llama3.1:8b"]
-    assert "http://proartp16:11434/api/tags" in seen_urls
+    assert "http://gpu-host.tailnet.ts.net:11434/api/tags" in seen_urls
 
     # OpenAI-compatible LAN endpoint -> discovers /v1/models
     oai_res = ollama_client.list_models(
         provider_override="openai_compatible",
-        endpoint_override="http://proartp16:8000/v1",
+        endpoint_override="http://gpu-host.tailnet.ts.net:8000/v1",
     )
     assert oai_res["ok"] is True
     assert oai_res["models"] == ["qwen2.5-32b-instruct"]
@@ -364,7 +364,7 @@ def test_copilot_prompt_includes_preserve_played_pitches_instruction() -> None:
             settings=CopilotSettings(
                 enabled=True,
                 provider="ollama",
-                endpoint_url="http://proartp16:11434",
+                endpoint_url="http://gpu-host.tailnet.ts.net:11434",
                 model="qwen2.5:14b",
             )
         ),

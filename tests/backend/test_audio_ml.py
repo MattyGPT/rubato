@@ -783,7 +783,7 @@ def test_remote_http_tailscale_provider_with_mock_transport() -> None:
 
     transport = httpx.MockTransport(handler)
     cfg = RemoteTranscriptionConfig(
-        base_url="http://proartp16:8421",
+        base_url="http://gpu-host.tailnet.ts.net:8421",
         bearer_token="tailscale-secret-token",
         remote_provider_id="local_transkun_v2",
     )
@@ -862,7 +862,10 @@ def test_audio_and_ml_fastapi_routers(tmp_path: Path) -> None:
 
     r_rcfg = client.post(
         "/api/ml/providers/remote/config",
-        json={"base_url": "http://proartp16:8421", "remote_provider_id": "local_transkun_v2"},
+        json={
+            "base_url": "http://gpu-host.tailnet.ts.net:8421",
+            "remote_provider_id": "local_transkun_v2",
+        },
     )
     assert r_rcfg.status_code == 200
     assert r_rcfg.json()["provider"]["available"] is True

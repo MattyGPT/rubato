@@ -78,6 +78,18 @@
           "title": "Takeid",
           "type": "string"
         },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
         "filePath": {
           "title": "Filepath",
           "type": "string"
