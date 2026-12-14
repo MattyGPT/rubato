@@ -15,13 +15,35 @@ import type {
  * Thin shell isolation boundary implemented by Electron's `desktop/src/preload.ts`
  * (and omitted cleanly when running as a local-first web app in Chromium).
  */
+export interface RubatoFileFilter {
+  name: string;
+  extensions: string[];
+}
+
 export interface RubatoPlatformBridge {
   isDesktop?: boolean | (() => boolean);
+  platform?: string;
   getApiBaseUrl?: () => string | null;
   getAuthToken?: () => string | null | undefined;
+  printToPDF?: (options?: Record<string, unknown>) => Promise<unknown>;
   printToPdf?: (options?: Record<string, unknown>) => Promise<unknown>;
-  openFileDialog?: (opts?: Record<string, unknown>) => Promise<string | null>;
+  saveBinaryFile?: (opts: {
+    defaultFilename: string;
+    filters?: RubatoFileFilter[];
+    base64Data: string;
+  }) => Promise<{ canceled?: boolean; saved?: boolean; filePath?: string } | null>;
+  openFileDialog?: (opts?: {
+    filters?: RubatoFileFilter[];
+  }) => Promise<
+    | { canceled?: boolean; path?: string; filename?: string; base64Data?: string }
+    | string
+    | null
+  >;
   saveFileDialog?: (opts?: Record<string, unknown>) => Promise<string | null>;
+  onMenuAction?: (cb: (action: string) => void) => () => void;
+  onOpenFile?: (
+    cb: (payload: string | { path?: string; filename?: string; base64Data?: string }) => void,
+  ) => () => void;
 }
 
 declare global {
@@ -33,6 +55,49 @@ declare global {
 
 export function getPlatformBridge(): RubatoPlatformBridge | undefined {
   return typeof window !== 'undefined' ? window.__RUBATO_BRIDGE__ : undefined;
+}
+
+export function isDesktopApp(): boolean {
+  const b = getPlatformBridge();
+  if (!b) return false;
+  return typeof b.isDesktop === 'function' ? Boolean(b.isDesktop()) : Boolean(b.isDesktop);
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export async function saveBlobViaBridgeOrBrowser(
+  blob: Blob,
+  filename: string,
+  filters?: RubatoFileFilter[],
+): Promise<{ saved: boolean; canceled?: boolean; filePath?: string }> {
+  const bridge = getPlatformBridge();
+  if (isDesktopApp() && typeof bridge?.saveBinaryFile === 'function') {
+    const base64Data = await blobToBase64(blob);
+    const res = await bridge.saveBinaryFile({
+      defaultFilename: filename,
+      filters,
+      base64Data,
+    });
+    if (res?.canceled) return { saved: false, canceled: true };
+    return { saved: res?.saved !== false, filePath: res?.filePath };
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return { saved: true };
 }
 
 export function getApiBaseUrl(): string {
@@ -205,6 +270,121 @@ export async function requantizeProjectApi(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Take Management & Named Version Snapshots
+// ---------------------------------------------------------------------------
+
+export interface SnapshotSummary {
+  snapshotId: string;
+  label: string;
+  createdAtIso: string;
+  measureCount?: number | null;
+}
+
+function normalizeSnapshotSummary(raw: Record<string, unknown>): SnapshotSummary {
+  const scoreObj = raw.score as { measures?: unknown[] } | undefined;
+  const rawCount = raw.measureCount ?? raw.measure_count ?? scoreObj?.measures?.length;
+  return {
+    snapshotId: String(raw.snapshotId ?? raw.snapshot_id ?? raw.id ?? ''),
+    label: String(raw.name ?? raw.label ?? 'Snapshot'),
+    createdAtIso: String(
+      raw.createdAtIso ?? raw.created_at_iso ?? raw.timestampIso ?? new Date().toISOString(),
+    ),
+    measureCount: typeof rawCount === 'number' ? rawCount : null,
+  };
+}
+
+export async function listSnapshotsApi(projectId: string): Promise<SnapshotSummary[]> {
+  const raw = await apiJson<unknown>(
+    `/api/projects/${encodeURIComponent(projectId)}/snapshots`,
+  );
+  const arr = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).snapshots)
+      ? ((raw as Record<string, unknown>).snapshots as unknown[])
+      : [];
+  return arr
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map(normalizeSnapshotSummary);
+}
+
+export async function createSnapshotApi(
+  projectId: string,
+  label: string,
+  description?: string,
+): Promise<SnapshotSummary> {
+  const raw = await apiJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(projectId)}/snapshots`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ name: label, ...(description ? { description } : {}) }),
+    },
+  );
+  const target =
+    raw.snapshot && typeof raw.snapshot === 'object'
+      ? (raw.snapshot as Record<string, unknown>)
+      : raw;
+  return normalizeSnapshotSummary(target);
+}
+
+export async function restoreSnapshotApi(
+  projectId: string,
+  snapshotId: string,
+): Promise<ProjectBundle> {
+  const raw = await apiJson<Record<string, unknown>>(
+    `/api/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(snapshotId)}/restore`,
+    { method: 'POST' },
+  );
+  if (raw.project && typeof raw.project === 'object') {
+    return raw.project as ProjectBundle;
+  }
+  return raw as unknown as ProjectBundle;
+}
+
+export async function deleteSnapshotApi(projectId: string, snapshotId: string): Promise<void> {
+  const res = await apiFetch(
+    `/api/projects/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(snapshotId)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok && res.status !== 204) {
+    throw new Error(`Delete snapshot failed (${res.status})`);
+  }
+}
+
+export async function activateProjectTakeApi(
+  projectId: string,
+  takeId: string,
+): Promise<ProjectBundle> {
+  return apiJson<ProjectBundle>(
+    `/api/projects/${encodeURIComponent(projectId)}/takes/${encodeURIComponent(takeId)}/activate`,
+    { method: 'PUT' },
+  );
+}
+
+export async function updateProjectTakeApi(
+  projectId: string,
+  takeId: string,
+  patch: { label?: string; deviceName?: string },
+): Promise<ProjectBundle> {
+  return apiJson<ProjectBundle>(
+    `/api/projects/${encodeURIComponent(projectId)}/takes/${encodeURIComponent(takeId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deleteProjectTakeApi(
+  projectId: string,
+  takeId: string,
+): Promise<ProjectBundle> {
+  return apiJson<ProjectBundle>(
+    `/api/projects/${encodeURIComponent(projectId)}/takes/${encodeURIComponent(takeId)}`,
+    { method: 'DELETE' },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -514,6 +694,83 @@ export async function downloadMlWeightApi(artifactId: string): Promise<Record<st
   return apiJson(`/api/ml/weights/${encodeURIComponent(artifactId)}/download`, {
     method: 'POST',
   });
+}
+
+// ---------------------------------------------------------------------------
+// Safe Allowlisted System Dependency & Local AI Model Auto-Installer
+// ---------------------------------------------------------------------------
+
+export interface DependencyStatus {
+  id: string;
+  name: string;
+  category: 'transcription' | 'audio' | 'llm';
+  recommended: boolean;
+  installed: boolean;
+  canAutoInstall: boolean;
+  approxSizeMb: number;
+  license: string;
+  description: string;
+  statusText: string;
+  manualHint?: string | null;
+}
+
+export interface SystemDependenciesResponse {
+  allRecommendedReady: boolean;
+  dependencies: DependencyStatus[];
+}
+
+export interface DependencyInstallJob {
+  jobId: string;
+  dependencyId: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  progressPct: number;
+  stage: string;
+  logs: string[];
+  error?: string | null;
+}
+
+export async function getSystemDependenciesApi(): Promise<SystemDependenciesResponse> {
+  const raw = await apiJson<Record<string, unknown>>('/api/system/dependencies');
+  const rawDeps = Array.isArray(raw.dependencies)
+    ? (raw.dependencies as Record<string, unknown>[])
+    : [];
+  const dependencies: DependencyStatus[] = rawDeps.map((d) => ({
+    id: String(d.id ?? ''),
+    name: String(d.name ?? d.id ?? ''),
+    category: (d.category === 'audio' || d.category === 'llm' ? d.category : 'transcription') as DependencyStatus['category'],
+    recommended: Boolean(d.recommended),
+    installed: Boolean(d.installed),
+    canAutoInstall: Boolean(d.canAutoInstall ?? d.can_auto_install),
+    approxSizeMb: Number(d.approxSizeMb ?? d.approx_size_mb ?? 0),
+    license: String(d.license ?? ''),
+    description: String(d.description ?? ''),
+    statusText: String(d.statusText ?? d.status_text ?? ''),
+    manualHint:
+      typeof (d.manualHint ?? d.manual_hint) === 'string'
+        ? String(d.manualHint ?? d.manual_hint)
+        : null,
+  }));
+  return {
+    allRecommendedReady: Boolean(raw.allRecommendedReady ?? raw.all_recommended_ready ?? true),
+    dependencies,
+  };
+}
+
+export async function startDependencyInstallApi(payload: {
+  dependencyId: 'transkun_v2' | 'basic_pitch_onnx' | 'ollama_model';
+  modelName?: string;
+  approve: true;
+}): Promise<DependencyInstallJob> {
+  return apiJson<DependencyInstallJob>('/api/system/dependencies/install', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getDependencyInstallJobApi(jobId: string): Promise<DependencyInstallJob> {
+  return apiJson<DependencyInstallJob>(
+    `/api/system/dependencies/jobs/${encodeURIComponent(jobId)}`,
+  );
 }
 
 export interface TranscribeAndEngraveResponse {

@@ -1,10 +1,13 @@
-import React, { useState } from 'react';
-import { CheckCircle2, Cpu, RefreshCw, ShieldCheck, Sparkles, Wifi, X } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { CheckCircle2, Cpu, Download, HardDrive, RefreshCw, ShieldCheck, Sparkles, Wifi, X } from 'lucide-react';
 import type { CopilotProviderId, TranscriptionProviderSettings } from '@rubato/schema';
 import {
+  downloadMlWeightApi,
   fetchCopilotModelsApi,
+  listMlWeightsApi,
   testCopilotConnectionApi,
   updateCopilotConfigApi,
+  type MlWeightArtifact,
 } from '@/data/apiClient';
 import { useStudioStore } from '@/store/useStudioStore';
 
@@ -40,12 +43,24 @@ const COPILOT_PRESETS: ProviderPreset[] = [
     allowAudioExcerpts: false,
   },
   {
-    id: 'tailscale-ollama',
-    label: 'Tailscale / Remote Ollama (proartp16)',
-    subtitle: 'Local LAN or Tailscale GPU workstation Ollama server',
+    id: 'local-llm',
+    label: 'Local LLM Server (This Machine)',
+    subtitle: 'Run Ollama, LM Studio, or llama.cpp locally on localhost — 100% private',
     provider: 'ollama',
     enabled: true,
-    endpointUrl: 'http://proartp16:11434',
+    endpointUrl: 'http://127.0.0.1:11434',
+    model: 'qwen2.5:14b',
+    apiKeyEnvVar: '',
+    isRemoteTailscaleOrLan: false,
+    allowAudioExcerpts: false,
+  },
+  {
+    id: 'tailscale-ollama',
+    label: 'Tailscale / LAN Remote LLM',
+    subtitle: 'Connect to your own GPU box over Tailnet or LAN (Ollama or OpenAI-compatible)',
+    provider: 'ollama',
+    enabled: true,
+    endpointUrl: '',
     model: 'qwen2.5:14b',
     apiKeyEnvVar: '',
     isRemoteTailscaleOrLan: true,
@@ -54,10 +69,10 @@ const COPILOT_PRESETS: ProviderPreset[] = [
   {
     id: 'openai-compat',
     label: 'OpenAI-Compatible LAN / Tailscale',
-    subtitle: 'vLLM, llama.cpp, LM Studio, or Ollama /v1 endpoint',
+    subtitle: 'vLLM, llama.cpp, LM Studio, or Ollama /v1 endpoint on your network',
     provider: 'openai_compatible',
     enabled: true,
-    endpointUrl: 'http://proartp16:11434/v1',
+    endpointUrl: '',
     model: 'qwen2.5:14b',
     apiKeyEnvVar: 'RUBATO_OPENAI_COMPAT_KEY',
     isRemoteTailscaleOrLan: true,
@@ -101,6 +116,27 @@ const COPILOT_PRESETS: ProviderPreset[] = [
   },
 ];
 
+const LOCAL_ENDPOINT_QUICK_CHIPS: Array<{
+  id: string;
+  label: string;
+  provider: CopilotProviderId;
+  endpointUrl: string;
+}> = [
+  { id: 'ollama', label: 'Ollama :11434', provider: 'ollama', endpointUrl: 'http://127.0.0.1:11434' },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio :1234/v1',
+    provider: 'openai_compatible',
+    endpointUrl: 'http://127.0.0.1:1234/v1',
+  },
+  {
+    id: 'llamacpp',
+    label: 'llama.cpp :8080/v1',
+    provider: 'openai_compatible',
+    endpointUrl: 'http://127.0.0.1:8080/v1',
+  },
+];
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) => {
   const copilotSettings = useStudioStore((s) => s.copilotSettings);
   const copilotRuntimeApiKey = useStudioStore((s) => s.copilotRuntimeApiKey);
@@ -116,8 +152,74 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
   const [fetchingModels, setFetchingModels] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelsNotice, setModelsNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [weightArtifacts, setWeightArtifacts] = useState<MlWeightArtifact[]>([]);
+  const [weightsCacheDir, setWeightsCacheDir] = useState<string>('');
+  const [loadingWeights, setLoadingWeights] = useState(false);
+  const [downloadingArtifactId, setDownloadingArtifactId] = useState<string | null>(null);
+  const pushToast = useStudioStore((s) => s.pushToast);
+  const setSetupWizardOpen = useStudioStore((s) => s.setSetupWizardOpen);
+
+  const loadWeights = useCallback(async () => {
+    if (!backendConnected) {
+      setWeightArtifacts([
+        {
+          artifactId: 'transkun_v2_weights',
+          providerId: 'local_transkun_v2',
+          filename: 'transkun_v2_0.1.pt',
+          cached: true,
+          sizeBytes: 59_139_686,
+          description: 'Transkun V2 Piano AMT (MIT · Commercial-Clean)',
+        },
+        {
+          artifactId: 'basic_pitch_onnx',
+          providerId: 'local_basic_pitch',
+          filename: 'nmp.onnx',
+          cached: true,
+          sizeBytes: 235_520,
+          description: 'Basic Pitch ONNX (Apache-2.0 · Commercial-Clean)',
+        },
+      ]);
+      setWeightsCacheDir('~/.local/share/rubato/models');
+      return;
+    }
+    setLoadingWeights(true);
+    try {
+      const res = await listMlWeightsApi();
+      setWeightArtifacts(res.artifacts);
+      setWeightsCacheDir(res.cacheDir);
+    } catch {
+      // Keep prior state cleanly
+    } finally {
+      setLoadingWeights(false);
+    }
+  }, [backendConnected]);
+
+  useEffect(() => {
+    if (open) {
+      void loadWeights();
+    }
+  }, [open, loadWeights]);
 
   if (!open) return null;
+
+  const formatArtifactSize = (bytes: number | null): string => {
+    if (!bytes || bytes <= 0) return '—';
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.round(bytes / 1024)} KB`;
+  };
+
+  const handleDownloadArtifact = async (artifactId: string) => {
+    setDownloadingArtifactId(artifactId);
+    try {
+      await downloadMlWeightApi(artifactId);
+      await loadWeights();
+      pushToast('success', `Model weights downloaded: ${artifactId}`);
+    } catch (err) {
+      pushToast('error', `Failed to download ${artifactId}`, String(err));
+    } finally {
+      setDownloadingArtifactId(null);
+    }
+  };
 
   const canFetchModels =
     copilotSettings.provider === 'ollama' || copilotSettings.provider === 'openai_compatible';
@@ -255,7 +357,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {COPILOT_PRESETS.map((p) => {
                 const active =
-                  copilotSettings.enabled === p.enabled && copilotSettings.provider === p.provider;
+                  copilotSettings.enabled === p.enabled &&
+                  copilotSettings.provider === p.provider &&
+                  (p.provider !== 'ollama' ||
+                    copilotSettings.isRemoteTailscaleOrLan === p.isRemoteTailscaleOrLan);
                 return (
                   <button
                     key={p.id}
@@ -278,17 +383,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
             {/* Endpoint / Model / Key Fields */}
             {copilotSettings.enabled && (
               <div className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3.5 space-y-3">
+                {/* Quick Localhost Endpoint Chips when Local LLM Server is selected */}
+                {!copilotSettings.isRemoteTailscaleOrLan && canFetchModels && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="text-[#8E96AA]">Local server presets:</span>
+                    {LOCAL_ENDPOINT_QUICK_CHIPS.map((chip) => {
+                      const active = (copilotSettings.endpointUrl ?? '') === chip.endpointUrl;
+                      return (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          data-testid={`local-llm-chip-${chip.id}`}
+                          onClick={() =>
+                            updateCopilotSettings({
+                              provider: chip.provider,
+                              endpointUrl: chip.endpointUrl,
+                              isRemoteTailscaleOrLan: false,
+                            })
+                          }
+                          className={`rounded-full border px-2 py-0.5 font-mono-tabular cursor-pointer ${
+                            active
+                              ? 'border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C]'
+                              : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#3DB8A8]'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="space-y-1">
-                    <span className="text-[11px] text-[#8E96AA]">Endpoint URL</span>
+                    <span className="text-[11px] text-[#8E96AA]">
+                      {copilotSettings.isRemoteTailscaleOrLan
+                        ? 'Tailnet / LAN Endpoint URL'
+                        : 'Endpoint URL'}
+                    </span>
                     <input
                       type="text"
                       data-testid="copilot-endpoint-input"
                       value={copilotSettings.endpointUrl ?? ''}
                       onChange={(e) => updateCopilotSettings({ endpointUrl: e.target.value })}
-                      placeholder="http://proartp16:11434"
+                      placeholder={
+                        copilotSettings.isRemoteTailscaleOrLan
+                          ? copilotSettings.provider === 'openai_compatible'
+                            ? 'http://my-gpu-box.tailnet.ts.net:11434/v1'
+                            : 'http://my-gpu-box.tailnet.ts.net:11434'
+                          : 'http://127.0.0.1:11434'
+                      }
                       className="w-full rounded border border-[#2A2F3D] bg-[#171A21] px-2.5 py-1.5 font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
                     />
+                    {copilotSettings.isRemoteTailscaleOrLan && (
+                      <span className="block text-[10px] text-[#7D8599]">
+                        Enter your Tailnet MagicDNS hostname or 100.x.y.z IP (e.g.
+                        http://100.x.y.z:11434).
+                      </span>
+                    )}
                   </label>
                   <div className="space-y-1">
                     <span className="text-[11px] text-[#8E96AA]">Model Name</span>
@@ -465,10 +617,105 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                   onChange={(e) =>
                     updateTranscriptionSettings({ remoteEndpointUrl: e.target.value })
                   }
-                  placeholder="http://proartp16:8421"
+                  placeholder="http://my-gpu-box.tailnet.ts.net:8421"
                   className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2.5 py-2 font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
                 />
               </label>
+            </div>
+
+            {/* Live Local Model Weight Manager */}
+            <div
+              data-testid="settings-model-weights-panel"
+              className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 space-y-2.5"
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#FCFBF7]">
+                  <HardDrive className="h-3.5 w-3.5 text-[#E5A93C]" />
+                  <span>Local AMT Model Weights</span>
+                  <span className="rounded bg-[#3DB8A8]/15 px-1.5 py-0.5 text-[9px] font-semibold text-[#3DB8A8]">
+                    Zero-GPL · Commercial-Clean
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="open-setup-wizard-btn"
+                    onClick={() => {
+                      onClose();
+                      setSetupWizardOpen(true);
+                    }}
+                    className="flex items-center gap-1 rounded border border-[#E5A93C]/50 bg-[#E5A93C]/12 px-2 py-0.5 text-[10px] font-semibold text-[#E5A93C] hover:bg-[#E5A93C]/22 cursor-pointer"
+                  >
+                    <Download className="h-2.5 w-2.5" />
+                    <span>Check &amp; Install Dependencies</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="settings-refresh-weights-btn"
+                    disabled={loadingWeights}
+                    onClick={() => void loadWeights()}
+                    className="flex items-center gap-1 rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-0.5 text-[10px] text-[#D5D9E4] hover:border-[#3DB8A8] cursor-pointer"
+                  >
+                    <RefreshCw className={`h-2.5 w-2.5 ${loadingWeights ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+              </div>
+              {weightsCacheDir && (
+                <div className="truncate font-mono-tabular text-[10px] text-[#7D8599]">
+                  Cache: {weightsCacheDir}
+                </div>
+              )}
+              <div className="space-y-1.5">
+                {weightArtifacts.map((art) => {
+                  const isTranskun = art.providerId.includes('transkun') || art.artifactId.includes('transkun');
+                  const licenseTag = isTranskun ? 'MIT' : 'Apache-2.0';
+                  return (
+                    <div
+                      key={art.artifactId}
+                      data-testid={`weight-artifact-${art.artifactId}`}
+                      className="flex items-center justify-between gap-2 rounded border border-[#212530] bg-[#171A21] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-[#FCFBF7] truncate">
+                            {art.filename || art.artifactId}
+                          </span>
+                          <span className="rounded bg-[#212530] px-1.5 py-0.5 font-mono-tabular text-[9px] text-[#8E96AA]">
+                            {licenseTag}
+                          </span>
+                        </div>
+                        {art.description && (
+                          <div className="truncate text-[10px] text-[#7D8599]">
+                            {art.description}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {art.cached ? (
+                          <span className="rounded bg-[#3DB8A8]/18 px-2 py-0.5 font-mono-tabular text-[10px] font-semibold text-[#3DB8A8]">
+                            Ready · {formatArtifactSize(art.sizeBytes)}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={downloadingArtifactId !== null || !backendConnected}
+                            onClick={() => void handleDownloadArtifact(art.artifactId)}
+                            className="flex items-center gap-1 rounded border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2 py-0.5 text-[10px] font-semibold text-[#E5A93C] hover:bg-[#E5A93C]/25 disabled:opacity-45 cursor-pointer"
+                          >
+                            <Download className="h-3 w-3" />
+                            <span>
+                              {downloadingArtifactId === art.artifactId
+                                ? 'Downloading…'
+                                : 'Download'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </section>
         </div>

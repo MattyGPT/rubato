@@ -2,12 +2,25 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, X } from 'lucide-react';
 import type { NotatedDuration, PitchStep } from '@rubato/schema';
 import { PlaybackEngine, TimeMap } from '@/audio-player';
-import { buildProjectAudioUrl, fetchProjectPeaksApi } from '@/data/apiClient';
+import {
+  buildProjectAudioUrl,
+  fetchProjectPeaksApi,
+  getPlatformBridge,
+  getSystemDependenciesApi,
+  isDesktopApp,
+  saveBlobViaBridgeOrBrowser,
+  type DependencyStatus,
+} from '@/data/apiClient';
 import { PianoRollCanvas } from '@/piano-roll';
 import { InteractiveScoreView } from '@/score-engine/InteractiveScoreView';
 import { useVerovio } from '@/score-engine/useVerovio';
-import { exportSvgsToVectorPdf, triggerPdfDownload } from '@/score-engine/vectorPdfExport';
-import { buildLinkageIndex, getActiveAudioTake, inspectNote } from '@/store/linkageIndex';
+import { exportSvgsToVectorPdf } from '@/score-engine/vectorPdfExport';
+import {
+  buildLinkageIndex,
+  getActiveAudioTake,
+  inspectNote,
+  type NoteInspectionDetail,
+} from '@/store/linkageIndex';
 import { useStudioStore } from '@/store/useStudioStore';
 import { WaveformCanvas } from '@/waveform';
 import { CanvasToolbar } from './CanvasToolbar';
@@ -15,6 +28,9 @@ import { ExportHubModal } from './ExportHubModal';
 import { LibraryView } from './LibraryView';
 import { RightInspector } from './RightInspector';
 import { SettingsModal } from './SettingsModal';
+import { SetupWizardModal, SKIP_DEP_PROMPT_KEY } from './SetupWizardModal';
+import { ShortcutsModal } from './ShortcutsModal';
+import { SnapshotsModal } from './SnapshotsModal';
 import { StudioRecordView } from './StudioRecordView';
 import { TopStudioBar } from './TopStudioBar';
 import { TransportBar } from './TransportBar';
@@ -55,12 +71,18 @@ export const RubatoStudioApp: React.FC = () => {
   const lhSolo = useStudioStore((s) => s.lhSolo);
   const lhMute = useStudioStore((s) => s.lhMute);
   const a4SyncEnabled = useStudioStore((s) => s.a4SyncEnabled);
+  const followPlayhead = useStudioStore((s) => s.followPlayhead);
   const noteInputMode = useStudioStore((s) => s.noteInputMode);
 
   const exportHubOpen = useStudioStore((s) => s.exportHubOpen);
   const settingsModalOpen = useStudioStore((s) => s.settingsModalOpen);
+  const snapshotsModalOpen = useStudioStore((s) => s.snapshotsModalOpen);
+  const shortcutsModalOpen = useStudioStore((s) => s.shortcutsModalOpen);
+  const setupWizardOpen = useStudioStore((s) => s.setupWizardOpen);
   const toast = useStudioStore((s) => s.toast);
 
+  const setMode = useStudioStore((s) => s.setMode);
+  const setZoom = useStudioStore((s) => s.setZoom);
   const setSelectedNoteId = useStudioStore((s) => s.setSelectedNoteId);
   const setHoveredNoteId = useStudioStore((s) => s.setHoveredNoteId);
   const setIsPlaying = useStudioStore((s) => s.setIsPlaying);
@@ -81,6 +103,7 @@ export const RubatoStudioApp: React.FC = () => {
   const moveSelectedNoteStaff = useStudioStore((s) => s.moveSelectedNoteStaff);
   const flipSelectedNoteEnharmonic = useStudioStore((s) => s.flipSelectedNoteEnharmonic);
   const toggleSelectedNoteTie = useStudioStore((s) => s.toggleSelectedNoteTie);
+  const toggleSelectedNoteSlur = useStudioStore((s) => s.toggleSelectedNoteSlur);
   const deleteSelectedNote = useStudioStore((s) => s.deleteSelectedNote);
   const insertNoteAtCursor = useStudioStore((s) => s.insertNoteAtCursor);
   const toggleMeasurePin = useStudioStore((s) => s.toggleMeasurePin);
@@ -92,12 +115,21 @@ export const RubatoStudioApp: React.FC = () => {
 
   const setExportHubOpen = useStudioStore((s) => s.setExportHubOpen);
   const setSettingsModalOpen = useStudioStore((s) => s.setSettingsModalOpen);
+  const setSnapshotsModalOpen = useStudioStore((s) => s.setSnapshotsModalOpen);
+  const setShortcutsModalOpen = useStudioStore((s) => s.setShortcutsModalOpen);
+  const setSetupWizardOpen = useStudioStore((s) => s.setSetupWizardOpen);
+  const createNewProject = useStudioStore((s) => s.createNewProject);
+  const saveActiveProjectToBackend = useStudioStore((s) => s.saveActiveProjectToBackend);
   const pushToast = useStudioStore((s) => s.pushToast);
   const dismissToast = useStudioStore((s) => s.dismissToast);
   const fetchProjectsFromBackend = useStudioStore((s) => s.fetchProjectsFromBackend);
 
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [realPeaks, setRealPeaks] = useState<Float32Array | null>(null);
+  const [initialDepSnapshot, setInitialDepSnapshot] = useState<DependencyStatus[] | undefined>(
+    undefined,
+  );
+  const depCheckRanRef = useRef(false);
   const [sharedViewport, setSharedViewport] = useState<{ scrollMs: number; pxPerSec: number }>({
     scrollMs: 0,
     pxPerSec: 96,
@@ -123,6 +155,29 @@ export const RubatoStudioApp: React.FC = () => {
   useEffect(() => {
     void fetchProjectsFromBackend();
   }, [fetchProjectsFromBackend]);
+
+  // First-run dependency check: only prompts if recommended engines are missing & user hasn't opted out
+  useEffect(() => {
+    if (!backendConnected || depCheckRanRef.current) return;
+    depCheckRanRef.current = true;
+    let skip = false;
+    try {
+      skip = window.localStorage?.getItem(SKIP_DEP_PROMPT_KEY) === '1';
+    } catch {
+      skip = false;
+    }
+    if (skip) return;
+    void getSystemDependenciesApi()
+      .then((res) => {
+        if (!res.allRecommendedReady) {
+          setInitialDepSnapshot(res.dependencies);
+          setSetupWizardOpen(true);
+        }
+      })
+      .catch(() => {
+        // Silent if older backend doesn't expose /api/system/dependencies
+      });
+  }, [backendConnected, setSetupWizardOpen]);
 
   const activeTake = getActiveAudioTake(activeProject.audioMeta);
   const activeTakeId = activeTake?.takeId ?? null;
@@ -286,6 +341,30 @@ export const RubatoStudioApp: React.FC = () => {
     [setCurrentTimeMs],
   );
 
+  const handlePlayFromMs = useCallback(
+    (ms: number) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.seekMs(ms);
+      setCurrentTimeMs(ms);
+      engine.play();
+    },
+    [setCurrentTimeMs],
+  );
+
+  const handlePlayFromNote = useCallback(
+    (detail: NoteInspectionDetail) => {
+      const onsetMs =
+        detail.primaryPerfNote?.onsetMs ??
+        timeMap.measureBeatToAudioMs(
+          detail.measure.measureNumber,
+          1 + detail.note.onsetTick / (activeProject.score.ppq || 960),
+        );
+      handlePlayFromMs(onsetMs);
+    },
+    [timeMap, activeProject.score.ppq, handlePlayFromMs],
+  );
+
   const handleSelectScoreNote = useCallback(
     (noteId: string | null) => {
       setSelectedNoteId(noteId);
@@ -314,6 +393,42 @@ export const RubatoStudioApp: React.FC = () => {
       }
 
       const mod = e.metaKey || e.ctrlKey;
+
+      // Help / Keyboard Shortcuts Cheat Sheet (?)
+      if (e.key === '?' && !mod && !e.altKey) {
+        e.preventDefault();
+        setShortcutsModalOpen(!shortcutsModalOpen);
+        return;
+      }
+
+      // Immediate Save (Ctrl/Cmd + S)
+      if (mod && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void saveActiveProjectToBackend().then((ok) => {
+          if (ok) pushToast('success', 'Saved project to .pscribe storage');
+        });
+        return;
+      }
+
+      // Close open modals on Escape first
+      if (e.key === 'Escape') {
+        if (shortcutsModalOpen) {
+          setShortcutsModalOpen(false);
+          return;
+        }
+        if (snapshotsModalOpen) {
+          setSnapshotsModalOpen(false);
+          return;
+        }
+        if (exportHubOpen) {
+          setExportHubOpen(false);
+          return;
+        }
+        if (settingsModalOpen) {
+          setSettingsModalOpen(false);
+          return;
+        }
+      }
 
       // Undo / Redo
       if (mod && e.key.toLowerCase() === 'z') {
@@ -432,6 +547,9 @@ export const RubatoStudioApp: React.FC = () => {
         case 't':
           toggleSelectedNoteTie();
           break;
+        case 's':
+          toggleSelectedNoteSlur();
+          break;
         case 'l':
           if (selectedDetail) toggleMeasurePin(selectedDetail.measure.measureNumber);
           break;
@@ -447,6 +565,16 @@ export const RubatoStudioApp: React.FC = () => {
     selectedNoteId,
     selectedDetail,
     noteInputMode,
+    shortcutsModalOpen,
+    snapshotsModalOpen,
+    exportHubOpen,
+    settingsModalOpen,
+    setShortcutsModalOpen,
+    setSnapshotsModalOpen,
+    setExportHubOpen,
+    setSettingsModalOpen,
+    saveActiveProjectToBackend,
+    pushToast,
     undo,
     redo,
     setLoopEnabled,
@@ -468,6 +596,7 @@ export const RubatoStudioApp: React.FC = () => {
     toggleNoteInputMode,
     flipSelectedNoteEnharmonic,
     toggleSelectedNoteTie,
+    toggleSelectedNoteSlur,
     toggleMeasurePin,
   ]);
 
@@ -489,13 +618,18 @@ export const RubatoStudioApp: React.FC = () => {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-|-$/g, '');
-      triggerPdfDownload(result.bytes, `${slug}.pdf`);
+      const pdfBlob = new Blob([new Uint8Array(result.bytes)], { type: 'application/pdf' });
+      const saved = await saveBlobViaBridgeOrBrowser(pdfBlob, `${slug}.pdf`, [
+        { name: 'Vector PDF', extensions: ['pdf'] },
+      ]);
+      if (saved.canceled) return;
 
       const kb = Math.round(result.bytes.byteLength / 1024);
       pushToast(
         'success',
         `Vector PDF exported (${result.pageCount} pages, ${kb} KB)`,
-        `${result.widthMm} × ${result.heightMm} mm · ${activeProject.score.pageSetup.musicFont} SMuFL · ${result.exportTimeMs} ms`,
+        saved.filePath ||
+          `${result.widthMm} × ${result.heightMm} mm · ${activeProject.score.pageSetup.musicFont} SMuFL · ${result.exportTimeMs} ms`,
       );
     } catch (err) {
       pushToast(
@@ -516,8 +650,99 @@ export const RubatoStudioApp: React.FC = () => {
   ]);
 
   const handlePrintPreview = useCallback(() => {
+    const bridge = getPlatformBridge();
+    if (isDesktopApp() && typeof bridge?.printToPDF === 'function') {
+      void bridge.printToPDF();
+      return;
+    }
     window.print();
   }, []);
+
+  // Electron Desktop Native OS Menu & File-Open Bridge Subscription
+  useEffect(() => {
+    const bridge = getPlatformBridge();
+    if (!bridge) return;
+
+    const unsubMenu = bridge.onMenuAction?.((action) => {
+      switch (action) {
+        case 'new-song':
+          void createNewProject('Untitled Piano Piece', 'Rubato Studio');
+          break;
+        case 'save':
+          void saveActiveProjectToBackend().then((ok) => {
+            if (ok) pushToast('success', 'Saved project to .pscribe storage');
+          });
+          break;
+        case 'snapshots':
+          setSnapshotsModalOpen(true);
+          break;
+        case 'export-pdf':
+          void handleExportPdf();
+          break;
+        case 'print':
+          handlePrintPreview();
+          break;
+        case 'shortcuts':
+          setShortcutsModalOpen(true);
+          break;
+        case 'toggle-play':
+          handleTogglePlay();
+          break;
+        case 'record':
+          setMode('studio');
+          break;
+        case 'flip-ab':
+          flipAbBlend();
+          break;
+        case 'toggle-roll':
+          togglePianoRoll();
+          break;
+        case 'undo':
+          undo();
+          break;
+        case 'redo':
+          redo();
+          break;
+        case 'zoom-in':
+          setZoom(zoom + 0.1);
+          break;
+        case 'zoom-out':
+          setZoom(zoom - 0.1);
+          break;
+        case 'zoom-reset':
+          setZoom(1.0);
+          break;
+      }
+    });
+
+    const unsubOpen = bridge.onOpenFile?.((payload) => {
+      const fname = typeof payload === 'string' ? payload : payload.filename ?? payload.path ?? 'file';
+      setExportHubOpen(true);
+      pushToast('info', `Opened "${fname}"`, 'Ready to import via Export & Interop Hub');
+    });
+
+    return () => {
+      unsubMenu?.();
+      unsubOpen?.();
+    };
+  }, [
+    createNewProject,
+    saveActiveProjectToBackend,
+    setSnapshotsModalOpen,
+    handleExportPdf,
+    handlePrintPreview,
+    setShortcutsModalOpen,
+    handleTogglePlay,
+    setMode,
+    flipAbBlend,
+    togglePianoRoll,
+    undo,
+    redo,
+    setZoom,
+    zoom,
+    setExportHubOpen,
+    pushToast,
+  ]);
 
   const showScoreWorkspace = mode === 'score' || mode === 'engrave';
   const detectedA4Hz =
@@ -635,12 +860,14 @@ export const RubatoStudioApp: React.FC = () => {
                   activeScoreNoteIds={mode === 'score' ? activeScoreNoteIds : undefined}
                   timeMap={timeMap}
                   isPlaying={isPlaying}
+                  followPlayhead={followPlayhead}
                   noteLookup={linkageIndex.noteById}
                   perfNoteLookup={linkageIndex.perfById}
                   linkedPartnerNoteIds={linkedPartnerNoteIds}
                   onSelectNote={handleSelectScoreNote}
                   onHoverNote={setHoveredNoteId}
                   onSeekMs={handleSeekMs}
+                  onPlayFromMs={handlePlayFromMs}
                   onCommitNotePitch={setNotePitchMidi}
                   onAuditionPitch={handleAuditionPitch}
                   onUpdateMetadata={updateMetadata}
@@ -717,6 +944,7 @@ export const RubatoStudioApp: React.FC = () => {
               onExportPdf={handleExportPdf}
               onPrintPreview={handlePrintPreview}
               onAuditionPitch={handleAuditionPitch}
+              onPlayFromNote={handlePlayFromNote}
             />
           </div>
         </div>
@@ -732,6 +960,22 @@ export const RubatoStudioApp: React.FC = () => {
 
       {/* M5 Engine, Tailscale GPU & Optional LLM Copilot Settings Modal */}
       <SettingsModal open={settingsModalOpen} onClose={() => setSettingsModalOpen(false)} />
+
+      {/* Wave 8 Named Version Snapshots Modal */}
+      <SnapshotsModal open={snapshotsModalOpen} onClose={() => setSnapshotsModalOpen(false)} />
+
+      {/* Wave 8 Keyboard Shortcuts Cheat Sheet Modal (?) */}
+      <ShortcutsModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} />
+
+      {/* Wave 8 Safe Allowlisted Dependency & Local AI Model Setup Wizard */}
+      <SetupWizardModal
+        open={setupWizardOpen}
+        onClose={() => {
+          setSetupWizardOpen(false);
+          setInitialDepSnapshot(undefined);
+        }}
+        initialDependencies={initialDepSnapshot}
+      />
 
       {/* Studio Notification Toast (bottom-center, non-blocking, clear of Piano Roll gutter & Inspector buttons) */}
       {toast && (

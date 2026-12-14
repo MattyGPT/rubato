@@ -8,6 +8,8 @@ import {
   Download,
   Link2,
   Lock,
+  Play,
+  Plus,
   Printer,
   RefreshCw,
   Settings,
@@ -19,6 +21,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ArticulationType,
+  DynamicMarking,
   MusicalityParams,
   NotatedDuration,
   PaperSizePreset,
@@ -60,6 +64,7 @@ export interface RightInspectorProps {
   onExportPdf: () => void;
   onPrintPreview: () => void;
   onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
+  onPlayFromNote?: (detail: NoteInspectionDetail) => void;
 }
 
 const MINI_PIANO_KEYS = Array.from({ length: 88 }, (_, i) => {
@@ -77,6 +82,14 @@ const DURATION_BUTTONS: Array<{ id: NotatedDuration; label: string }> = [
   { id: 'whole', label: '1' },
 ];
 
+const QUICK_DYNAMICS: DynamicMarking[] = ['pp', 'p', 'mp', 'mf', 'f', 'ff', 'sfz'];
+const QUICK_ARTICULATIONS: Array<{ id: ArticulationType; label: string }> = [
+  { id: 'staccato', label: 'Staccato' },
+  { id: 'accent', label: 'Accent' },
+  { id: 'tenuto', label: 'Tenuto' },
+  { id: 'marcato', label: 'Marcato' },
+];
+
 export const RightInspector: React.FC<RightInspectorProps> = ({
   selectedDetail,
   totalScoreNotes,
@@ -87,6 +100,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onExportPdf,
   onPrintPreview,
   onAuditionPitch,
+  onPlayFromNote,
 }) => {
   const inspectorTab = useStudioStore((s) => s.inspectorTab);
   const setInspectorTab = useStudioStore((s) => s.setInspectorTab);
@@ -99,6 +113,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const moveSelectedNoteStaff = useStudioStore((s) => s.moveSelectedNoteStaff);
   const flipSelectedNoteEnharmonic = useStudioStore((s) => s.flipSelectedNoteEnharmonic);
   const toggleSelectedNoteTie = useStudioStore((s) => s.toggleSelectedNoteTie);
+  const setSelectedNoteDynamic = useStudioStore((s) => s.setSelectedNoteDynamic);
+  const toggleSelectedNoteArticulation = useStudioStore((s) => s.toggleSelectedNoteArticulation);
+  const toggleSelectedNoteSlur = useStudioStore((s) => s.toggleSelectedNoteSlur);
+  const insertMeasureAfter = useStudioStore((s) => s.insertMeasureAfter);
+  const deleteMeasure = useStudioStore((s) => s.deleteMeasure);
   const changeSelectedNoteDuration = useStudioStore((s) => s.changeSelectedNoteDuration);
   const deleteSelectedNote = useStudioStore((s) => s.deleteSelectedNote);
   const toggleMeasurePin = useStudioStore((s) => s.toggleMeasurePin);
@@ -287,24 +306,38 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      data-testid="pin-measure-btn"
-                      onClick={() => toggleMeasurePin(selectedDetail.measure.measureNumber)}
-                      title="Pin / lock measure (L) to protect edits during Layer 2 re-quantization"
-                      className={`flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
-                        selectedDetail.measure.userPinned
-                          ? 'border-[#E5A93C]/60 bg-[#E5A93C]/18 text-[#E5A93C]'
-                          : 'border-[#2A2F3D] bg-[#171A21] text-[#8E96AA] hover:text-[#FCFBF7]'
-                      }`}
-                    >
-                      {selectedDetail.measure.userPinned ? (
-                        <Lock className="h-3 w-3" />
-                      ) : (
-                        <Unlock className="h-3 w-3" />
+                    <div className="flex flex-col items-end gap-1">
+                      <button
+                        type="button"
+                        data-testid="pin-measure-btn"
+                        onClick={() => toggleMeasurePin(selectedDetail.measure.measureNumber)}
+                        title="Pin / lock measure (L) to protect edits during Layer 2 re-quantization"
+                        className={`flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                          selectedDetail.measure.userPinned
+                            ? 'border-[#E5A93C]/60 bg-[#E5A93C]/18 text-[#E5A93C]'
+                            : 'border-[#2A2F3D] bg-[#171A21] text-[#8E96AA] hover:text-[#FCFBF7]'
+                        }`}
+                      >
+                        {selectedDetail.measure.userPinned ? (
+                          <Lock className="h-3 w-3" />
+                        ) : (
+                          <Unlock className="h-3 w-3" />
+                        )}
+                        <span>{selectedDetail.measure.userPinned ? 'Pinned' : 'Pin Bar'}</span>
+                      </button>
+                      {onPlayFromNote && (
+                        <button
+                          type="button"
+                          data-testid="play-from-note-btn"
+                          onClick={() => onPlayFromNote(selectedDetail)}
+                          title="Seek to this note's exact onset and start playback (Alt+Click note)"
+                          className="flex items-center gap-1 rounded border border-[#3DB8A8]/45 bg-[#3DB8A8]/14 px-2 py-0.5 text-[10px] font-semibold text-[#3DB8A8] hover:bg-[#3DB8A8]/24 cursor-pointer"
+                        >
+                          <Play className="h-2.5 w-2.5" />
+                          <span>Play from Here</span>
+                        </button>
                       )}
-                      <span>{selectedDetail.measure.userPinned ? 'Pinned' : 'Pin Bar'}</span>
-                    </button>
+                    </div>
                   </div>
 
                   {/* Direct Note Manipulation Actions (M3 Undoable Commands) */}
@@ -398,6 +431,93 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         <Trash2 className="h-3 w-3" />
                       </button>
                     </div>
+
+                    {/* 1-Click Dynamics at Selected Note Onset */}
+                    {(() => {
+                      const activeDyn = selectedDetail.measure.dynamics.find(
+                        (d) => Math.abs(d.onsetTick - selectedDetail.note.onsetTick) <= 10,
+                      )?.marking;
+                      const hasSlur = score.spanners.some(
+                        (sp) => sp.kind === 'slur' && sp.startNoteId === selectedDetail.note.noteId,
+                      );
+                      return (
+                        <div className="space-y-1.5 pt-1.5 border-t border-[#212530]">
+                          <div className="flex items-center justify-between text-[10px] text-[#7D8599]">
+                            <span className="uppercase tracking-wider">Dynamics</span>
+                            {activeDyn && (
+                              <span className="font-score-serif italic font-semibold text-[#E5A93C]">
+                                {activeDyn}
+                              </span>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-8 gap-1">
+                            {QUICK_DYNAMICS.map((dyn) => (
+                              <button
+                                key={dyn}
+                                type="button"
+                                data-testid={`note-dynamic-${dyn}-btn`}
+                                onClick={() => setSelectedNoteDynamic(dyn)}
+                                className={`rounded border py-0.5 font-score-serif italic text-[10px] font-semibold cursor-pointer ${
+                                  activeDyn === dyn
+                                    ? 'border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C]'
+                                    : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#3E465B]'
+                                }`}
+                              >
+                                {dyn}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              data-testid="note-dynamic-clear-btn"
+                              disabled={!activeDyn}
+                              onClick={() => setSelectedNoteDynamic(null)}
+                              title="Clear dynamic at this beat"
+                              className="rounded border border-[#E05263]/40 bg-[#E05263]/10 py-0.5 text-[9px] text-[#F4A1AC] hover:bg-[#E05263]/20 disabled:opacity-35 cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          </div>
+
+                          {/* 1-Click Articulations + Slur (S) */}
+                          <div className="text-[10px] uppercase tracking-wider text-[#7D8599] pt-0.5">
+                            Articulations &amp; Slur
+                          </div>
+                          <div className="grid grid-cols-5 gap-1">
+                            {QUICK_ARTICULATIONS.map((art) => {
+                              const active = selectedDetail.note.articulations.includes(art.id);
+                              return (
+                                <button
+                                  key={art.id}
+                                  type="button"
+                                  data-testid={`note-artic-${art.id}-btn`}
+                                  onClick={() => toggleSelectedNoteArticulation(art.id)}
+                                  className={`rounded border py-1 text-[9px] font-medium cursor-pointer ${
+                                    active
+                                      ? 'border-[#3DB8A8] bg-[#3DB8A8]/18 text-[#3DB8A8]'
+                                      : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#3E465B]'
+                                  }`}
+                                >
+                                  {art.label}
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              data-testid="note-slur-btn"
+                              onClick={toggleSelectedNoteSlur}
+                              title="Toggle slur to next note (S)"
+                              className={`rounded border py-1 text-[9px] font-semibold cursor-pointer ${
+                                hasSlur
+                                  ? 'border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C]'
+                                  : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#E5A93C]/60'
+                              }`}
+                            >
+                              Slur (S)
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Canonical xml:id & Score DOM Properties */}
@@ -796,6 +916,31 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     Clear
                   </button>
                 </div>
+              </div>
+
+              {/* Insert / Delete Measure Controls */}
+              <div className="grid grid-cols-2 gap-1.5 border-t border-[#212530] pt-2">
+                <button
+                  type="button"
+                  data-testid="measure-insert-after-btn"
+                  onClick={() => insertMeasureAfter(activeBarNumber)}
+                  title={`Insert empty measure after Bar ${activeBarNumber}`}
+                  className="flex items-center justify-center gap-1 rounded border border-[#2A2F3D] bg-[#171A21] py-1 text-[10px] font-medium text-[#D5D9E4] hover:border-[#3DB8A8] hover:text-[#3DB8A8] cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>+ Bar After {activeBarNumber}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="measure-delete-btn"
+                  disabled={totalMeasures <= 1}
+                  onClick={() => deleteMeasure(activeBarNumber)}
+                  title={`Delete Bar ${activeBarNumber}`}
+                  className="flex items-center justify-center gap-1 rounded border border-[#E05263]/40 bg-[#E05263]/10 py-1 text-[10px] font-medium text-[#F4A1AC] hover:bg-[#E05263]/20 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>Delete Bar {activeBarNumber}</span>
+                </button>
               </div>
             </div>
 
@@ -1460,7 +1605,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <p className="text-[11px] leading-relaxed text-[#8E96AA]">
                 {copilotSettings.enabled
                   ? `Connected provider: ${copilotSettings.provider} (${copilotSettings.model || 'default'}). All edits arrive as reviewable Undo/Redo diff patches.`
-                  : 'Use keyless Tailscale proartp16 Ollama for private LAN refinement, or paste a Gemini API key directly in Settings (held in memory only).'}
+                  : 'Use Offline Command Mode below at 0 ms, connect a Local LLM Server (Ollama / LM Studio / llama.cpp) or your own Tailscale GPU node, or paste a Gemini API key in Settings.'}
               </p>
               <button
                 type="button"

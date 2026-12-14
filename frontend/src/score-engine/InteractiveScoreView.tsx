@@ -66,12 +66,14 @@ export interface InteractiveScoreViewProps {
   activeScoreNoteIds?: Set<string>;
   timeMap?: TimeMap;
   isPlaying?: boolean;
+  followPlayhead?: boolean;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
   onSelectNote: (noteId: string | null) => void;
   onHoverNote: (noteId: string | null) => void;
   onSeekMs?: (audioMs: number) => void;
+  onPlayFromMs?: (audioMs: number) => void;
   onCommitNotePitch?: (noteId: string, newMidi: number) => void;
   onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
   onUpdateMetadata?: (patch: Partial<ScoreMetadata>) => void;
@@ -94,12 +96,14 @@ interface SingleScorePageProps {
   activeScoreNoteIds?: Set<string>;
   timeMap?: TimeMap;
   isPlaying: boolean;
+  followPlayhead: boolean;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
   onSelectNote: (noteId: string | null) => void;
   onHoverNote: (noteId: string | null) => void;
   onSeekMs?: (audioMs: number) => void;
+  onPlayFromMs?: (audioMs: number) => void;
   onCommitNotePitch?: (noteId: string, newMidi: number) => void;
   onAuditionPitch?: (midi: number, hand: 'RH' | 'LH') => void;
   onUpdateMetadata?: (patch: Partial<ScoreMetadata>) => void;
@@ -138,12 +142,14 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     activeScoreNoteIds,
     timeMap,
     isPlaying,
+    followPlayhead,
     noteLookup,
     perfNoteLookup,
     linkedPartnerNoteIds,
     onSelectNote,
     onHoverNote,
     onSeekMs,
+    onPlayFromMs,
     onCommitNotePitch,
     onAuditionPitch,
     onUpdateMetadata,
@@ -383,7 +389,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         const id = resolveNoteIdFromTarget(e.target);
         if (id) {
           onSelectNote(id);
-          if (onSeekMs && timeMap) {
+          if ((onSeekMs || onPlayFromMs) && timeMap) {
             const note = noteLookup.get(id);
             const hb = hitBoxMap.get(id);
             if (note && hb) {
@@ -394,7 +400,11 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                 perfNoteLookup,
                 timeMap,
               );
-              onSeekMs(onsetMs);
+              if (e.altKey && onPlayFromMs) {
+                onPlayFromMs(onsetMs);
+              } else {
+                onSeekMs?.(onsetMs);
+              }
             }
           }
         } else if (!(e.target instanceof Element && e.target.closest('[data-inline-meta]'))) {
@@ -405,6 +415,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         dragState,
         onSelectNote,
         onSeekMs,
+        onPlayFromMs,
         timeMap,
         measureTimeSpans,
         noteLookup,
@@ -483,14 +494,53 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
           anchors,
           playheadPos?.beat,
         );
-        return { x, y1: mBox.y - 8, y2: mBox.y + mBox.h + 8 };
+        return {
+          x,
+          y1: mBox.y - 8,
+          y2: mBox.y + mBox.h + 8,
+          measureId: mBox.measureId,
+          systemBand: Math.round(mBox.y / 60),
+        };
       }
       if (!playheadPos) return null;
       const mBox = measureBoxes.find((m) => m.measureNumber === playheadPos.measureNumber);
       if (!mBox) return null;
       const x = interpolateMeasurePlayheadX(0, mBox, [], playheadPos.beat);
-      return { x, y1: mBox.y - 8, y2: mBox.y + mBox.h + 8 };
+      return {
+        x,
+        y1: mBox.y - 8,
+        y2: mBox.y + mBox.h + 8,
+        measureId: mBox.measureId,
+        systemBand: Math.round(mBox.y / 60),
+      };
     }, [playheadPos, currentTimeMs, measureBoxes, measureTimeSpans, anchorsByMeasure]);
+
+    // Throttled Auto-Scroll Follow Playhead: smoothly centers the active system/measure while playing
+    const lastScrolledKeyRef = useRef<string>('');
+    const lastScrollAtRef = useRef<number>(0);
+    useEffect(() => {
+      if (!isPlaying || !followPlayhead || !playheadCoords) return;
+      const scrollKey = `${pageNumber}:${playheadCoords.systemBand}`;
+      const now = performance.now();
+      if (scrollKey === lastScrolledKeyRef.current && now - lastScrollAtRef.current < 1500) {
+        return;
+      }
+      const host = svgHostRef.current;
+      const measEl = host?.querySelector<Element>(`g.measure[id="${CSS.escape(playheadCoords.measureId)}"]`);
+      const targetEl = measEl ?? pageBoxRef.current;
+      if (!targetEl || typeof targetEl.scrollIntoView !== 'function') return;
+
+      const rect = targetEl.getBoundingClientRect();
+      const viewportH = window.innerHeight || 900;
+      const comfortablyVisible = rect.top >= 120 && rect.bottom <= viewportH - 140;
+      if (!comfortablyVisible || scrollKey !== lastScrolledKeyRef.current) {
+        lastScrolledKeyRef.current = scrollKey;
+        lastScrollAtRef.current = now;
+        if (!comfortablyVisible) {
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    }, [isPlaying, followPlayhead, playheadCoords, pageNumber]);
 
     const activePlayingBoxes = useMemo(() => {
       if (!isPlaying || !activeScoreNoteIds || activeScoreNoteIds.size === 0) return [];
@@ -842,12 +892,14 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
   activeScoreNoteIds,
   timeMap,
   isPlaying = false,
+  followPlayhead = true,
   noteLookup,
   perfNoteLookup,
   linkedPartnerNoteIds,
   onSelectNote,
   onHoverNote,
   onSeekMs,
+  onPlayFromMs,
   onCommitNotePitch,
   onAuditionPitch,
   onUpdateMetadata,
@@ -911,12 +963,14 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
               activeScoreNoteIds={activeScoreNoteIds}
               timeMap={timeMap}
               isPlaying={isPlaying}
+              followPlayhead={followPlayhead}
               noteLookup={noteLookup}
               perfNoteLookup={perfNoteLookup}
               linkedPartnerNoteIds={linkedPartnerNoteIds}
               onSelectNote={onSelectNote}
               onHoverNote={onHoverNote}
               onSeekMs={onSeekMs}
+              onPlayFromMs={onPlayFromMs}
               onCommitNotePitch={onCommitNotePitch}
               onAuditionPitch={onAuditionPitch}
               onUpdateMetadata={onUpdateMetadata}

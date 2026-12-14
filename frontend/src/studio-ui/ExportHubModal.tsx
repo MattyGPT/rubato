@@ -10,7 +10,12 @@ import {
   X,
 } from 'lucide-react';
 import type { ProjectBundle } from '@rubato/schema';
-import { apiBlob, apiFetch } from '@/data/apiClient';
+import {
+  apiBlob,
+  apiFetch,
+  saveBlobViaBridgeOrBrowser,
+  type RubatoFileFilter,
+} from '@/data/apiClient';
 import { compileScoreToMei } from '@/score-engine/meiCompiler';
 import { useStudioStore } from '@/store/useStudioStore';
 
@@ -21,15 +26,12 @@ export interface ExportHubModalProps {
   onExportPdf: () => void;
 }
 
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+async function downloadBlob(
+  blob: Blob,
+  filename: string,
+  filters?: RubatoFileFilter[],
+): Promise<{ saved: boolean; canceled?: boolean; filePath?: string }> {
+  return saveBlobViaBridgeOrBrowser(blob, filename, filters);
 }
 
 export const ExportHubModal: React.FC<ExportHubModalProps> = ({
@@ -67,17 +69,25 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
     label: string,
   ) => {
     setBusyFormat(key);
+    const ext = filename.split('.').pop()?.toLowerCase();
+    const filters: RubatoFileFilter[] | undefined = ext
+      ? [{ name: label, extensions: [ext] }]
+      : undefined;
     try {
       if (backendConnected) {
         const blob = await apiBlob(url);
-        downloadBlob(blob, filename);
-        pushToast('success', `Exported ${label}`, filename);
+        const res = await downloadBlob(blob, filename, filters);
+        if (!res.canceled) {
+          pushToast('success', `Exported ${label}`, res.filePath || filename);
+        }
         setBusyFormat(null);
         return;
       }
       const fallbackBlob = fallbackBuilder();
-      downloadBlob(fallbackBlob, filename);
-      pushToast('success', `Exported ${label}`, `${filename} (local bundle)`);
+      const res = await downloadBlob(fallbackBlob, filename, filters);
+      if (!res.canceled) {
+        pushToast('success', `Exported ${label}`, res.filePath || `${filename} (local bundle)`);
+      }
     } catch (err) {
       pushToast('error', `Failed to export ${label}`, String(err));
     } finally {
@@ -276,13 +286,16 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
                   <button
                     type="button"
                     data-testid="export-mei-btn"
-                    onClick={() => {
+                    onClick={async () => {
                       const mei = compileScoreToMei(activeProject.score).meiXml;
-                      downloadBlob(
+                      const res = await downloadBlob(
                         new Blob([mei], { type: 'application/mei+xml' }),
                         `${slug}.mei`,
+                        [{ name: 'MEI 5.1 Score', extensions: ['mei'] }],
                       );
-                      pushToast('success', 'Exported MEI 5.1', `${slug}.mei`);
+                      if (!res.canceled) {
+                        pushToast('success', 'Exported MEI 5.1', res.filePath || `${slug}.mei`);
+                      }
                     }}
                     className="rounded border border-[#2A2F3D] bg-[#212530] px-2.5 py-1.5 text-[11px] font-medium text-[#FCFBF7] hover:border-[#3DB8A8]/60 cursor-pointer"
                   >

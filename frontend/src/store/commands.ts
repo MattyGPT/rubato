@@ -1,4 +1,5 @@
 import type {
+  ArticulationType,
   BeatAnchor,
   DynamicMarking,
   KeySignature,
@@ -41,6 +42,11 @@ export type StudioCommandType =
   | 'set_measure_key_signature'
   | 'set_measure_time_signature'
   | 'set_measure_pedal'
+  | 'set_note_dynamic'
+  | 'toggle_note_articulation'
+  | 'toggle_note_slur'
+  | 'insert_measure'
+  | 'delete_measure'
   | 'set_tempo'
   | 'apply_copilot_patch';
 
@@ -835,6 +841,396 @@ export function createSetMeasurePedalCommand(
     invert(b) {
       b.score = structuredClone(beforeScore);
       b.musicality = structuredClone(beforeMusicality);
+    },
+  };
+}
+
+export function createSetNoteDynamicCommand(
+  bundle: ProjectBundle,
+  noteId: string,
+  marking: DynamicMarking | null,
+): StudioCommand | null {
+  const found = findNoteInBundle(bundle, noteId);
+  if (!found) return null;
+  const measureNumber = bundle.score.measures[found.measureIdx].measureNumber;
+  const onsetTick = found.note.onsetTick;
+  const staff = found.note.staff;
+  const beforeScore = structuredClone(bundle.score);
+
+  return {
+    id: makeId('cmd'),
+    type: 'set_note_dynamic',
+    description: marking
+      ? `Set dynamic "${marking}" at bar ${measureNumber}`
+      : `Clear dynamic at bar ${measureNumber}`,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      const m = b.score.measures.find((mm) => mm.measureNumber === measureNumber);
+      if (!m) return;
+      if (marking === null) {
+        m.dynamics = m.dynamics.filter((d) => Math.abs(d.onsetTick - onsetTick) > 10);
+        return;
+      }
+      const existingIdx = m.dynamics.findIndex((d) => Math.abs(d.onsetTick - onsetTick) <= 10);
+      if (existingIdx >= 0) {
+        m.dynamics[existingIdx] = {
+          ...m.dynamics[existingIdx],
+          marking,
+          placement: 'between',
+        };
+      } else {
+        m.dynamics.push({
+          id: makeId('dyn'),
+          marking,
+          onsetTick,
+          staff,
+          placement: 'between',
+        });
+        m.dynamics.sort((a, c) => a.onsetTick - c.onsetTick);
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+    },
+  };
+}
+
+export function createToggleNoteArticulationCommand(
+  bundle: ProjectBundle,
+  noteId: string,
+  articulation: ArticulationType,
+): StudioCommand | null {
+  const found = findNoteInBundle(bundle, noteId);
+  if (!found) return null;
+  const hadArt = found.note.articulations.includes(articulation);
+  const beforeScore = structuredClone(bundle.score);
+
+  return {
+    id: makeId('cmd'),
+    type: 'toggle_note_articulation',
+    description: `${hadArt ? 'Remove' : 'Add'} ${articulation} on ${noteId}`,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      const f = findNoteInBundle(b, noteId);
+      if (!f) return;
+      const idx = f.note.articulations.indexOf(articulation);
+      if (idx >= 0) {
+        f.note.articulations.splice(idx, 1);
+      } else {
+        f.note.articulations.push(articulation);
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+    },
+  };
+}
+
+export function createToggleNoteSlurCommand(
+  bundle: ProjectBundle,
+  noteId: string,
+): StudioCommand | null {
+  const found = findNoteInBundle(bundle, noteId);
+  if (!found) return null;
+
+  const existingIdx = bundle.score.spanners.findIndex(
+    (sp) => sp.kind === 'slur' && sp.startNoteId === noteId,
+  );
+  const beforeScore = structuredClone(bundle.score);
+
+  if (existingIdx >= 0) {
+    return {
+      id: makeId('cmd'),
+      type: 'toggle_note_slur',
+      description: `Remove slur starting at ${noteId}`,
+      timestampIso: new Date().toISOString(),
+      apply(b) {
+        b.score.spanners = b.score.spanners.filter(
+          (sp) => !(sp.kind === 'slur' && sp.startNoteId === noteId),
+        );
+      },
+      invert(b) {
+        b.score = structuredClone(beforeScore);
+      },
+    };
+  }
+
+  // Locate next note in the same staff+voice (fallback: same staff) across this and following measures
+  const startMeasureObj = bundle.score.measures[found.measureIdx];
+  const startStaff = found.note.staff;
+  const startVoice = found.note.voice;
+  const startTick = found.note.onsetTick;
+
+  let nextTarget: { measureNumber: number; note: ScoreNote } | null = null;
+  for (const strictVoice of [true, false]) {
+    if (nextTarget) break;
+    for (let mIdx = found.measureIdx; mIdx < bundle.score.measures.length; mIdx++) {
+      const m = bundle.score.measures[mIdx];
+      const candidates = m.notes
+        .filter((n) => {
+          if (n.noteId === noteId) return false;
+          if (n.staff !== startStaff) return false;
+          if (strictVoice && n.voice !== startVoice) return false;
+          if (mIdx === found.measureIdx && n.onsetTick <= startTick) return false;
+          return true;
+        })
+        .sort((a, b) => a.onsetTick - b.onsetTick);
+      if (candidates.length > 0) {
+        nextTarget = { measureNumber: m.measureNumber, note: candidates[0] };
+        break;
+      }
+    }
+  }
+
+  if (!nextTarget) return null;
+
+  const endMeasureNum = nextTarget.measureNumber;
+  const endNoteId = nextTarget.note.noteId;
+  const endTick = nextTarget.note.onsetTick;
+  const startMeasureNum = startMeasureObj.measureNumber;
+
+  return {
+    id: makeId('cmd'),
+    type: 'toggle_note_slur',
+    description: `Add slur from ${noteId} to ${endNoteId}`,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      b.score.spanners.push({
+        spannerId: makeId('sp_slur'),
+        kind: 'slur',
+        staff: startStaff,
+        voice: startVoice,
+        startMeasure: startMeasureNum,
+        startTick,
+        endMeasure: endMeasureNum,
+        endTick,
+        startNoteId: noteId,
+        endNoteId,
+        curvedir: 'auto',
+      });
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+    },
+  };
+}
+
+function formatMeasureId(measureNumber: number): string {
+  return `m_${String(measureNumber).padStart(3, '0')}`;
+}
+
+export function createInsertMeasureAfterCommand(
+  bundle: ProjectBundle,
+  afterMeasureNumber: number,
+): StudioCommand | null {
+  const idx = bundle.score.measures.findIndex((m) => m.measureNumber === afterMeasureNumber);
+  if (idx < 0) return null;
+
+  const beforeScore = structuredClone(bundle.score);
+  const beforeMusicality = structuredClone(bundle.musicality);
+  const beforePinnedOverrides = structuredClone(bundle.pinnedOverrides);
+
+  return {
+    id: makeId('cmd'),
+    type: 'insert_measure',
+    description: `Insert bar after Bar ${afterMeasureNumber}`,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      const insertAfterIdx = b.score.measures.findIndex(
+        (m) => m.measureNumber === afterMeasureNumber,
+      );
+      if (insertAfterIdx < 0) return;
+
+      const activeTs = getActiveTimeSignatureAtMeasure(b.score.measures, afterMeasureNumber);
+      const durTicks = computeMeasureDurationTicks(activeTs, b.score.ppq);
+      const prevBar = b.score.measures[insertAfterIdx];
+      const wasLast = insertAfterIdx === b.score.measures.length - 1;
+      const newBarline = wasLast && prevBar.barlineRight === 'final' ? 'final' : 'single';
+      if (wasLast && prevBar.barlineRight === 'final') {
+        prevBar.barlineRight = 'single';
+      }
+
+      const newBarNum = afterMeasureNumber + 1;
+      const newMeasure = {
+        measureId: formatMeasureId(newBarNum),
+        measureNumber: newBarNum,
+        durationTicks: durTicks,
+        timeSignature: null,
+        keySignature: null,
+        clefChanges: [],
+        notes: [],
+        rests: [
+          {
+            restId: makeId('r_rh'),
+            onsetTick: 0,
+            durationTicks: durTicks,
+            notatedDuration: 'measure' as const,
+            dots: 0 as const,
+            tupletId: null,
+            staff: 1 as const,
+            voice: 1 as const,
+          },
+          {
+            restId: makeId('r_lh'),
+            onsetTick: 0,
+            durationTicks: durTicks,
+            notatedDuration: 'measure' as const,
+            dots: 0 as const,
+            tupletId: null,
+            staff: 2 as const,
+            voice: 1 as const,
+          },
+        ],
+        tuplets: [],
+        dynamics: [],
+        chordSymbols: [],
+        directions: [],
+        barlineRight: newBarline as 'single' | 'final',
+        systemBreakBefore: false,
+        pageBreakBefore: false,
+        userPinned: false,
+      };
+
+      b.score.measures.splice(insertAfterIdx + 1, 0, newMeasure);
+
+      // Renumber all measures & measureIds cleanly
+      for (let i = 0; i < b.score.measures.length; i++) {
+        const num = i + 1;
+        b.score.measures[i].measureNumber = num;
+        b.score.measures[i].measureId = formatMeasureId(num);
+      }
+
+      // Shift spanner start/end measure references strictly after the insertion point
+      for (const sp of b.score.spanners) {
+        if (sp.startMeasure > afterMeasureNumber) sp.startMeasure += 1;
+        if (sp.endMeasure > afterMeasureNumber) sp.endMeasure += 1;
+      }
+
+      // Shift pinned measure numbers & musicality measure-indexed arrays
+      b.pinnedOverrides.pinnedMeasureNumbers = b.pinnedOverrides.pinnedMeasureNumbers.map((n) =>
+        n > afterMeasureNumber ? n + 1 : n,
+      );
+      if (b.musicality) {
+        for (const ks of b.musicality.keySignatures) {
+          if (ks.measureNumber > afterMeasureNumber) ks.measureNumber += 1;
+        }
+        for (const ts of b.musicality.timeSignatures) {
+          if (ts.measureNumber > afterMeasureNumber) ts.measureNumber += 1;
+        }
+        for (const tt of b.musicality.tempoTexts) {
+          if (tt.measureNumber > afterMeasureNumber) tt.measureNumber += 1;
+        }
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+      b.musicality = structuredClone(beforeMusicality);
+      b.pinnedOverrides = structuredClone(beforePinnedOverrides);
+    },
+  };
+}
+
+export function createDeleteMeasureCommand(
+  bundle: ProjectBundle,
+  measureNumber: number,
+): StudioCommand | null {
+  if (bundle.score.measures.length <= 1) return null;
+  const idx = bundle.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+  if (idx < 0) return null;
+
+  const beforeScore = structuredClone(bundle.score);
+  const beforeMusicality = structuredClone(bundle.musicality);
+  const beforePinnedOverrides = structuredClone(bundle.pinnedOverrides);
+
+  return {
+    id: makeId('cmd'),
+    type: 'delete_measure',
+    description: `Delete Bar ${measureNumber}`,
+    timestampIso: new Date().toISOString(),
+    apply(b) {
+      if (b.score.measures.length <= 1) return;
+      const delIdx = b.score.measures.findIndex((m) => m.measureNumber === measureNumber);
+      if (delIdx < 0) return;
+
+      const removed = b.score.measures[delIdx];
+      const removedNoteIds = new Set(removed.notes.map((n) => n.noteId));
+      const wasLast = delIdx === b.score.measures.length - 1;
+
+      // Preserve initial key/time signature on new Bar 1 if deleting Bar 1
+      if (delIdx === 0 && b.score.measures.length > 1) {
+        const nextFirst = b.score.measures[1];
+        if (!nextFirst.keySignature && removed.keySignature) {
+          nextFirst.keySignature = { ...removed.keySignature };
+        }
+        if (!nextFirst.timeSignature && removed.timeSignature) {
+          nextFirst.timeSignature = { ...removed.timeSignature };
+        }
+      }
+
+      b.score.measures.splice(delIdx, 1);
+
+      if (wasLast && removed.barlineRight === 'final' && b.score.measures.length > 0) {
+        b.score.measures[b.score.measures.length - 1].barlineRight = 'final';
+      }
+
+      // Renumber remaining measures cleanly
+      const newCount = b.score.measures.length;
+      for (let i = 0; i < newCount; i++) {
+        const num = i + 1;
+        b.score.measures[i].measureNumber = num;
+        b.score.measures[i].measureId = formatMeasureId(num);
+      }
+
+      // Drop spanners strictly inside the deleted bar or anchored to deleted notes; shift others
+      b.score.spanners = b.score.spanners
+        .filter((sp) => {
+          if (sp.startMeasure === measureNumber && sp.endMeasure === measureNumber) return false;
+          if (sp.startNoteId && removedNoteIds.has(sp.startNoteId)) return false;
+          if (sp.endNoteId && removedNoteIds.has(sp.endNoteId)) return false;
+          return true;
+        })
+        .map((sp) => {
+          const nextStart =
+            sp.startMeasure > measureNumber
+              ? sp.startMeasure - 1
+              : Math.min(sp.startMeasure, newCount);
+          const nextEnd =
+            sp.endMeasure >= measureNumber
+              ? Math.max(nextStart, sp.endMeasure - 1)
+              : sp.endMeasure;
+          return {
+            ...sp,
+            startMeasure: Math.max(1, Math.min(newCount, nextStart)),
+            endMeasure: Math.max(1, Math.min(newCount, nextEnd)),
+          };
+        });
+
+      // Shift pinned measure numbers & musicality measure-indexed arrays
+      b.pinnedOverrides.pinnedMeasureNumbers = b.pinnedOverrides.pinnedMeasureNumbers
+        .filter((n) => n !== measureNumber)
+        .map((n) => (n > measureNumber ? n - 1 : n));
+      if (b.musicality) {
+        b.musicality.keySignatures = b.musicality.keySignatures
+          .filter((ks) => ks.measureNumber !== measureNumber)
+          .map((ks) =>
+            ks.measureNumber > measureNumber ? { ...ks, measureNumber: ks.measureNumber - 1 } : ks,
+          );
+        b.musicality.timeSignatures = b.musicality.timeSignatures
+          .filter((ts) => ts.measureNumber !== measureNumber)
+          .map((ts) =>
+            ts.measureNumber > measureNumber ? { ...ts, measureNumber: ts.measureNumber - 1 } : ts,
+          );
+        b.musicality.tempoTexts = b.musicality.tempoTexts
+          .filter((tt) => tt.measureNumber !== measureNumber)
+          .map((tt) =>
+            tt.measureNumber > measureNumber ? { ...tt, measureNumber: tt.measureNumber - 1 } : tt,
+          );
+      }
+    },
+    invert(b) {
+      b.score = structuredClone(beforeScore);
+      b.musicality = structuredClone(beforeMusicality);
+      b.pinnedOverrides = structuredClone(beforePinnedOverrides);
     },
   };
 }

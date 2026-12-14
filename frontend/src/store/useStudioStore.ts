@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
 import type {
+  ArticulationType,
   CopilotSettings,
   CopilotSuggestion,
+  DynamicMarking,
   KeySignature,
   MusicalityParams,
   NotatedDuration,
@@ -38,16 +40,21 @@ import {
   createChangeNotePitchCommand,
   createClearMeasureTempoCommand,
   createCopilotPatchCommand,
+  createDeleteMeasureCommand,
   createDeleteNoteCommand,
   createEditBeatAnchorCommand,
   createFlipEnharmonicCommand,
+  createInsertMeasureAfterCommand,
   createInsertNoteCommand,
   createMoveNoteStaffCommand,
   createSetMeasureKeySignatureCommand,
   createSetMeasurePedalCommand,
   createSetMeasureTimeSignatureCommand,
+  createSetNoteDynamicCommand,
   createSetTempoCommand,
   createToggleMeasureBreakCommand,
+  createToggleNoteArticulationCommand,
+  createToggleNoteSlurCommand,
   createTogglePinMeasureCommand,
   createToggleTieCommand,
   createUpdateMetadataCommand,
@@ -110,6 +117,7 @@ interface StudioState {
   lhSolo: boolean;
   lhMute: boolean;
   a4SyncEnabled: boolean;
+  followPlayhead: boolean;
 
   // M3 Note input & Undo/Redo Command Stack
   noteInputMode: boolean;
@@ -118,9 +126,13 @@ interface StudioState {
   undoStack: StudioCommand[];
   redoStack: StudioCommand[];
 
-  // M4/M5 Modals, Library Search & Optional Copilot / Provider Settings
+  // M4/M5/M8 Modals, Library Search & Optional Copilot / Provider Settings
   exportHubOpen: boolean;
   settingsModalOpen: boolean;
+  snapshotsModalOpen: boolean;
+  shortcutsModalOpen: boolean;
+  setupWizardOpen: boolean;
+  hasUnsavedChanges: boolean;
   librarySearch: string;
   libraryTagFilter: string | null;
   isRequantizing: boolean;
@@ -143,6 +155,9 @@ interface StudioState {
   toggleConfidenceOverlay: () => void;
   setExportHubOpen: (open: boolean) => void;
   setSettingsModalOpen: (open: boolean) => void;
+  setSnapshotsModalOpen: (open: boolean) => void;
+  setShortcutsModalOpen: (open: boolean) => void;
+  setSetupWizardOpen: (open: boolean) => void;
   setLibrarySearch: (q: string) => void;
   setLibraryTagFilter: (tag: string | null) => void;
   pushToast: (kind: ToastNotice['kind'], message: string, detail?: string) => void;
@@ -165,6 +180,7 @@ interface StudioState {
   toggleLhSolo: () => void;
   toggleLhMute: () => void;
   toggleA4Sync: () => void;
+  toggleFollowPlayhead: () => void;
 
   // Note input & Command-pattern editing
   toggleNoteInputMode: () => void;
@@ -179,6 +195,11 @@ interface StudioState {
   moveSelectedNoteStaff: (targetStaff: StaffNumber) => void;
   flipSelectedNoteEnharmonic: () => void;
   toggleSelectedNoteTie: () => void;
+  setSelectedNoteDynamic: (marking: DynamicMarking | null) => void;
+  toggleSelectedNoteArticulation: (articulation: ArticulationType) => void;
+  toggleSelectedNoteSlur: () => void;
+  insertMeasureAfter: (measureNumber: number) => void;
+  deleteMeasure: (measureNumber: number) => void;
   changeSelectedNoteDuration: (dur: NotatedDuration, dots?: 0 | 1 | 2) => void;
   deleteSelectedNote: () => void;
   insertNoteAtCursor: (step: SpelledPitch['step']) => void;
@@ -246,18 +267,18 @@ const initialDurationMs = initialBundle.audioMeta.takes[0]?.durationMs ?? 120_00
 const DEFAULT_COPILOT_SETTINGS: CopilotSettings = {
   enabled: false,
   provider: 'disabled',
-  endpointUrl: 'http://proartp16:11434',
+  endpointUrl: 'http://127.0.0.1:11434',
   model: 'qwen2.5:14b',
   apiKeyEnvVar: 'GEMINI_API_KEY',
   allowAudioExcerpts: false,
   timeoutSeconds: 30,
-  isRemoteTailscaleOrLan: true,
+  isRemoteTailscaleOrLan: false,
 };
 
 const DEFAULT_TRANSCRIPTION_SETTINGS: TranscriptionProviderSettings = {
   activeProvider: 'local_transkun_v2',
   fallbackProvider: 'local_basic_pitch',
-  remoteEndpointUrl: 'http://proartp16:8421',
+  remoteEndpointUrl: '',
   remoteAuthTokenEnvVar: 'RUBATO_REMOTE_AMT_TOKEN',
   executionDevice: 'auto',
 };
@@ -287,6 +308,15 @@ function writeRememberedProjectId(projectId: string): void {
 
 let toastCounter = 0;
 let activeCopilotAbortController: AbortController | null = null;
+let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const AUTO_SAVE_DEBOUNCE_MS = 1500;
+
+function cancelPendingAutoSave(): void {
+  if (autoSaveTimer !== null) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+}
 
 function isAbortError(err: unknown): boolean {
   return (
@@ -329,6 +359,7 @@ export const useStudioStore = create<StudioState>()(
     lhSolo: false,
     lhMute: false,
     a4SyncEnabled: true,
+    followPlayhead: true,
 
     noteInputMode: false,
     activeDuration: 'quarter',
@@ -338,6 +369,10 @@ export const useStudioStore = create<StudioState>()(
 
     exportHubOpen: false,
     settingsModalOpen: false,
+    snapshotsModalOpen: false,
+    shortcutsModalOpen: false,
+    setupWizardOpen: false,
+    hasUnsavedChanges: false,
     librarySearch: '',
     libraryTagFilter: null,
     isRequantizing: false,
@@ -399,6 +434,21 @@ export const useStudioStore = create<StudioState>()(
     setSettingsModalOpen: (open) =>
       set((s) => {
         s.settingsModalOpen = open;
+      }),
+
+    setSnapshotsModalOpen: (open) =>
+      set((s) => {
+        s.snapshotsModalOpen = open;
+      }),
+
+    setShortcutsModalOpen: (open) =>
+      set((s) => {
+        s.shortcutsModalOpen = open;
+      }),
+
+    setSetupWizardOpen: (open) =>
+      set((s) => {
+        s.setupWizardOpen = open;
       }),
 
     setLibrarySearch: (q) =>
@@ -503,6 +553,11 @@ export const useStudioStore = create<StudioState>()(
         s.a4SyncEnabled = !s.a4SyncEnabled;
       }),
 
+    toggleFollowPlayhead: () =>
+      set((s) => {
+        s.followPlayhead = !s.followPlayhead;
+      }),
+
     toggleNoteInputMode: () =>
       set((s) => {
         s.noteInputMode = !s.noteInputMode;
@@ -525,6 +580,7 @@ export const useStudioStore = create<StudioState>()(
         s.undoStack.push(cmd);
         if (s.undoStack.length > 200) s.undoStack.shift();
         s.redoStack = [];
+        s.hasUnsavedChanges = true;
         s.projectCache[s.activeProject.manifest.projectId] = s.activeProject;
         const proj = s.projects.find(
           (p) => p.projectId === s.activeProject.manifest.projectId,
@@ -536,44 +592,88 @@ export const useStudioStore = create<StudioState>()(
         }
       });
       if (get().backendConnected) {
-        void get().saveActiveProjectToBackend();
+        cancelPendingAutoSave();
+        autoSaveTimer = setTimeout(() => {
+          autoSaveTimer = null;
+          if (get().backendConnected) {
+            void get().saveActiveProjectToBackend();
+          }
+        }, AUTO_SAVE_DEBOUNCE_MS);
       }
       return true;
     },
 
     undo: () => {
+      let didUndo = false;
       set((s) => {
         const cmd = s.undoStack.pop();
         if (!cmd) return;
+        didUndo = true;
         cmd.invert(s.activeProject);
         s.redoStack.push(cmd);
+        s.hasUnsavedChanges = true;
+        if (
+          !s.selectedNoteId ||
+          !findNoteInBundle(s.activeProject, s.selectedNoteId)
+        ) {
+          s.selectedNoteId =
+            s.activeProject.score.measures.find((m) => m.notes.length > 0)?.notes[0]?.noteId ??
+            null;
+        }
         s.projectCache[s.activeProject.manifest.projectId] = s.activeProject;
+        const proj = s.projects.find(
+          (p) => p.projectId === s.activeProject.manifest.projectId,
+        );
+        if (proj) {
+          proj.measureCount = s.activeProject.score.measures.length;
+        }
         s.toast = {
           id: ++toastCounter,
           kind: 'info',
           message: `Undid: ${cmd.description}`,
         };
       });
-      if (get().backendConnected) {
-        void get().saveActiveProjectToBackend();
+      if (didUndo && get().backendConnected) {
+        cancelPendingAutoSave();
+        autoSaveTimer = setTimeout(() => {
+          autoSaveTimer = null;
+          if (get().backendConnected) {
+            void get().saveActiveProjectToBackend();
+          }
+        }, AUTO_SAVE_DEBOUNCE_MS);
       }
     },
 
     redo: () => {
+      let didRedo = false;
       set((s) => {
         const cmd = s.redoStack.pop();
         if (!cmd) return;
+        didRedo = true;
         cmd.apply(s.activeProject);
         s.undoStack.push(cmd);
+        s.hasUnsavedChanges = true;
         s.projectCache[s.activeProject.manifest.projectId] = s.activeProject;
+        const proj = s.projects.find(
+          (p) => p.projectId === s.activeProject.manifest.projectId,
+        );
+        if (proj) {
+          proj.measureCount = s.activeProject.score.measures.length;
+        }
         s.toast = {
           id: ++toastCounter,
           kind: 'info',
           message: `Redid: ${cmd.description}`,
         };
       });
-      if (get().backendConnected) {
-        void get().saveActiveProjectToBackend();
+      if (didRedo && get().backendConnected) {
+        cancelPendingAutoSave();
+        autoSaveTimer = setTimeout(() => {
+          autoSaveTimer = null;
+          if (get().backendConnected) {
+            void get().saveActiveProjectToBackend();
+          }
+        }, AUTO_SAVE_DEBOUNCE_MS);
       }
     },
 
@@ -639,6 +739,69 @@ export const useStudioStore = create<StudioState>()(
       const cmd = createToggleTieCommand(state.activeProject, state.selectedNoteId);
       if (state.executeCommand(cmd)) {
         state.pushToast('info', cmd!.description);
+      }
+    },
+
+    setSelectedNoteDynamic: (marking) => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const cmd = createSetNoteDynamicCommand(state.activeProject, state.selectedNoteId, marking);
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      }
+    },
+
+    toggleSelectedNoteArticulation: (articulation) => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const cmd = createToggleNoteArticulationCommand(
+        state.activeProject,
+        state.selectedNoteId,
+        articulation,
+      );
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      }
+    },
+
+    toggleSelectedNoteSlur: () => {
+      const state = get();
+      if (!state.selectedNoteId) return;
+      const cmd = createToggleNoteSlurCommand(state.activeProject, state.selectedNoteId);
+      if (state.executeCommand(cmd)) {
+        state.pushToast('info', cmd!.description);
+      } else {
+        state.pushToast('info', 'No following note on this staff to slur to');
+      }
+    },
+
+    insertMeasureAfter: (measureNumber) => {
+      const state = get();
+      const cmd = createInsertMeasureAfterCommand(state.activeProject, measureNumber);
+      if (state.executeCommand(cmd)) {
+        state.pushToast('success', cmd!.description, 'Cmd/Ctrl+Z to undo');
+      }
+    },
+
+    deleteMeasure: (measureNumber) => {
+      const state = get();
+      if (state.activeProject.score.measures.length <= 1) {
+        state.pushToast('info', 'Cannot delete the only remaining measure');
+        return;
+      }
+      const cmd = createDeleteMeasureCommand(state.activeProject, measureNumber);
+      if (state.executeCommand(cmd)) {
+        set((s) => {
+          if (
+            s.selectedNoteId &&
+            !findNoteInBundle(s.activeProject, s.selectedNoteId)
+          ) {
+            s.selectedNoteId =
+              s.activeProject.score.measures.find((m) => m.notes.length > 0)?.notes[0]?.noteId ??
+              null;
+          }
+        });
+        state.pushToast('success', cmd!.description, 'Cmd/Ctrl+Z to undo');
       }
     },
 
@@ -1628,6 +1791,7 @@ export const useStudioStore = create<StudioState>()(
     },
 
     saveActiveProjectToBackend: async () => {
+      cancelPendingAutoSave();
       const state = get();
       if (!state.backendConnected) return false;
       const proj = state.activeProject;
@@ -1645,6 +1809,7 @@ export const useStudioStore = create<StudioState>()(
         });
         set((s) => {
           s.isSaving = false;
+          s.hasUnsavedChanges = false;
           s.lastSavedIso = updated.manifest.updatedAtIso;
           s.activeProject.manifest = updated.manifest;
           s.projectCache[updated.manifest.projectId] = s.activeProject;

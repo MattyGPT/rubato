@@ -1,15 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { getBundledNocturneBundle } from '@/data/nocturneFixture';
+import { compileScoreToMei } from '@/score-engine/meiCompiler';
 import { solveFitToPages } from '@/score-engine/fitToPages';
 import {
   createChangeDurationCommand,
   createChangeNotePitchCommand,
+  createDeleteMeasureCommand,
   createDeleteNoteCommand,
   createEditBeatAnchorCommand,
   createFlipEnharmonicCommand,
+  createInsertMeasureAfterCommand,
   createInsertNoteCommand,
   createMoveNoteStaffCommand,
+  createSetNoteDynamicCommand,
   createToggleMeasureBreakCommand,
+  createToggleNoteArticulationCommand,
+  createToggleNoteSlurCommand,
   createTogglePinMeasureCommand,
   createToggleTieCommand,
   createUpdateMetadataCommand,
@@ -345,5 +351,90 @@ describe('Reversible Studio Command Stack & Fit-to-Pages Solver', () => {
         .getState()
         .activeProject.score.measures[3].directions.find((d) => d.kind === 'tempo')?.bpm,
     ).toBe(184);
+  });
+
+  it('supports reversible SetNoteDynamic, ToggleNoteArticulation, ToggleNoteSlur, and InsertMeasure/DeleteMeasure with spanner shifting & MEI compilation', () => {
+    const bundle = getBundledNocturneBundle();
+    bundle.score.measures = bundle.score.measures.slice(0, 6);
+    bundle.score.spanners = [
+      {
+        spannerId: 'ped_bar3_to_4',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 3,
+        startTick: 0,
+        endMeasure: 4,
+        endTick: 2880,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'pedstar',
+      },
+    ];
+    const origScoreJson = JSON.stringify(bundle.score);
+    const origPinnedJson = JSON.stringify(bundle.pinnedOverrides);
+
+    // 1. SetNoteDynamic -> MEI <dynam> -> invert
+    const dynCmd = createSetNoteDynamicCommand(bundle, 'n_0001', 'ff')!;
+    dynCmd.apply(bundle);
+    expect(bundle.score.measures[0].dynamics.some((d) => d.marking === 'ff')).toBe(true);
+    expect(compileScoreToMei(bundle.score).meiXml).toContain('>ff</dynam>');
+    dynCmd.invert(bundle);
+    expect(JSON.stringify(bundle.score)).toBe(origScoreJson);
+
+    // 2. ToggleNoteArticulation -> MEI <artic artic="stacc"/> -> invert
+    const artCmd = createToggleNoteArticulationCommand(bundle, 'n_0001', 'staccato')!;
+    artCmd.apply(bundle);
+    expect(findNoteInBundle(bundle, 'n_0001')!.note.articulations).toContain('staccato');
+    expect(compileScoreToMei(bundle.score).meiXml).toContain('<artic artic="stacc"/>');
+    artCmd.invert(bundle);
+    expect(JSON.stringify(bundle.score)).toBe(origScoreJson);
+
+    // 3. ToggleNoteSlur -> MEI <slur startid="#n_0001"...> -> toggle off -> invert
+    const slurOnCmd = createToggleNoteSlurCommand(bundle, 'n_0001')!;
+    slurOnCmd.apply(bundle);
+    expect(
+      bundle.score.spanners.some((sp) => sp.kind === 'slur' && sp.startNoteId === 'n_0001'),
+    ).toBe(true);
+    expect(compileScoreToMei(bundle.score).meiXml).toContain('startid="#n_0001"');
+    const slurOffCmd = createToggleNoteSlurCommand(bundle, 'n_0001')!;
+    slurOffCmd.apply(bundle);
+    expect(
+      bundle.score.spanners.some((sp) => sp.kind === 'slur' && sp.startNoteId === 'n_0001'),
+    ).toBe(false);
+    slurOffCmd.invert(bundle);
+    slurOnCmd.invert(bundle);
+    expect(JSON.stringify(bundle.score)).toBe(origScoreJson);
+
+    // 4. InsertMeasureAfter Bar 2 -> total 7 bars, ped_bar3_to_4 shifts to Bars 4..5 -> invert restores 100%
+    const insBarCmd = createInsertMeasureAfterCommand(bundle, 2)!;
+    insBarCmd.apply(bundle);
+    expect(bundle.score.measures).toHaveLength(7);
+    expect(bundle.score.measures[2].measureNumber).toBe(3);
+    expect(bundle.score.measures[2].notes).toHaveLength(0);
+    expect(bundle.score.measures[6].measureId).toBe('m_007');
+    const shiftedPed = bundle.score.spanners.find((s) => s.spannerId === 'ped_bar3_to_4')!;
+    expect(shiftedPed.startMeasure).toBe(4);
+    expect(shiftedPed.endMeasure).toBe(5);
+    expect(compileScoreToMei(bundle.score).meiXml).toContain('n="7"');
+    insBarCmd.invert(bundle);
+    expect(JSON.stringify(bundle.score)).toBe(origScoreJson);
+    expect(JSON.stringify(bundle.pinnedOverrides)).toBe(origPinnedJson);
+
+    // 5. DeleteMeasure Bar 2 -> total 5 bars, ped_bar3_to_4 shifts to Bars 2..3 -> invert restores 100%
+    const delBarCmd = createDeleteMeasureCommand(bundle, 2)!;
+    delBarCmd.apply(bundle);
+    expect(bundle.score.measures).toHaveLength(5);
+    expect(bundle.score.measures[4].measureId).toBe('m_005');
+    const shiftedBack = bundle.score.spanners.find((s) => s.spannerId === 'ped_bar3_to_4')!;
+    expect(shiftedBack.startMeasure).toBe(2);
+    expect(shiftedBack.endMeasure).toBe(3);
+    delBarCmd.invert(bundle);
+    expect(JSON.stringify(bundle.score)).toBe(origScoreJson);
+
+    // 6. Never deletes the last remaining measure
+    const oneBar = structuredClone(bundle);
+    oneBar.score.measures = oneBar.score.measures.slice(0, 1);
+    expect(createDeleteMeasureCommand(oneBar, 1)).toBeNull();
   });
 });

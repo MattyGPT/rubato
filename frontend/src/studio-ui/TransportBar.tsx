@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   AudioWaveform,
+  Crosshair,
   Music,
   Pause,
   Pencil,
@@ -59,6 +60,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   const toggleLhSolo = useStudioStore((s) => s.toggleLhSolo);
   const a4SyncEnabled = useStudioStore((s) => s.a4SyncEnabled);
   const toggleA4Sync = useStudioStore((s) => s.toggleA4Sync);
+  const followPlayhead = useStudioStore((s) => s.followPlayhead);
+  const toggleFollowPlayhead = useStudioStore((s) => s.toggleFollowPlayhead);
 
   const showPianoRoll = useStudioStore((s) => s.showPianoRoll);
   const togglePianoRoll = useStudioStore((s) => s.togglePianoRoll);
@@ -119,6 +122,22 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             }`}
           >
             <Repeat className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            data-testid="follow-playhead-btn"
+            data-active={followPlayhead ? 'true' : 'false'}
+            aria-pressed={followPlayhead}
+            onClick={toggleFollowPlayhead}
+            title="Auto-Scroll Follow Playhead across multi-page scores"
+            className={`flex h-7 items-center gap-1 rounded px-1.5 text-[10px] font-medium transition-colors cursor-pointer ${
+              followPlayhead
+                ? 'bg-[#E5A93C]/20 text-[#E5A93C]'
+                : 'text-[#8E96AA] hover:bg-[#212530] hover:text-[#FCFBF7]'
+            }`}
+          >
+            <Crosshair className="h-3 w-3" />
+            <span className="hidden xl:inline">Follow</span>
           </button>
         </div>
 

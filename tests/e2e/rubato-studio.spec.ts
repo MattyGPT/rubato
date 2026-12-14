@@ -159,13 +159,13 @@ test.describe('Rubato Studio E2E — Tri-Linked Engraving, Direct Editing, Expor
     await page.getByRole('button', { name: 'Close Export Hub' }).click();
     await expect(page.getByTestId('export-hub-modal')).toBeHidden();
 
-    // 2. Settings Modal: verify Copilot OFF by default -> configure Tailscale Ollama (proartp16) -> test connection -> polish & accept diff
+    // 2. Settings Modal: verify Copilot OFF by default -> configure Local LLM Server (localhost) & Tailscale preset -> test connection -> polish & accept diff
     await page.getByTestId('open-settings-btn').click();
     await expect(page.getByTestId('settings-modal')).toBeVisible();
     await expect(page.getByTestId('copilot-status-badge')).toContainText('Off by Default');
 
-    await page.getByTestId('copilot-preset-tailscale-ollama').click();
-    await expect(page.getByTestId('copilot-endpoint-input')).toHaveValue('http://proartp16:11434');
+    await page.getByTestId('copilot-preset-local-llm').click();
+    await expect(page.getByTestId('copilot-endpoint-input')).toHaveValue('http://127.0.0.1:11434');
     await page.getByTestId('copilot-test-conn-btn').click();
     await expect(page.getByTestId('copilot-test-result')).toBeVisible();
     await page.getByTestId('settings-save-btn').click();

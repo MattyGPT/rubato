@@ -468,8 +468,33 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     await page.getByTestId('undo-btn').click();
     await expect(tempoBtn).toHaveText(tempoBeforeText);
 
-    // 1d. Verify Synth Volume boost slider, Preserve Played Pitches toggle (ON by default), Ollama Fetch Models button & direct API key field
+    // 1d. Verify Synth Volume boost slider, Follow-Playhead toggle, Preserve Played Pitches toggle, Local LLM Server & Model Weights panel
     await expect(page.getByTestId('synth-volume-slider')).toBeVisible();
+    const followBtn = page.getByTestId('follow-playhead-btn');
+    await expect(followBtn).toHaveAttribute('data-active', 'true');
+    await followBtn.click();
+    await expect(followBtn).toHaveAttribute('data-active', 'false');
+    await followBtn.click();
+    await expect(followBtn).toHaveAttribute('data-active', 'true');
+
+    // Verify '?' opens Keyboard Shortcuts Cheat Sheet Modal and Escape closes it
+    await page.keyboard.press('?');
+    await expect(page.getByTestId('shortcuts-modal')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('shortcuts-modal')).toBeHidden();
+
+    // Verify Named Version Snapshots modal (create -> listed -> delete -> close)
+    await page.getByTestId('open-snapshots-btn').click();
+    await expect(page.getByTestId('snapshots-modal')).toBeVisible();
+    await page.getByTestId('snapshot-label-input').fill('Wave 8 Checkpoint');
+    await page.getByTestId('create-snapshot-btn').click();
+    await expect(page.getByTestId('snapshot-item').first()).toContainText('Wave 8 Checkpoint', {
+      timeout: 10_000,
+    });
+    await page.getByTestId('delete-snapshot-btn').first().click();
+    await page.getByRole('button', { name: 'Close Snapshots' }).click();
+    await expect(page.getByTestId('snapshots-modal')).toBeHidden();
+
     await page.getByTestId('inspector-tab-copilot').click();
     await expect(page.getByTestId('copilot-preserve-pitches-toggle')).toBeChecked();
     await expect(page.getByTestId('copilot-configure-btn')).toContainText(
@@ -477,6 +502,9 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     );
     await page.getByTestId('copilot-configure-btn').click();
     await expect(page.getByTestId('settings-modal')).toBeVisible();
+    await expect(page.getByTestId('settings-model-weights-panel')).toBeVisible();
+    await page.getByTestId('copilot-preset-local-llm').click();
+    await expect(page.getByTestId('copilot-endpoint-input')).toHaveValue('http://127.0.0.1:11434');
     await page.getByTestId('copilot-preset-tailscale-ollama').click();
     await expect(page.getByTestId('copilot-fetch-models-btn')).toBeVisible();
     await page.getByTestId('copilot-preset-gemini').click();
@@ -528,9 +556,13 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
       timeout: 15_000,
     });
 
-    // 3. Edit note -> save -> full browser reload -> verify persisted in .pscribe storage
+    // 3. Verify Wave 8 Note tab controls (Play-from-Here, Dynamics, Articulations, Slur) + edit/save/reload persistence
     await page.getByTestId('inspector-tab-note').click();
     await expect(page.getByTestId('inspected-note-id')).toBeVisible();
+    await expect(page.getByTestId('play-from-note-btn')).toBeVisible();
+    await page.getByTestId('note-dynamic-mf-btn').click();
+    await page.getByTestId('note-artic-staccato-btn').click();
+    await page.getByTestId('note-slur-btn').click();
 
     const editedNoteId = await page.getByTestId('inspected-note-id').innerText();
     const pitchBeforeEdit = await page.getByTestId('inspected-pitch').innerText();
@@ -549,6 +581,18 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     await expect(page.getByTestId('score-page-1')).toBeVisible();
     await expect(page.getByTestId('inspected-note-id')).toHaveText(editedNoteId);
     await expect(page.getByTestId('inspected-pitch')).toHaveText(pitchAfterEdit);
+
+    // 3b. Verify Insert Measure After & Delete Measure + Undo
+    await page.getByTestId('measure-insert-after-btn').click();
+    await expect(page.getByTestId('export-toast')).toContainText('Insert bar after Bar', {
+      timeout: 10_000,
+    });
+    await page.getByTestId('measure-delete-btn').click();
+    await expect(page.getByTestId('export-toast')).toContainText('Delete Bar', {
+      timeout: 10_000,
+    });
+    await page.getByTestId('undo-btn').click();
+    await page.getByTestId('undo-btn').click();
 
     // 4. Real backend MusicXML 4.0, MIDI Type 1, and client Vector PDF exports
     await page.getByTestId('open-export-hub-btn').click();
@@ -574,6 +618,70 @@ test.describe.serial('Rubato Full-Stack Live E2E (FastAPI + Transkun V2 + Vite +
     const pdfBytes = fs.readFileSync((await pdfDl.path())!);
     expect(pdfBytes.subarray(0, 5).toString('ascii')).toBe('%PDF-');
     expect(pdfBytes.toString('latin1')).toContain('/MediaBox [0 0 612 792]');
+
+    // 5. Verify Safe Dependency Setup Wizard auto-prompt & Approve-and-Install progress UI when a recommended dependency is missing
+    await page.route('**/api/system/dependencies', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          allRecommendedReady: false,
+          dependencies: [
+            {
+              id: 'basic_pitch_onnx',
+              name: 'Basic Pitch ONNX',
+              category: 'transcription',
+              recommended: true,
+              installed: false,
+              canAutoInstall: true,
+              approxSizeMb: 2,
+              license: 'Apache-2.0',
+              description: 'Lightweight commercial-clean ONNX piano transcription model.',
+              statusText: 'Model weights not downloaded',
+            },
+          ],
+        }),
+      });
+    });
+    await page.route('**/api/system/dependencies/install', async (route) => {
+      const body = route.request().postDataJSON() as { approve?: boolean; dependencyId?: string };
+      expect(body.approve).toBe(true);
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          jobId: 'job_mock_bp',
+          dependencyId: body.dependencyId ?? 'basic_pitch_onnx',
+          status: 'running',
+          progressPct: 45,
+          stage: 'Downloading Basic Pitch ONNX…',
+          logs: ['Downloading nmp.onnx (45%)'],
+        }),
+      });
+    });
+    await page.route('**/api/system/dependencies/jobs/job_mock_bp', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          jobId: 'job_mock_bp',
+          dependencyId: 'basic_pitch_onnx',
+          status: 'succeeded',
+          progressPct: 100,
+          stage: 'Installed & verified SHA-256',
+          logs: ['Downloading nmp.onnx (100%)', 'SHA-256 verified OK'],
+        }),
+      });
+    });
+
+    await page.reload();
+    await expect(page.getByTestId('setup-wizard-modal')).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('dep-install-basic_pitch_onnx-btn').click();
+    await expect(page.getByTestId('dep-install-progress')).toContainText('100%', {
+      timeout: 10_000,
+    });
+    await page.getByTestId('setup-close-btn').click();
+    await expect(page.getByTestId('setup-wizard-modal')).toBeHidden();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

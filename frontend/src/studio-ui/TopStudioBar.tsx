@@ -3,6 +3,8 @@ import {
   BookOpen,
   Download,
   FileText,
+  HelpCircle,
+  History,
   Library,
   Loader2,
   Mic,
@@ -47,6 +49,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
   const activeProject = useStudioStore((s) => s.activeProject);
   const backendConnected = useStudioStore((s) => s.backendConnected);
   const isSaving = useStudioStore((s) => s.isSaving);
+  const hasUnsavedChanges = useStudioStore((s) => s.hasUnsavedChanges);
   const saveActiveProjectToBackend = useStudioStore((s) => s.saveActiveProjectToBackend);
   const pushToast = useStudioStore((s) => s.pushToast);
   const selectProject = useStudioStore((s) => s.selectProject);
@@ -58,6 +61,8 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
   const setRastralUnit = useStudioStore((s) => s.setRastralUnit);
   const setExportHubOpen = useStudioStore((s) => s.setExportHubOpen);
   const setSettingsModalOpen = useStudioStore((s) => s.setSettingsModalOpen);
+  const setSnapshotsModalOpen = useStudioStore((s) => s.setSnapshotsModalOpen);
+  const setShortcutsModalOpen = useStudioStore((s) => s.setShortcutsModalOpen);
 
   const pageSetup = activeProject.score.pageSetup;
 
@@ -73,8 +78,8 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
       data-testid="top-studio-bar"
     >
       {/* Left: Brand + 4-Mode Navigation */}
-      <div className="flex items-center gap-3.5">
-        <div className="flex items-center gap-2.5 pr-1">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 pr-0.5 shrink-0">
           <div className="flex h-7 w-7 items-center justify-center rounded-md border border-[#E5A93C]/35 bg-[#E5A93C]/12 text-[#E5A93C]">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
@@ -123,7 +128,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
         </nav>
 
         {/* Project Selector */}
-        <div className="hidden xl:flex items-center gap-2 rounded-md border border-[#2A2F3D] bg-[#101217] px-2.5 py-1">
+        <div className="hidden xl:flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1">
           <span
             className={`h-1.5 w-1.5 rounded-full ${
               backendConnected ? 'bg-[#3DB8A8]' : 'bg-[#E5A93C]'
@@ -136,7 +141,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
             data-testid="project-selector"
             value={activeProject.manifest.projectId}
             onChange={(e) => void selectProject(e.target.value)}
-            className="max-w-[160px] truncate bg-transparent text-xs font-medium text-[#E8EAF0] focus:outline-none cursor-pointer"
+            className="max-w-[132px] truncate bg-transparent text-xs font-medium text-[#E8EAF0] focus:outline-none cursor-pointer"
           >
             {projects.map((p) => (
               <option key={p.projectId} value={p.projectId} className="bg-[#171A21] text-[#E8EAF0]">
@@ -240,13 +245,26 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
               const ok = await saveActiveProjectToBackend();
               if (ok) pushToast('success', 'Saved project to .pscribe storage');
             }}
-            title="Persist active project to local .pscribe workspace"
+            title="Persist active project to local .pscribe workspace (Ctrl/Cmd+S)"
             className="flex items-center gap-1 whitespace-nowrap rounded-md border border-[#3DB8A8]/40 bg-[#3DB8A8]/12 px-2 py-1 text-[11px] font-medium text-[#3DB8A8] hover:bg-[#3DB8A8]/22 transition-colors cursor-pointer"
           >
             <Save className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">{isSaving ? 'Saving…' : 'Saved'}</span>
+            <span className="hidden xl:inline">
+              {isSaving ? 'Saving…' : hasUnsavedChanges ? 'Saving…' : 'Saved'}
+            </span>
           </button>
         )}
+
+        {/* Named Version Snapshots Button */}
+        <button
+          type="button"
+          data-testid="open-snapshots-btn"
+          onClick={() => setSnapshotsModalOpen(true)}
+          title="Named Version Snapshots & 1-Click Restore"
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-[#2A2F3D] bg-[#101217] text-[#8E96AA] hover:border-[#E5A93C]/50 hover:text-[#FCFBF7] transition-colors cursor-pointer"
+        >
+          <History className="h-3.5 w-3.5" />
+        </button>
 
         {/* Export / Import Hub Button */}
         <button
@@ -254,10 +272,21 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           data-testid="open-export-hub-btn"
           onClick={() => setExportHubOpen(true)}
           title="Export & Import Hub (PDF, MusicXML 4.0, MIDI, Audio, .pscribe)"
-          className="flex items-center gap-1 whitespace-nowrap rounded-md border border-[#2A2F3D] bg-[#212530] px-2.5 py-1.5 text-[11px] font-medium text-[#FCFBF7] hover:border-[#3E465B] hover:bg-[#2A2F3D] transition-colors cursor-pointer"
+          className="flex items-center gap-1 whitespace-nowrap rounded-md border border-[#2A2F3D] bg-[#212530] px-2 py-1 text-[11px] font-medium text-[#FCFBF7] hover:border-[#3E465B] hover:bg-[#2A2F3D] transition-colors cursor-pointer"
         >
           <Share2 className="h-3.5 w-3.5 text-[#3DB8A8]" />
-          <span className="hidden md:inline">Export Hub</span>
+          <span className="hidden 2xl:inline">Export Hub</span>
+        </button>
+
+        {/* Keyboard Shortcuts Help (?) Button */}
+        <button
+          type="button"
+          data-testid="open-shortcuts-btn"
+          onClick={() => setShortcutsModalOpen(true)}
+          title="Keyboard Shortcuts (?)"
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-[#2A2F3D] bg-[#101217] text-[#8E96AA] hover:border-[#3E465B] hover:text-[#FCFBF7] transition-colors cursor-pointer"
+        >
+          <HelpCircle className="h-3.5 w-3.5" />
         </button>
 
         {/* Settings Button (Copilot + Tailscale GPU) */}
@@ -277,7 +306,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           data-testid="export-pdf-button"
           disabled={!canExportPdf || isExportingPdf}
           onClick={onExportPdf}
-          className="flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#E5A93C] px-3 py-1.5 text-xs font-semibold text-[#101217] shadow-sm hover:bg-[#EEB752] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          className="flex items-center gap-1.5 whitespace-nowrap rounded-md bg-[#E5A93C] px-2.5 py-1.5 text-xs font-semibold text-[#101217] shadow-sm hover:bg-[#EEB752] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
         >
           {isExportingPdf ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

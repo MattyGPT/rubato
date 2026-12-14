@@ -2,16 +2,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertCircle,
+  Check,
   CheckCircle2,
   Cpu,
   Download,
   Ear,
   Mic,
+  Pencil,
   Play,
   Radio,
   Sparkles,
   Square,
   Timer,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -19,9 +22,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  activateProjectTakeApi,
   buildAuthenticatedUrl,
+  buildProjectAudioUrl,
   buildWebSocketUrl,
   calibrateLiveMicApi,
+  deleteProjectTakeApi,
   downloadMlWeightApi,
   getRecorderStatusApi,
   importAudioFileApi,
@@ -33,6 +39,7 @@ import {
   stopAudioMonitorApi,
   stopRecordingApi,
   transcribeAndEngraveApi,
+  updateProjectTakeApi,
   type MlProviderSummary,
   type MlWeightArtifact,
   type NormalizedAudioDevice,
@@ -201,6 +208,20 @@ export const StudioRecordView: React.FC = () => {
   const [mlWeights, setMlWeights] = useState<MlWeightArtifact[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState<string>('auto');
   const [downloadingArtifactId, setDownloadingArtifactId] = useState<string | null>(null);
+  const [playingTakeId, setPlayingTakeId] = useState<string | null>(null);
+  const [renamingTakeId, setRenamingTakeId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState<string>('');
+  const [busyTakeId, setBusyTakeId] = useState<string | null>(null);
+  const takeAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (takeAudioRef.current) {
+        takeAudioRef.current.pause();
+        takeAudioRef.current = null;
+      }
+    };
+  }, []);
 
   const [telemetry, setTelemetry] = useState<LiveTelemetryFrame>(() => ({
     rmsDbfs: -48.0,
@@ -784,6 +805,125 @@ export const StudioRecordView: React.FC = () => {
       );
     },
     [backendConnected, pushToast],
+  );
+
+  const handleListenTake = useCallback(
+    (takeId: string) => {
+      if (playingTakeId === takeId && takeAudioRef.current) {
+        takeAudioRef.current.pause();
+        takeAudioRef.current = null;
+        setPlayingTakeId(null);
+        return;
+      }
+      if (takeAudioRef.current) {
+        takeAudioRef.current.pause();
+        takeAudioRef.current = null;
+      }
+      const url = buildProjectAudioUrl(activeProject.manifest.projectId, takeId);
+      const audio = new Audio(url);
+      takeAudioRef.current = audio;
+      setPlayingTakeId(takeId);
+      audio.onended = () => {
+        if (takeAudioRef.current === audio) {
+          takeAudioRef.current = null;
+          setPlayingTakeId(null);
+        }
+      };
+      audio.onerror = () => {
+        if (takeAudioRef.current === audio) {
+          takeAudioRef.current = null;
+          setPlayingTakeId(null);
+        }
+        pushToast('info', 'No audio file available for preview on this take');
+      };
+      void audio.play().catch(() => {
+        setPlayingTakeId(null);
+      });
+    },
+    [playingTakeId, activeProject.manifest.projectId, pushToast],
+  );
+
+  const handleActivateTake = useCallback(
+    async (takeId: string) => {
+      if (!backendConnected) {
+        const next = structuredClone(activeProject);
+        next.audioMeta.activeTakeId = takeId;
+        replaceActiveProject(next);
+        pushToast('success', `Active take switched to ${takeId}`);
+        return;
+      }
+      setBusyTakeId(takeId);
+      try {
+        const updated = await activateProjectTakeApi(activeProject.manifest.projectId, takeId);
+        replaceActiveProject(updated);
+        pushToast('success', `Active take switched to ${takeId}`);
+      } catch (err) {
+        pushToast('error', 'Failed to activate take', String(err));
+      } finally {
+        setBusyTakeId(null);
+      }
+    },
+    [backendConnected, activeProject, replaceActiveProject, pushToast],
+  );
+
+  const handleCommitRenameTake = useCallback(
+    async (takeId: string) => {
+      const clean = renameDraft.trim();
+      setRenamingTakeId(null);
+      if (!clean) return;
+      if (!backendConnected) {
+        const next = structuredClone(activeProject);
+        const t = next.audioMeta.takes.find((x) => x.takeId === takeId);
+        if (t) t.label = clean;
+        replaceActiveProject(next);
+        pushToast('success', `Renamed take to "${clean}"`);
+        return;
+      }
+      setBusyTakeId(takeId);
+      try {
+        const updated = await updateProjectTakeApi(activeProject.manifest.projectId, takeId, {
+          label: clean,
+        });
+        replaceActiveProject(updated);
+        pushToast('success', `Renamed take to "${clean}"`);
+      } catch (err) {
+        pushToast('error', 'Failed to rename take', String(err));
+      } finally {
+        setBusyTakeId(null);
+      }
+    },
+    [renameDraft, backendConnected, activeProject, replaceActiveProject, pushToast],
+  );
+
+  const handleDeleteTake = useCallback(
+    async (takeId: string) => {
+      if (playingTakeId === takeId && takeAudioRef.current) {
+        takeAudioRef.current.pause();
+        takeAudioRef.current = null;
+        setPlayingTakeId(null);
+      }
+      if (!backendConnected) {
+        const next = structuredClone(activeProject);
+        next.audioMeta.takes = next.audioMeta.takes.filter((x) => x.takeId !== takeId);
+        if (next.audioMeta.activeTakeId === takeId) {
+          next.audioMeta.activeTakeId = next.audioMeta.takes[0]?.takeId ?? null;
+        }
+        replaceActiveProject(next);
+        pushToast('info', `Deleted take ${takeId}`);
+        return;
+      }
+      setBusyTakeId(takeId);
+      try {
+        const updated = await deleteProjectTakeApi(activeProject.manifest.projectId, takeId);
+        replaceActiveProject(updated);
+        pushToast('info', `Deleted take ${takeId}`);
+      } catch (err) {
+        pushToast('error', 'Failed to delete take', String(err));
+      } finally {
+        setBusyTakeId(null);
+      }
+    },
+    [playingTakeId, backendConnected, activeProject, replaceActiveProject, pushToast],
   );
 
   const handleDownloadWeight = useCallback(
@@ -1411,6 +1551,151 @@ export const StudioRecordView: React.FC = () => {
           })}
         </div>
       </div>
+
+      {/* Multi-Take Manager (Layer 0 Recorded / Imported Takes) */}
+      {activeProject.audioMeta.takes.length > 0 && (
+        <div
+          data-testid="multi-take-panel"
+          className="rounded-xl border border-[#2A2F3D] bg-[#14171E] p-5 space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#FCFBF7]">
+              <Mic className="h-4 w-4 text-[#3DB8A8]" />
+              <span>Project Audio Takes ({activeProject.audioMeta.takes.length})</span>
+            </div>
+            <span className="text-[10px] text-[#8E96AA]">
+              Non-destructive Layer 0 · Switch, audition, transcribe, rename, or remove takes
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            {activeProject.audioMeta.takes.map((take) => {
+              const isActive = activeProject.audioMeta.activeTakeId === take.takeId;
+              const isPlayingThis = playingTakeId === take.takeId;
+              const isRenaming = renamingTakeId === take.takeId;
+              const displayLabel = take.label || take.takeId;
+              return (
+                <div
+                  key={take.takeId}
+                  data-testid={`take-row-${take.takeId}`}
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 ${
+                    isActive
+                      ? 'border-[#3DB8A8]/55 bg-[#101217]'
+                      : 'border-[#2A2F3D] bg-[#101217]/75'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    {isRenaming ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          autoFocus
+                          type="text"
+                          data-testid="take-rename-input"
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void handleCommitRenameTake(take.takeId);
+                            if (e.key === 'Escape') setRenamingTakeId(null);
+                          }}
+                          className="w-48 rounded border border-[#E5A93C] bg-[#171A21] px-2 py-0.5 text-xs text-[#FCFBF7] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleCommitRenameTake(take.takeId)}
+                          className="rounded bg-[#E5A93C] p-1 text-[#101217] cursor-pointer"
+                        >
+                          <Check className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-xs font-semibold text-[#FCFBF7]">
+                          {displayLabel}
+                        </span>
+                        {isActive && (
+                          <span className="rounded bg-[#3DB8A8]/18 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-[#3DB8A8]">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <div className="mt-0.5 flex items-center gap-2 font-mono-tabular text-[10px] text-[#8E96AA]">
+                      <span>{(take.durationMs / 1000).toFixed(1)}s</span>
+                      <span>·</span>
+                      <span>A4 {take.tuningAnalysis.detectedA4Hz.toFixed(1)} Hz</span>
+                      <span>·</span>
+                      <span className="truncate">{take.deviceName}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid={`take-listen-${take.takeId}`}
+                      onClick={() => handleListenTake(take.takeId)}
+                      className={`flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-medium cursor-pointer ${
+                        isPlayingThis
+                          ? 'border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C]'
+                          : 'border-[#2A2F3D] bg-[#171A21] text-[#D5D9E4] hover:border-[#3E465B]'
+                      }`}
+                    >
+                      {isPlayingThis ? <Square className="h-2.5 w-2.5" /> : <Play className="h-2.5 w-2.5" />}
+                      <span>{isPlayingThis ? 'Stop' : 'Listen'}</span>
+                    </button>
+
+                    {!isActive && (
+                      <button
+                        type="button"
+                        data-testid={`take-activate-${take.takeId}`}
+                        disabled={busyTakeId === take.takeId}
+                        onClick={() => void handleActivateTake(take.takeId)}
+                        className="rounded border border-[#3DB8A8]/45 bg-[#3DB8A8]/12 px-2 py-1 text-[10px] font-medium text-[#3DB8A8] hover:bg-[#3DB8A8]/22 cursor-pointer"
+                      >
+                        Set Active
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      data-testid={`take-transcribe-${take.takeId}`}
+                      disabled={isTranscribing}
+                      onClick={() => void runTranscriptionPipeline({ takeId: take.takeId })}
+                      className="flex items-center gap-1 rounded border border-[#E5A93C]/45 bg-[#E5A93C]/12 px-2 py-1 text-[10px] font-medium text-[#E5A93C] hover:bg-[#E5A93C]/22 disabled:opacity-45 cursor-pointer"
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                      <span>Transcribe</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`take-rename-${take.takeId}`}
+                      title="Rename take"
+                      onClick={() => {
+                        setRenamingTakeId(take.takeId);
+                        setRenameDraft(displayLabel);
+                      }}
+                      className="rounded border border-[#2A2F3D] bg-[#171A21] p-1 text-[#8E96AA] hover:text-[#FCFBF7] cursor-pointer"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`take-delete-${take.takeId}`}
+                      disabled={busyTakeId === take.takeId}
+                      title="Delete take"
+                      onClick={() => void handleDeleteTake(take.takeId)}
+                      className="rounded border border-[#E05263]/40 bg-[#E05263]/10 p-1 text-[#F4A1AC] hover:bg-[#E05263]/20 cursor-pointer"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
