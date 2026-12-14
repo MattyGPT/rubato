@@ -542,17 +542,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                   </label>
                 </div>
 
-                <label className="flex items-center justify-between rounded border border-[#2A2F3D] bg-[#171A21] px-3 py-2 text-xs text-[#D5D9E4] cursor-pointer">
-                  <span>Allow Audio Excerpt (Multimodal Gemini)</span>
-                  <input
-                    type="checkbox"
-                    checked={copilotSettings.allowAudioExcerpts}
-                    onChange={(e) =>
-                      updateCopilotSettings({ allowAudioExcerpts: e.target.checked })
-                    }
-                    className="accent-[#E5A93C]"
-                  />
-                </label>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex items-center justify-between rounded border border-[#2A2F3D] bg-[#171A21] px-3 py-2 text-xs text-[#D5D9E4] cursor-pointer">
+                    <span>Allow Audio Excerpt (Multimodal Gemini)</span>
+                    <input
+                      type="checkbox"
+                      checked={copilotSettings.allowAudioExcerpts}
+                      onChange={(e) =>
+                        updateCopilotSettings({ allowAudioExcerpts: e.target.checked })
+                      }
+                      className="accent-[#E5A93C]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 rounded border border-[#2A2F3D] bg-[#171A21] px-3 py-2 text-xs text-[#D5D9E4]">
+                    <span>Request Timeout (sec)</span>
+                    <input
+                      type="number"
+                      min={15}
+                      max={600}
+                      step={15}
+                      data-testid="copilot-timeout-input"
+                      value={copilotSettings.timeoutSeconds ?? 120}
+                      onChange={(e) => {
+                        const parsed = Number(e.target.value);
+                        if (Number.isFinite(parsed) && parsed > 0) {
+                          updateCopilotSettings({
+                            timeoutSeconds: Math.min(600, Math.max(15, parsed)),
+                          });
+                        }
+                      }}
+                      className="w-20 rounded border border-[#2A2F3D] bg-[#101217] px-2 py-0.5 text-right font-mono-tabular text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                    />
+                  </label>
+                </div>
 
                 <div className="flex items-center justify-between pt-1">
                   <button
