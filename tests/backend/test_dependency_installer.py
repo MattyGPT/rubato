@@ -112,9 +112,12 @@ def test_dependency_install_jobs_basic_pitch_transkun_and_ollama(tmp_path: Path)
     seen_cmds: list[list[str]] = []
     seen_pulls: list[dict] = []
 
-    def fake_bp_download(progress_cb: Callable[[int, int], None]) -> Path:
-        progress_cb(50_000, 100_000)
-        progress_cb(100_000, 100_000)
+    def fake_bp_download(
+        progress_cb: Callable[[int, int | None, str], None],
+    ) -> Path:
+        progress_cb(0, None, "Downloading basic-pitch-nmp.onnx...")
+        progress_cb(50_000, 100_000, "Downloading basic-pitch-nmp.onnx")
+        progress_cb(100_000, 100_000, "Verified basic-pitch-nmp.onnx")
         return tmp_path / "basic-pitch-nmp.onnx"
 
     def fake_subprocess(cmd: list[str], on_line: Callable[[str], None]) -> int:

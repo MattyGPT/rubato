@@ -28,6 +28,7 @@ TSC_BIN="${DESKTOP_DIR}/node_modules/.bin/tsc"
 FORCE_REBUILD=0
 SMOKE_TEST=0
 NO_SANDBOX="${RUBATO_ELECTRON_NO_SANDBOX:-0}"
+DISABLE_GPU_COMPOSITING="${RUBATO_ELECTRON_DISABLE_GPU_COMPOSITING:-auto}"
 PASSTHROUGH_ARGS=()
 
 for arg in "$@"; do
@@ -40,6 +41,9 @@ for arg in "$@"; do
       ;;
     --no-sandbox)
       NO_SANDBOX=1
+      ;;
+    --disable-gpu-compositing)
+      DISABLE_GPU_COMPOSITING=1
       ;;
     -h|--help)
       sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -113,6 +117,13 @@ fi
 
 if [[ "$(uname -s)" == "Linux" ]]; then
   ELECTRON_FLAGS+=(--class=rubato)
+  if [[ "${DISABLE_GPU_COMPOSITING}" == "auto" && -n "${WAYLAND_DISPLAY:-}" && -e /dev/nvidia0 ]]; then
+    DISABLE_GPU_COMPOSITING=1
+  fi
+fi
+
+if [[ "${DISABLE_GPU_COMPOSITING}" == "1" ]]; then
+  ELECTRON_FLAGS+=(--disable-gpu-compositing)
 fi
 
 if [[ "${NO_SANDBOX}" == "1" ]]; then
