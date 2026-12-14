@@ -287,9 +287,10 @@ def _validate_command(
         if m is not None and (not isinstance(m, int) or m < 1 or m > max_measure):
             return None, f"apply_copilot_patch measure {m!r} out of bounds 1..{max_measure}"
         if op == "add_dynamic":
-            marking = payload.get("marking") or payload.get("value")
+            marking = payload.get("marking") or payload.get("value") or payload.get("dynamic")
             if marking not in ALLOWED_DYNAMICS:
                 return None, f"add_dynamic invalid marking {marking!r}"
+            payload = {**payload, "marking": marking}
         if op == "add_slur":
             sn = payload.get("startNoteId", payload.get("start_note"))
             en = payload.get("endNoteId", payload.get("end_note"))

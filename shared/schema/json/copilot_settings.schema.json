@@ -62,7 +62,7 @@
       "type": "boolean"
     },
     "timeoutSeconds": {
-      "default": 45.0,
+      "default": 120.0,
       "exclusiveMinimum": 0.0,
       "title": "Timeoutseconds",
       "type": "number"

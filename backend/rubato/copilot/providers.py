@@ -78,11 +78,14 @@ Rules:
   set_tempo_text, set_chord_symbol, refine_chord_symbol,
   add_dynamic, add_articulation, add_slur, add_pedal, set_pedal_style,
   set_character_direction.
+  - add_dynamic: {"op": "add_dynamic", "measure": int,
+    "marking": "ppp"|"pp"|"p"|"mp"|"mf"|"f"|"ff"|"fff"|"sfz"|"fp"|"rfz"}
   - add_pedal: {"op": "add_pedal", "startMeasure": int, "endMeasure": int,
     "pedalStyle": "pedstar"|"line"|"altpedstar"}
   - set_pedal_style: {"op": "set_pedal_style",
     "pedalStyle": "pedstar"|"line"|"altpedstar", "applyToAll": bool,
     "startMeasure": int (optional), "endMeasure": int (optional)}
+- Keep output concise: return 2 to 4 high-impact suggestions (at most 8 commands total).
 """
 
 
@@ -122,33 +125,38 @@ class CopilotRuntimeState:
 def build_symbolic_score_context(
     score: ScoreDocument,
     musicality: MusicalityInterpretation | None = None,
-    max_measures: int = 32,
+    max_measures: int = 24,
 ) -> dict[str, Any]:
     """Build a compact symbolic JSON representation of the score for LLM context."""
+    dur_short = {
+        "whole": "w",
+        "half": "h",
+        "quarter": "q",
+        "eighth": "8",
+        "16th": "16",
+        "32nd": "32",
+    }
     measures_summary: list[dict[str, Any]] = []
     for m in score.measures[:max_measures]:
-        rh_notes = [n for n in m.notes if n.staff == 1][:16]
-        lh_notes = [n for n in m.notes if n.staff == 2][:16]
+        rh_notes = [n for n in m.notes if n.staff == 1][:12]
+        lh_notes = [n for n in m.notes if n.staff == 2][:12]
 
-        def _fmt(n: Any) -> dict[str, Any]:
+        def _fmt(n: Any) -> str:
             acc = {-2: "bb", -1: "b", 0: "", 1: "#", 2: "##"}[n.pitch.alter]
-            return {
-                "noteId": n.note_id,
-                "pitch": f"{n.pitch.step}{acc}{n.pitch.octave}",
-                "tick": n.onset_tick,
-                "dur": n.notated_duration,
-                "vel": n.playback_velocity,
-            }
+            d = dur_short.get(n.notated_duration, n.notated_duration)
+            pitch = f"{n.pitch.step}{acc}{n.pitch.octave}"
+            return f"{n.note_id}:{pitch}@{n.onset_tick}/{d}/v{n.playback_velocity}"
 
-        measures_summary.append(
-            {
-                "measure": m.measure_number,
-                "chords": [c.text for c in m.chord_symbols],
-                "dynamics": [d.marking for d in m.dynamics],
-                "rh": [_fmt(n) for n in rh_notes],
-                "lh": [_fmt(n) for n in lh_notes],
-            }
-        )
+        entry: dict[str, Any] = {
+            "m": m.measure_number,
+            "rh": [_fmt(n) for n in rh_notes],
+            "lh": [_fmt(n) for n in lh_notes],
+        }
+        if m.chord_symbols:
+            entry["chords"] = [c.text for c in m.chord_symbols]
+        if m.dynamics:
+            entry["dyn"] = [d.marking for d in m.dynamics]
+        measures_summary.append(entry)
 
     first_m = score.measures[0] if score.measures else None
     ctx: dict[str, Any] = {
@@ -162,6 +170,7 @@ def build_symbolic_score_context(
         if first_m and first_m.time_signature
         else None,
         "nominalBpm": musicality.tempo_map.nominal_bpm if musicality else None,
+        "noteFormat": "noteId:pitch@tick/dur/vVel",
         "measures": measures_summary,
     }
     return ctx
@@ -484,15 +493,20 @@ class MusicalityCopilotClient:
                 headers = {"Content-Type": "application/json"}
                 if api_key:
                     headers["Authorization"] = f"Bearer {api_key}"
-                body = {
+                body: dict[str, Any] = {
                     "model": model,
                     "temperature": 0.2,
+                    "max_tokens": 2048,
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": prompt},
                     ],
                 }
+                if cfg.provider == "openai_compatible":
+                    # Avoid unbounded chain-of-thought loops on local reasoning models
+                    # (e.g. Qwen3.5 / Qwen4 on llama.cpp / vLLM).
+                    body["chat_template_kwargs"] = {"enable_thinking": False}
                 resp = client.post(f"{base}/chat/completions", headers=headers, json=body)
                 resp.raise_for_status()
                 choices = resp.json().get("choices", [])

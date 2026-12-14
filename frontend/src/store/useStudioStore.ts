@@ -271,7 +271,7 @@ const DEFAULT_COPILOT_SETTINGS: CopilotSettings = {
   model: 'qwen2.5:14b',
   apiKeyEnvVar: 'GEMINI_API_KEY',
   allowAudioExcerpts: false,
-  timeoutSeconds: 30,
+  timeoutSeconds: 120,
   isRemoteTailscaleOrLan: false,
 };
 
@@ -1505,7 +1505,7 @@ export const useStudioStore = create<StudioState>()(
       }
       const controller = new AbortController();
       activeCopilotAbortController = controller;
-      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 30) + 5) * 1000);
+      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 120) + 5) * 1000);
 
       set((s) => {
         s.isCopilotBusy = true;
@@ -1632,7 +1632,7 @@ export const useStudioStore = create<StudioState>()(
       }
       const controller = new AbortController();
       activeCopilotAbortController = controller;
-      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 30) + 5) * 1000);
+      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 120) + 5) * 1000);
 
       set((s) => {
         s.isCopilotBusy = true;

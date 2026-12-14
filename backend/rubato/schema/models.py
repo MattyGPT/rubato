@@ -591,7 +591,7 @@ class CopilotSettings(RubatoModel):
     model: str | None = None
     api_key_env_var: str | None = None
     allow_audio_excerpts: bool = False
-    timeout_seconds: float = Field(default=45.0, gt=0.0)
+    timeout_seconds: float = Field(default=120.0, gt=0.0)
     is_remote_tailscale_or_lan: bool = False
 
 
