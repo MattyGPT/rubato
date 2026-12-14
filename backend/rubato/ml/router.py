@@ -76,6 +76,8 @@ async def download_model_weight(
         return {"artifact": status.to_dict()}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Weight download failed: {exc}") from exc
 
