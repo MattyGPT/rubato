@@ -262,7 +262,7 @@ export function parseOfflineCopilotCommand(
     const isRemove = /\b(remove|delete|clear|hide|strip|no\s+pedal)\b/i.test(prompt);
     const mentionsAll = /\b(all|every|entire|whole\s+(?:song|piece|score))\b/i.test(prompt);
     const isPauseOrSplit =
-      /\b(pause|pauses|lift|lifts|retake|retakes|release|releases|split|break|breaks|breath|breaths|gap|gaps|chord\s+changes?)\b/i.test(
+      /\b(pause|pauses|lift|lifts|retake|retakes|release|releases|split|break|breaks|breath|breaths|gap|gaps|chord\s+changes?|every\s+(?:\d+\s+)?(?:bar|bars|measure|measures))\b/i.test(
         prompt,
       );
 
@@ -270,6 +270,11 @@ export function parseOfflineCopilotCommand(
       const style = detectPedalStyleFromPrompt(prompt);
       const everyMatch = prompt.match(/\bevery\s+(\d+)\s*(?:bars?|measures?)\b/i);
       const splitEveryBars = everyMatch ? Math.max(1, Math.min(8, Number(everyMatch[1]))) : 1;
+      const splitMode: 'every_measure' | 'chord_changes' = /\b(chord|chords|harmony|harmonic)\b/i.test(
+        prompt,
+      )
+        ? 'chord_changes'
+        : 'every_measure';
       const startMeasure = range.explicitLocation ? range.start : 1;
       const endMeasure = range.explicitEnd
         ? range.end
@@ -277,18 +282,11 @@ export function parseOfflineCopilotCommand(
           ? range.start
           : maxMeasure;
 
-      const longPedalCount = project.score.spanners.filter(
-        (sp) =>
-          sp.kind === 'pedal' &&
-          sp.endMeasure >= startMeasure &&
-          sp.startMeasure <= endMeasure &&
-          sp.endMeasure > sp.startMeasure,
-      ).length;
-
       const payload: Record<string, unknown> = {
         op: 'split_pedal_pauses',
         pedalStyle: style,
         splitEveryBars,
+        splitMode,
       };
       if (range.explicitLocation) {
         payload.startMeasure = startMeasure;
@@ -300,20 +298,26 @@ export function parseOfflineCopilotCommand(
           ? `Bar ${startMeasure}`
           : `Bars ${startMeasure}–${endMeasure}`
         : `all bars (1–${maxMeasure})`;
+      const cadenceLabel =
+        splitMode === 'chord_changes'
+          ? 'at chord changes'
+          : splitEveryBars === 1
+            ? 'every measure'
+            : `every ${splitEveryBars} bars`;
 
       return [
         makeSuggestion(
           'expression',
-          `Add pedal pause/lift marks (${pedalStyleDisplayName(style)}) across ${scopeLabel}`,
-          longPedalCount > 0
-            ? `Splits ${longPedalCount} multi-bar sustain pedal span(s) at chord/measure boundaries into crisp ${pedalStyleDisplayName(style)} retakes with audible damper lifts.`
-            : `Places crisp ${pedalStyleDisplayName(style)} pedal pause & lift marks across ${scopeLabel} so the synth lifts and retakes cleanly.`,
+          `Add pedal pause/lift marks (${pedalStyleDisplayName(style)} · ${cadenceLabel}) across ${scopeLabel}`,
+          splitMode === 'chord_changes'
+            ? `Splits sustain pedal spans at chord-change boundaries into crisp ${pedalStyleDisplayName(style)} retakes with audible damper lifts.`
+            : `Places crisp, regular ${pedalStyleDisplayName(style)} markings ${cadenceLabel} across ${scopeLabel} (Ped. on beat 1, * lift before the barline).`,
           startMeasure,
           endMeasure,
           [
             makeOfflineCommand(
               'apply_copilot_patch',
-              `Split pedals with pause/lift marks (${scopeLabel})`,
+              `Split pedals with pause/lift marks (${cadenceLabel}, ${scopeLabel})`,
               payload,
             ),
           ],

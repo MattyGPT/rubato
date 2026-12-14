@@ -1580,6 +1580,9 @@ export function applyCopilotCommandsToBundle(
           1,
           Math.min(8, Math.round(readNumber(payload.splitEveryBars ?? payload.split_every_bars) ?? 1)),
         );
+        const splitModeRaw = readString(payload.splitMode ?? payload.split_mode);
+        const splitMode: 'every_measure' | 'chord_changes' =
+          splitModeRaw === 'chord_changes' ? 'chord_changes' : 'every_measure';
 
         const measureByNum = new Map(bundle.score.measures.map((m) => [m.measureNumber, m]));
         const getMeasureEndLiftTick = (mNum: number, fallbackTick?: number): number => {
@@ -1592,6 +1595,41 @@ export function applyCopilotCommandsToBundle(
           }
           return maxLift;
         };
+
+        // Default mode ('every_measure'): replace pedal spanners intersecting [rangeStart..rangeEnd]
+        // with clean, regular per-measure (or every-N-bars) Ped. on beat 1 -> * lift before barline.
+        if (splitMode === 'every_measure') {
+          const preserved = bundle.score.spanners.filter(
+            (sp) =>
+              sp.kind !== 'pedal' ||
+              sp.endMeasure < rangeStart ||
+              sp.startMeasure > rangeEnd,
+          );
+          const regularPedals: ScoreSpanner[] = [];
+          for (let b = rangeStart; b <= rangeEnd; b += splitEveryBars) {
+            const chunkEnd = Math.min(rangeEnd, b + splitEveryBars - 1);
+            regularPedals.push({
+              spannerId: makeId('sp_ped_pause'),
+              kind: 'pedal',
+              staff: 2,
+              voice: null,
+              startMeasure: b,
+              startTick: 0,
+              endMeasure: chunkEnd,
+              endTick: getMeasureEndLiftTick(chunkEnd),
+              startNoteId: null,
+              endNoteId: null,
+              pedalStyle,
+            });
+          }
+          bundle.score.spanners = [...preserved, ...regularPedals];
+          if (bundle.musicality) {
+            bundle.musicality.params.pedalNotationStyle =
+              pedalStyle === 'pedstar' ? 'ped_star' : 'bracket';
+          }
+          appliedCount++;
+          continue;
+        }
 
         const existingPedalsInRange = bundle.score.spanners.filter(
           (sp) =>
