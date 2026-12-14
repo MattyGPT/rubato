@@ -10,8 +10,19 @@ import {
   interpolateMeasurePlayheadX,
   resolveNoteOnsetMs,
   type MeasurePlayheadAnchor,
+  type MeasureTimeSpan,
 } from './playheadSync';
 import { PAPER_SURFACES, type PaperSurfaceTheme } from './presets';
+
+const MAX_ACTIVE_GLOWS = 16;
+const GLOW_POOL_INDICES = Array.from({ length: MAX_ACTIVE_GLOWS }, (_, i) => i);
+const EMPTY_ACTIVE_IDS: readonly string[] = [];
+
+type PagePlayheadUpdater = (
+  tMs: number,
+  activeIds: readonly string[],
+  activeKey: string,
+) => void;
 
 export interface NoteHitBox {
   noteId: string;
@@ -63,7 +74,9 @@ export interface InteractiveScoreViewProps {
   hoveredNoteId: string | null;
   playheadPos?: PlayheadMeasurePos | null;
   currentTimeMs?: number;
-  activeScoreNoteIds?: Set<string>;
+  showPlayhead?: boolean;
+  getPlayheadMs?: () => number;
+  getActiveScoreNoteIds?: (atMs?: number) => readonly string[];
   timeMap?: TimeMap;
   isPlaying?: boolean;
   followPlayhead?: boolean;
@@ -93,10 +106,12 @@ interface SingleScorePageProps {
   hoveredNoteId: string | null;
   playheadPos?: PlayheadMeasurePos | null;
   currentTimeMs?: number;
-  activeScoreNoteIds?: Set<string>;
+  showPlayhead: boolean;
+  measureTimeSpans: Map<number, MeasureTimeSpan> | null;
   timeMap?: TimeMap;
   isPlaying: boolean;
   followPlayhead: boolean;
+  registerPageUpdater: (pageIndex: number, updater: PagePlayheadUpdater | null) => void;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
@@ -127,6 +142,7 @@ const OVERLAY_WIDTH = 1000;
 
 const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
   ({
+    pageIndex,
     pageNumber,
     totalPages,
     score,
@@ -139,10 +155,12 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     hoveredNoteId,
     playheadPos,
     currentTimeMs,
-    activeScoreNoteIds,
+    showPlayhead,
+    measureTimeSpans,
     timeMap,
     isPlaying,
     followPlayhead,
+    registerPageUpdater,
     noteLookup,
     perfNoteLookup,
     linkedPartnerNoteIds,
@@ -156,6 +174,10 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
   }) => {
     const svgHostRef = useRef<HTMLDivElement | null>(null);
     const pageBoxRef = useRef<HTMLDivElement | null>(null);
+    const playheadGroupRef = useRef<SVGGElement | null>(null);
+    const playheadLineRef = useRef<SVGLineElement | null>(null);
+    const playheadCapRef = useRef<SVGPolygonElement | null>(null);
+    const activeGlowRectRefs = useRef<Array<SVGRectElement | null>>([]);
     const [overlayHeight, setOverlayHeight] = useState<number>(1294);
     const [hitBoxes, setHitBoxes] = useState<NoteHitBox[]>([]);
     const [measureBoxes, setMeasureBoxes] = useState<MeasureBox[]>([]);
@@ -377,12 +399,6 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       }
     }, [onHoverNote, dragState, onCommitNotePitch]);
 
-    // Precompute spatial-temporal measure boundaries before click/playhead handlers
-    const measureTimeSpans = useMemo(
-      () => (timeMap ? buildMeasureTimeSpans(score, timeMap) : null),
-      [score, timeMap],
-    );
-
     const handleClick = useCallback(
       (e: React.MouseEvent<HTMLDivElement>) => {
         if (dragState?.hasMoved) return;
@@ -475,9 +491,33 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       return map;
     }, [measureBoxes, hitBoxes, measureTimeSpans, noteLookup, perfNoteLookup, timeMap]);
 
-    // Compute 60fps audio-locked playhead line coordinates if active playhead falls on this page
-    const playheadCoords = useMemo(() => {
-      if (!playheadPos && currentTimeMs === undefined) return null;
+    // Precompute this page's exact audio millisecond span [minMs, maxMs] once per layout
+    // so the 60fps imperative ticker skips off-screen pages in O(1) time.
+    const pageTimeBounds = useMemo(() => {
+      if (!measureTimeSpans || measureBoxes.length === 0) return null;
+      let minMs = Number.POSITIVE_INFINITY;
+      let maxMs = Number.NEGATIVE_INFINITY;
+      for (const mBox of measureBoxes) {
+        const anchors = anchorsByMeasure.get(mBox.measureNumber);
+        const span = measureTimeSpans.get(mBox.measureNumber);
+        const s =
+          anchors && anchors.length > 0
+            ? Math.min(anchors[0].timeMs, span?.startMs ?? anchors[0].timeMs)
+            : (span?.startMs ?? Number.POSITIVE_INFINITY);
+        const e =
+          anchors && anchors.length > 0
+            ? Math.max(anchors[anchors.length - 1].timeMs, span?.endMs ?? 0)
+            : (span?.endMs ?? Number.NEGATIVE_INFINITY);
+        if (s < minMs) minMs = s;
+        if (e > maxMs) maxMs = e;
+      }
+      if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) return null;
+      return { minMs, maxMs };
+    }, [measureBoxes, measureTimeSpans, anchorsByMeasure]);
+
+    // Static playhead coordinates when paused / seeking (not re-computed during playback)
+    const staticPlayheadCoords = useMemo(() => {
+      if (!showPlayhead || (!playheadPos && currentTimeMs === undefined)) return null;
       if (currentTimeMs !== undefined && measureTimeSpans) {
         const mBox = findActiveMeasureForTimeMs(
           currentTimeMs,
@@ -498,8 +538,6 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
           x,
           y1: mBox.y - 8,
           y2: mBox.y + mBox.h + 8,
-          measureId: mBox.measureId,
-          systemBand: Math.round(mBox.y / 60),
         };
       }
       if (!playheadPos) return null;
@@ -510,47 +548,207 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         x,
         y1: mBox.y - 8,
         y2: mBox.y + mBox.h + 8,
-        measureId: mBox.measureId,
-        systemBand: Math.round(mBox.y / 60),
       };
-    }, [playheadPos, currentTimeMs, measureBoxes, measureTimeSpans, anchorsByMeasure]);
+    }, [showPlayhead, playheadPos, currentTimeMs, measureBoxes, measureTimeSpans, anchorsByMeasure]);
 
-    // Throttled Auto-Scroll Follow Playhead: smoothly centers the active system/measure while playing
-    const lastScrolledKeyRef = useRef<string>('');
-    const lastScrollAtRef = useRef<number>(0);
+    // Latest layout data ref for zero-React-render 60fps imperative updates
+    const liveDataRef = useRef({
+      showPlayhead,
+      followPlayhead,
+      pageNumber,
+      measureBoxes,
+      measureTimeSpans,
+      anchorsByMeasure,
+      pageTimeBounds,
+      hitBoxMap,
+    });
+    liveDataRef.current = {
+      showPlayhead,
+      followPlayhead,
+      pageNumber,
+      measureBoxes,
+      measureTimeSpans,
+      anchorsByMeasure,
+      pageTimeBounds,
+      hitBoxMap,
+    };
+
+    const wasVisibleRef = useRef(false);
+    const lastGlowKeyRef = useRef('');
+    const lastScrolledKeyRef = useRef('');
+    const lastScrollAtRef = useRef(0);
+
+    // Sync imperative SVG playhead & clear active glows whenever paused or seeking
     useEffect(() => {
-      if (!isPlaying || !followPlayhead || !playheadCoords) return;
-      const scrollKey = `${pageNumber}:${playheadCoords.systemBand}`;
-      const now = performance.now();
-      if (scrollKey === lastScrolledKeyRef.current && now - lastScrollAtRef.current < 1500) {
-        return;
-      }
-      const host = svgHostRef.current;
-      const measEl = host?.querySelector<Element>(`g.measure[id="${CSS.escape(playheadCoords.measureId)}"]`);
-      const targetEl = measEl ?? pageBoxRef.current;
-      if (!targetEl || typeof targetEl.scrollIntoView !== 'function') return;
-
-      const rect = targetEl.getBoundingClientRect();
-      const viewportH = window.innerHeight || 900;
-      const comfortablyVisible = rect.top >= 120 && rect.bottom <= viewportH - 140;
-      if (!comfortablyVisible || scrollKey !== lastScrolledKeyRef.current) {
-        lastScrolledKeyRef.current = scrollKey;
-        lastScrollAtRef.current = now;
-        if (!comfortablyVisible) {
-          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (isPlaying) return;
+      lastScrolledKeyRef.current = '';
+      if (lastGlowKeyRef.current !== '') {
+        lastGlowKeyRef.current = '';
+        for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
+          const rect = activeGlowRectRefs.current[i];
+          if (rect) rect.setAttribute('visibility', 'hidden');
         }
       }
-    }, [isPlaying, followPlayhead, playheadCoords, pageNumber]);
-
-    const activePlayingBoxes = useMemo(() => {
-      if (!isPlaying || !activeScoreNoteIds || activeScoreNoteIds.size === 0) return [];
-      const out: NoteHitBox[] = [];
-      for (const id of activeScoreNoteIds) {
-        const hb = hitBoxMap.get(id);
-        if (hb) out.push(hb);
+      const grp = playheadGroupRef.current;
+      const line = playheadLineRef.current;
+      const cap = playheadCapRef.current;
+      if (staticPlayheadCoords && grp && line && cap) {
+        wasVisibleRef.current = true;
+        const xStr = staticPlayheadCoords.x.toFixed(2);
+        const y1Str = staticPlayheadCoords.y1.toFixed(2);
+        const y2Str = staticPlayheadCoords.y2.toFixed(2);
+        grp.setAttribute('opacity', '1');
+        line.setAttribute('x1', xStr);
+        line.setAttribute('x2', xStr);
+        line.setAttribute('y1', y1Str);
+        line.setAttribute('y2', y2Str);
+        line.setAttribute('stroke-width', '1.8');
+        line.setAttribute('opacity', '0.65');
+        cap.setAttribute(
+          'points',
+          `${(staticPlayheadCoords.x - 5).toFixed(2)},${(staticPlayheadCoords.y1 - 4).toFixed(2)} ${(staticPlayheadCoords.x + 5).toFixed(2)},${(staticPlayheadCoords.y1 - 4).toFixed(2)} ${xStr},${(staticPlayheadCoords.y1 + 4).toFixed(2)}`,
+        );
+      } else if (grp) {
+        wasVisibleRef.current = false;
+        grp.setAttribute('opacity', '0');
       }
-      return out;
-    }, [isPlaying, activeScoreNoteIds, hitBoxMap]);
+    }, [isPlaying, staticPlayheadCoords]);
+
+    // Register O(1) imperative 60fps updater with InteractiveScoreView's single shared rAF loop
+    useEffect(() => {
+      const updater: PagePlayheadUpdater = (tMs, activeIds, activeKey) => {
+        const data = liveDataRef.current;
+        const bounds = data.pageTimeBounds;
+        const grp = playheadGroupRef.current;
+
+        // O(1) fast-path skip for off-screen pages
+        if (
+          !data.showPlayhead ||
+          !bounds ||
+          !data.measureTimeSpans ||
+          tMs < bounds.minMs - 200 ||
+          tMs > bounds.maxMs + 200
+        ) {
+          if (wasVisibleRef.current) {
+            wasVisibleRef.current = false;
+            if (grp) grp.setAttribute('opacity', '0');
+            if (lastGlowKeyRef.current !== '') {
+              lastGlowKeyRef.current = '';
+              for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
+                const rect = activeGlowRectRefs.current[i];
+                if (rect) rect.setAttribute('visibility', 'hidden');
+              }
+            }
+          }
+          return;
+        }
+
+        const mBox = findActiveMeasureForTimeMs(
+          tMs,
+          data.measureBoxes,
+          data.measureTimeSpans,
+          data.anchorsByMeasure,
+        );
+        if (!mBox) {
+          if (wasVisibleRef.current) {
+            wasVisibleRef.current = false;
+            if (grp) grp.setAttribute('opacity', '0');
+            if (lastGlowKeyRef.current !== '') {
+              lastGlowKeyRef.current = '';
+              for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
+                const rect = activeGlowRectRefs.current[i];
+                if (rect) rect.setAttribute('visibility', 'hidden');
+              }
+            }
+          }
+          return;
+        }
+
+        const anchors = data.anchorsByMeasure.get(mBox.measureNumber) ?? [];
+        const x = interpolateMeasurePlayheadX(tMs, mBox, anchors);
+        const y1 = mBox.y - 8;
+        const y2 = mBox.y + mBox.h + 8;
+
+        wasVisibleRef.current = true;
+        if (grp) grp.setAttribute('opacity', '1');
+        const line = playheadLineRef.current;
+        if (line) {
+          const xStr = x.toFixed(2);
+          line.setAttribute('x1', xStr);
+          line.setAttribute('x2', xStr);
+          line.setAttribute('y1', y1.toFixed(2));
+          line.setAttribute('y2', y2.toFixed(2));
+          line.setAttribute('stroke-width', '2.6');
+          line.setAttribute('opacity', '0.95');
+        }
+        const cap = playheadCapRef.current;
+        if (cap) {
+          cap.setAttribute(
+            'points',
+            `${(x - 5).toFixed(2)},${(y1 - 4).toFixed(2)} ${(x + 5).toFixed(2)},${(y1 - 4).toFixed(2)} ${x.toFixed(2)},${(y1 + 4).toFixed(2)}`,
+          );
+        }
+
+        // Update pre-allocated pool of active-note glow rects ONLY when sounding notes change
+        if (activeKey !== lastGlowKeyRef.current) {
+          lastGlowKeyRef.current = activeKey;
+          const pad = 5.5;
+          let slot = 0;
+          for (let i = 0; i < activeIds.length && slot < MAX_ACTIVE_GLOWS; i++) {
+            const hb = data.hitBoxMap.get(activeIds[i]);
+            if (!hb) continue;
+            const rect = activeGlowRectRefs.current[slot];
+            if (rect) {
+              const accent = hb.staff === 1 ? '#3DB8A8' : '#E5A93C';
+              const fill =
+                hb.staff === 1 ? 'rgba(61, 184, 168, 0.34)' : 'rgba(229, 169, 60, 0.34)';
+              rect.setAttribute('x', (hb.headX - pad).toFixed(1));
+              rect.setAttribute('y', (hb.headY - pad).toFixed(1));
+              rect.setAttribute('width', (hb.headW + pad * 2).toFixed(1));
+              rect.setAttribute('height', (hb.headH + pad * 2).toFixed(1));
+              rect.setAttribute('fill', fill);
+              rect.setAttribute('stroke', accent);
+              rect.setAttribute('data-note-id', hb.noteId);
+              rect.setAttribute('visibility', 'visible');
+            }
+            slot++;
+          }
+          for (let i = slot; i < MAX_ACTIVE_GLOWS; i++) {
+            const rect = activeGlowRectRefs.current[i];
+            if (rect) rect.setAttribute('visibility', 'hidden');
+          }
+        }
+
+        // Throttled follow-playhead auto-scroll: only triggers when entering a new system line
+        if (data.followPlayhead) {
+          const systemBand = Math.round(mBox.y / 60);
+          const scrollKey = `${data.pageNumber}:${systemBand}`;
+          if (scrollKey !== lastScrolledKeyRef.current) {
+            const now = performance.now();
+            if (now - lastScrollAtRef.current >= 400) {
+              lastScrolledKeyRef.current = scrollKey;
+              lastScrollAtRef.current = now;
+              const host = svgHostRef.current;
+              const measEl = host?.querySelector<Element>(
+                `g.measure[id="${CSS.escape(mBox.measureId)}"]`,
+              );
+              const targetEl = measEl ?? pageBoxRef.current;
+              if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+                const rect = targetEl.getBoundingClientRect();
+                const viewportH = window.innerHeight || 900;
+                const comfortablyVisible = rect.top >= 120 && rect.bottom <= viewportH - 140;
+                if (!comfortablyVisible) {
+                  targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+              }
+            }
+          }
+        }
+      };
+
+      registerPageUpdater(pageIndex, updater);
+      return () => registerPageUpdater(pageIndex, null);
+    }, [pageIndex, registerPageUpdater]);
 
     const dragLabel = dragState
       ? formatSpelledPitch(
@@ -678,51 +876,50 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                   </g>
                 ))}
 
-              {/* 60fps Audio-Synced Playback Playhead */}
-              {playheadCoords && (
-                <g className="playback-playhead" data-testid="score-playhead">
-                  <line
-                    x1={playheadCoords.x}
-                    y1={playheadCoords.y1}
-                    x2={playheadCoords.x}
-                    y2={playheadCoords.y2}
-                    stroke="#E5A93C"
-                    strokeWidth={isPlaying ? 2.6 : 1.8}
-                    opacity={isPlaying ? 0.95 : 0.65}
-                  />
-                  <polygon
-                    points={`${playheadCoords.x - 5},${playheadCoords.y1 - 4} ${playheadCoords.x + 5},${playheadCoords.y1 - 4} ${playheadCoords.x},${playheadCoords.y1 + 4}`}
-                    fill="#E5A93C"
-                  />
-                </g>
-              )}
+              {/* 60fps Audio-Synced Playback Playhead (updated imperatively via refs, zero React renders) */}
+              <g
+                ref={playheadGroupRef}
+                className="playback-playhead"
+                data-testid="score-playhead"
+                opacity={staticPlayheadCoords ? 1 : 0}
+              >
+                <line
+                  ref={playheadLineRef}
+                  x1={staticPlayheadCoords?.x ?? 0}
+                  y1={staticPlayheadCoords?.y1 ?? 0}
+                  x2={staticPlayheadCoords?.x ?? 0}
+                  y2={staticPlayheadCoords?.y2 ?? 0}
+                  stroke="#E5A93C"
+                  strokeWidth={isPlaying ? 2.6 : 1.8}
+                  opacity={isPlaying ? 0.95 : 0.65}
+                />
+                <polygon
+                  ref={playheadCapRef}
+                  points={
+                    staticPlayheadCoords
+                      ? `${staticPlayheadCoords.x - 5},${staticPlayheadCoords.y1 - 4} ${staticPlayheadCoords.x + 5},${staticPlayheadCoords.y1 - 4} ${staticPlayheadCoords.x},${staticPlayheadCoords.y1 + 4}`
+                      : '0,0 0,0 0,0'
+                  }
+                  fill="#E5A93C"
+                />
+              </g>
 
-              {/* Real-Time Sounding Note Glow (highlights exact chord/notes sounding in audio) */}
-              {activePlayingBoxes.map((hb) => {
-                const pad = 5.5;
-                const accent = hb.staff === 1 ? '#3DB8A8' : '#E5A93C';
-                const fill =
-                  hb.staff === 1 ? 'rgba(61, 184, 168, 0.34)' : 'rgba(229, 169, 60, 0.34)';
-                return (
-                  <g
-                    key={`playing-${hb.noteId}`}
+              {/* Pre-allocated Real-Time Sounding Note Glow Pool (zero DOM churn / zero React renders) */}
+              <g className="active-playing-notes-pool">
+                {GLOW_POOL_INDICES.map((slot) => (
+                  <rect
+                    key={`glow-slot-${slot}`}
+                    ref={(el) => {
+                      activeGlowRectRefs.current[slot] = el;
+                    }}
                     className="active-playing-note"
                     data-testid="active-playing-note"
-                    data-note-id={hb.noteId}
-                  >
-                    <rect
-                      x={hb.headX - pad}
-                      y={hb.headY - pad}
-                      width={hb.headW + pad * 2}
-                      height={hb.headH + pad * 2}
-                      rx={7}
-                      fill={fill}
-                      stroke={accent}
-                      strokeWidth={2.2}
-                    />
-                  </g>
-                );
-              })}
+                    rx={7}
+                    strokeWidth={2.2}
+                    visibility="hidden"
+                  />
+                ))}
+              </g>
 
               {/* Confidence Audit Halos (amber ring on borderline detections) */}
               {showConfidenceOverlay &&
@@ -876,7 +1073,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
 
 SingleScorePage.displayName = 'SingleScorePage';
 
-export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
+export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = React.memo(({
   score,
   pages,
   isRendering,
@@ -889,7 +1086,9 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
   hoveredNoteId,
   playheadPos,
   currentTimeMs,
-  activeScoreNoteIds,
+  showPlayhead = true,
+  getPlayheadMs,
+  getActiveScoreNoteIds,
   timeMap,
   isPlaying = false,
   followPlayhead = true,
@@ -904,6 +1103,41 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
   onAuditionPitch,
   onUpdateMetadata,
 }) => {
+  // Compute measure time spans ONCE across the whole score instead of once per page
+  const measureTimeSpans = useMemo(
+    () => (timeMap ? buildMeasureTimeSpans(score, timeMap) : null),
+    [score, timeMap],
+  );
+
+  // Single shared 60fps rAF ticker driving all pages imperatively with ZERO React re-renders
+  const pageUpdatersRef = useRef<Map<number, PagePlayheadUpdater>>(new Map());
+  const registerPageUpdater = useCallback(
+    (pageIndex: number, updater: PagePlayheadUpdater | null) => {
+      if (updater) {
+        pageUpdatersRef.current.set(pageIndex, updater);
+      } else {
+        pageUpdatersRef.current.delete(pageIndex);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!isPlaying || !showPlayhead || !getPlayheadMs) return;
+    let rafId = 0;
+    const tick = () => {
+      const tMs = getPlayheadMs();
+      const activeIds = getActiveScoreNoteIds ? getActiveScoreNoteIds(tMs) : EMPTY_ACTIVE_IDS;
+      const activeKey = activeIds.length > 0 ? activeIds.join(',') : '';
+      for (const updater of pageUpdatersRef.current.values()) {
+        updater(tMs, activeIds, activeKey);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, showPlayhead, getPlayheadMs, getActiveScoreNoteIds]);
+
   const pageGroups = useMemo(() => {
     if (!facingPages) {
       return pages.map((svg, idx) => [{ svg, idx }]);
@@ -960,10 +1194,12 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
               hoveredNoteId={hoveredNoteId}
               playheadPos={playheadPos}
               currentTimeMs={currentTimeMs}
-              activeScoreNoteIds={activeScoreNoteIds}
+              showPlayhead={showPlayhead}
+              measureTimeSpans={measureTimeSpans}
               timeMap={timeMap}
               isPlaying={isPlaying}
               followPlayhead={followPlayhead}
+              registerPageUpdater={registerPageUpdater}
               noteLookup={noteLookup}
               perfNoteLookup={perfNoteLookup}
               linkedPartnerNoteIds={linkedPartnerNoteIds}
@@ -980,4 +1216,6 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = ({
       ))}
     </div>
   );
-};
+});
+
+InteractiveScoreView.displayName = 'InteractiveScoreView';

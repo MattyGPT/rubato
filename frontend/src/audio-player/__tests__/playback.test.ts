@@ -3,6 +3,7 @@ import type { TempoMap } from '@rubato/schema';
 import { getBundledNocturneBundle } from '@/data/nocturneFixture';
 import {
   MAX_PEDAL_SUSTAIN_MS,
+  MAX_POLYPHONY,
   PianoSynth,
   PlaybackEngine,
   TimeMap,
@@ -641,6 +642,278 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     expect(c4FirstDry.effectiveOffsetMs).toBeCloseTo(c4FirstDry.offsetMs, 1);
     expect(c4SecondDry.effectiveOffsetMs).toBeCloseTo(c4SecondDry.offsetMs, 1);
 
+    engine.dispose();
+  });
+
+  it('handles a 260-measure / 2,600-note dense pedaled score in < 50 ms across 200 scheduler ticks and enforces <= 48 active voices', () => {
+    // Reusable running mock AudioContext with controllable hardware clock
+    let ctxTime = 0;
+    const makeParam = (initial = 1) => ({
+      value: initial,
+      setValueAtTime: () => {},
+      setTargetAtTime: () => {},
+      linearRampToValueAtTime: () => {},
+      exponentialRampToValueAtTime: () => {},
+      cancelScheduledValues: () => {},
+    });
+    const makeNode = () => ({
+      connect: () => {},
+      disconnect: () => {},
+    });
+    const mockCtx = {
+      state: 'running' as AudioContextState,
+      get currentTime() {
+        return ctxTime;
+      },
+      sampleRate: 48000,
+      destination: makeNode(),
+      resume: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+      createGain: () => ({ ...makeNode(), gain: makeParam(1) }),
+      createBiquadFilter: () => ({
+        ...makeNode(),
+        type: 'lowpass',
+        frequency: makeParam(1000),
+        Q: makeParam(1),
+        gain: makeParam(0),
+      }),
+      createDynamicsCompressor: () => ({
+        ...makeNode(),
+        threshold: makeParam(-6),
+        knee: makeParam(10),
+        ratio: makeParam(6),
+        attack: makeParam(0.002),
+        release: makeParam(0.12),
+      }),
+      createStereoPanner: () => ({ ...makeNode(), pan: makeParam(0) }),
+      createConvolver: () => ({ ...makeNode(), buffer: null }),
+      createPeriodicWave: () => ({}),
+      createBuffer: (ch: number, len: number, sr: number) => ({
+        numberOfChannels: ch,
+        length: len,
+        sampleRate: sr,
+        duration: len / sr,
+        getChannelData: () => new Float32Array(len),
+      }),
+      createBufferSource: () => ({
+        ...makeNode(),
+        buffer: null,
+        playbackRate: makeParam(1),
+        loop: false,
+        loopStart: 0,
+        loopEnd: 0,
+        start: () => {},
+        stop: () => {},
+      }),
+      createOscillator: () => ({
+        ...makeNode(),
+        type: 'sine',
+        frequency: makeParam(440),
+        detune: makeParam(0),
+        onended: null as (() => void) | null,
+        setPeriodicWave: () => {},
+        start: () => {},
+        stop: () => {},
+      }),
+    } as unknown as AudioContext;
+
+    // 1. Direct PianoSynth polyphony cap test: 200 sustained notes under active pedal + 200 future-released notes
+    const synth = new PianoSynth(mockCtx);
+    synth.setSustainPedal(127, 0);
+    let maxObservedVoices = 0;
+    for (let i = 0; i < 200; i++) {
+      const key = `sustained_${i}`;
+      const startSec = i * 0.015;
+      ctxTime = startSec;
+      synth.noteOn(key, 36 + (i % 60), 86, i % 2 === 0 ? 'RH' : 'LH', startSec, 5.5);
+      synth.noteOff(key, startSec + 0.12, false); // Held by CC64 pedal
+      maxObservedVoices = Math.max(maxObservedVoices, synth.getActiveVoiceCount());
+    }
+    expect(maxObservedVoices).toBeLessThanOrEqual(MAX_POLYPHONY);
+    expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(48);
+
+    // Also test PlaybackEngine's exact scheduling pattern: noteOn + future ignoreSustain=true noteOff
+    synth.allNotesOff(true);
+    ctxTime = 10;
+    for (let i = 0; i < 200; i++) {
+      const key = `sched_${i}`;
+      const startSec = 10 + i * 0.01;
+      synth.noteOn(key, 36 + (i % 60), 90, i % 2 === 0 ? 'RH' : 'LH', startSec, 6.0);
+      synth.noteOff(key, startSec + 6.0, true);
+      expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(48);
+    }
+    synth.dispose();
+
+    // Verify allNotesOff() cancels future gain automation & stops oscillators even when
+    // a voice already had a future pre-scheduled noteOff(key, futureSec, true)
+    let cancelCalls = 0;
+    const stopTimes: number[] = [];
+    const trackingCtx = {
+      ...mockCtx,
+      get currentTime() {
+        return ctxTime;
+      },
+      createGain: () => ({
+        ...makeNode(),
+        gain: {
+          ...makeParam(1),
+          cancelScheduledValues: () => {
+            cancelCalls++;
+          },
+        },
+      }),
+      createOscillator: () => ({
+        ...makeNode(),
+        type: 'sine',
+        frequency: makeParam(440),
+        detune: makeParam(0),
+        onended: null as (() => void) | null,
+        setPeriodicWave: () => {},
+        start: () => {},
+        stop: (when?: number) => {
+          if (typeof when === 'number') stopTimes.push(when);
+        },
+      }),
+    } as unknown as AudioContext;
+    ctxTime = 2.0;
+    const stopSynth = new PianoSynth(trackingCtx);
+    stopSynth.noteOn('pedaled_note', 60, 88, 'RH', 2.0, 6.0);
+    stopSynth.noteOff('pedaled_note', 8.0, true); // pre-scheduled 6s in the future
+    const cancelsBeforeStop = cancelCalls;
+    const stopsBeforeStop = stopTimes.length;
+    ctxTime = 2.5;
+    stopSynth.allNotesOff(false);
+    expect(stopSynth.getActiveVoiceCount()).toBe(0);
+    // Must cancel the future 8.0s gain ramp and re-stop all 3 oscillators near 2.5s (not 8.0s)
+    expect(cancelCalls).toBeGreaterThan(cancelsBeforeStop);
+    expect(stopTimes.length).toBeGreaterThanOrEqual(stopsBeforeStop + 3);
+    const recentStops = stopTimes.slice(stopsBeforeStop);
+    for (const st of recentStops) {
+      expect(st).toBeLessThan(3.0);
+    }
+    stopSynth.dispose();
+
+    // 2. Synthesize a 260-measure / 2,600-note dense pedaled ProjectBundle (like Velvet Pitch)
+    const baseBundle = structuredClone(getBundledNocturneBundle());
+    const ppq = 960;
+    const measureTicks = ppq * 4;
+    const numMeasures = 260;
+    const notesPerMeasure = 10; // 2,600 total notes
+    const pitches: Array<{ step: 'C' | 'D' | 'E' | 'F' | 'G' | 'A' | 'B'; alter: 0 | -1; octave: number }> = [
+      { step: 'C', alter: 0, octave: 3 },
+      { step: 'G', alter: 0, octave: 3 },
+      { step: 'E', alter: -1, octave: 4 },
+      { step: 'G', alter: 0, octave: 4 },
+      { step: 'C', alter: 0, octave: 5 },
+      { step: 'D', alter: 0, octave: 5 },
+      { step: 'E', alter: -1, octave: 5 },
+      { step: 'F', alter: 0, octave: 5 },
+      { step: 'G', alter: 0, octave: 5 },
+      { step: 'B', alter: -1, octave: 4 },
+    ];
+
+    baseBundle.performance = null;
+    baseBundle.musicality = null;
+    baseBundle.score.ppq = ppq;
+    baseBundle.score.measures = [];
+    baseBundle.score.spanners = [];
+
+    for (let m = 1; m <= numMeasures; m++) {
+      const notes = [];
+      for (let k = 0; k < notesPerMeasure; k++) {
+        const onsetTick = Math.floor((k / notesPerMeasure) * measureTicks);
+        const pitch = pitches[(m + k) % pitches.length];
+        notes.push({
+          noteId: `m${m}_n${k}`,
+          sourcePerfNoteIds: [],
+          pitch,
+          accidentalDisplay: 'auto' as const,
+          onsetTick,
+          durationTicks: 480,
+          notatedDuration: 'eighth' as const,
+          dots: 0 as const,
+          tupletId: null,
+          grace: null,
+          staff: (k < 3 ? 2 : 1) as 1 | 2,
+          voice: 1 as const,
+          chordGroupId: null,
+          tieStart: false,
+          tieStop: false,
+          stemDirection: 'auto' as const,
+          articulations: [],
+          fingering: null,
+          playbackVelocity: 82,
+          userPinned: false,
+        });
+      }
+      baseBundle.score.measures.push({
+        measureId: `meas_${m}`,
+        measureNumber: m,
+        durationTicks: measureTicks,
+        timeSignature: m === 1 ? { numerator: 4, denominator: 4 } : null,
+        keySignature: m === 1 ? { fifths: -3, mode: 'minor' } : null,
+        clefChanges: [],
+        notes,
+        rests: [],
+        tuplets: [],
+        dynamics: [],
+        directions: [],
+        chordSymbols: [],
+        barlineRight: 'single',
+        systemBreakBefore: false,
+        pageBreakBefore: false,
+        userPinned: false,
+      });
+
+      // Continuous long sustain pedal spans every 2 bars (overlapping dense pedaling)
+      if (m % 2 === 1 && m + 1 <= numMeasures) {
+        baseBundle.score.spanners.push({
+          spannerId: `ped_${m}`,
+          kind: 'pedal',
+          staff: 2,
+          voice: null,
+          startMeasure: m,
+          startTick: 0,
+          endMeasure: m + 1,
+          endTick: measureTicks - 120,
+          startNoteId: null,
+          endNoteId: null,
+          pedalStyle: 'pedstar',
+        });
+      }
+    }
+
+    ctxTime = 0;
+    const engine = new PlaybackEngine(mockCtx);
+    const t0 = performance.now();
+    engine.loadProject(baseBundle);
+    expect(engine.getScheduledNotes().length).toBe(numMeasures * notesPerMeasure);
+
+    engine.play();
+    // Drive 200 scheduler ticks across 40 seconds of dense pedaled music
+    let maxEngineVoices = 0;
+    for (let tick = 1; tick <= 200; tick++) {
+      ctxTime = tick * 0.2;
+      engine.stepSchedulerTick();
+      maxEngineVoices = Math.max(maxEngineVoices, engine.getPianoSynth().getActiveVoiceCount());
+    }
+    const elapsedMs = performance.now() - t0;
+    console.log(
+      `[PlaybackEngine Benchmark] ${numMeasures} bars / ${numMeasures * notesPerMeasure} notes + 200 scheduler ticks = ${elapsedMs.toFixed(2)}ms | maxVoices=${maxEngineVoices}/${MAX_POLYPHONY}`,
+    );
+
+    // Prove O(1) cursor scheduler & O(N log P) loadProject stay well under 50 ms total
+    expect(elapsedMs).toBeLessThan(50);
+    // Prove PianoSynth voice count never exceeds MAX_POLYPHONY (48) during dense pedaled playback
+    expect(maxEngineVoices).toBeLessThanOrEqual(48);
+
+    // Verify O(log N + K) getActiveNotes() returns accurate sounding notes mid-song
+    const midSongMs = engine.getScheduledNotes()[1300].onsetMs + 10;
+    const activeMid = engine.getActiveNotes(midSongMs);
+    expect(activeMid.length).toBeGreaterThan(0);
+    expect(activeMid.some((n) => n.id === engine.getScheduledNotes()[1300].id)).toBe(true);
+
+    engine.stop();
     engine.dispose();
   });
 });

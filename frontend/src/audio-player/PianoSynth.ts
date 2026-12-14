@@ -15,8 +15,11 @@ interface ActiveVoice {
   pitchMidi: number;
   hand: Hand;
   startedAtSec: number;
+  scheduledReleaseSec: number | null;
   released: boolean;
   sustained: boolean;
+  stolen: boolean;
+  cleanedUp: boolean;
   oscA: OscillatorNode;
   oscB: OscillatorNode;
   oscSub?: OscillatorNode;
@@ -26,7 +29,8 @@ interface ActiveVoice {
   cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
-const MAX_POLYPHONY = 48;
+export const MAX_POLYPHONY = 48;
+const VOICE_STEAL_FADE_SEC = 0.025;
 const SUSTAIN_THRESHOLD = 64;
 
 /**
@@ -433,25 +437,36 @@ export class PianoSynth {
     // Re-trigger same key cleanly if already sounding
     const existing = this.voices.get(voiceKey);
     if (existing) {
-      this.releaseVoice(voiceKey, existing, startSec, 0.025);
+      this.stealVoice(voiceKey, existing, startSec, VOICE_STEAL_FADE_SEC);
     }
 
-    // Steal oldest voice if exceeding polyphony budget
-    if (this.voices.size >= MAX_POLYPHONY) {
-      let oldestKey: string | null = null;
-      let oldestTime = Number.POSITIVE_INFINITY;
+    // Enforce strict MAX_POLYPHONY (48) cap via soft voice stealing:
+    // prefer already-released / sustained voices first, then oldest active voice,
+    // fading out over 25 ms and immediately freeing the slot so dense pedaled passages
+    // never accumulate unbounded Web Audio nodes.
+    while (this.voices.size >= MAX_POLYPHONY) {
+      let victimKey: string | null = null;
+      let victimVoice: ActiveVoice | null = null;
+      let victimPriority = -1; // 1 = released/sustained, 0 = active
+      let victimSortTime = Number.POSITIVE_INFINITY;
+
       for (const [k, v] of this.voices.entries()) {
-        if (v.startedAtSec < oldestTime) {
-          oldestTime = v.startedAtSec;
-          oldestKey = k;
+        const priority = v.released || v.sustained ? 1 : 0;
+        const sortTime =
+          v.released && v.scheduledReleaseSec !== null ? v.scheduledReleaseSec : v.startedAtSec;
+        if (
+          priority > victimPriority ||
+          (priority === victimPriority && sortTime < victimSortTime)
+        ) {
+          victimPriority = priority;
+          victimSortTime = sortTime;
+          victimKey = k;
+          victimVoice = v;
         }
       }
-      if (oldestKey) {
-        const victim = this.voices.get(oldestKey);
-        if (victim) {
-          this.releaseVoice(oldestKey, victim, startSec, 0.03);
-        }
-      }
+
+      if (!victimKey || !victimVoice) break;
+      this.stealVoice(victimKey, victimVoice, startSec, VOICE_STEAL_FADE_SEC);
     }
 
     // Compute exact frequency at A4=440 and apply A4 micro-tuning via detune cents
@@ -586,8 +601,11 @@ export class PianoSynth {
       pitchMidi: clampedMidi,
       hand,
       startedAtSec: startSec,
+      scheduledReleaseSec: null,
       released: false,
       sustained: false,
+      stolen: false,
+      cleanedUp: false,
       oscA,
       oscB,
       oscSub,
@@ -597,13 +615,26 @@ export class PianoSynth {
       cleanupTimer: null,
     };
 
-    const delayMs = Math.max(100, (naturalStopSec - ctx.currentTime) * 1000 + 80);
-    voice.cleanupTimer = setTimeout(() => {
+    const finalizeVoice = () => {
+      if (voice.cleanupTimer) {
+        clearTimeout(voice.cleanupTimer);
+        voice.cleanupTimer = null;
+      }
       if (this.voices.get(voiceKey) === voice) {
         this.voices.delete(voiceKey);
       }
       this.disconnectVoiceNodes(voice);
-    }, delayMs);
+    };
+
+    // Promptly clean up voices as soon as Web Audio finishes playback
+    try {
+      oscA.onended = finalizeVoice;
+    } catch {
+      // Mock oscillator without onended property
+    }
+
+    const delayMs = Math.max(100, (naturalStopSec - ctx.currentTime) * 1000 + 80);
+    voice.cleanupTimer = setTimeout(finalizeVoice, delayMs);
 
     this.voices.set(voiceKey, voice);
   }
@@ -638,13 +669,16 @@ export class PianoSynth {
     releaseTimeSec: number,
     releaseDurationSec?: number,
   ): void {
-    if (voice.released) return;
+    if (voice.released || voice.stolen) return;
     voice.released = true;
     voice.sustained = false;
+    voice.scheduledReleaseSec = releaseTimeSec;
 
     const ctx = this.ctx;
     if (!ctx) {
-      this.voices.delete(voiceKey);
+      if (this.voices.get(voiceKey) === voice) {
+        this.voices.delete(voiceKey);
+      }
       return;
     }
 
@@ -675,8 +709,58 @@ export class PianoSynth {
     }, msUntilClean);
   }
 
-  private disconnectVoiceNodes(voice: ActiveVoice): void {
+  /**
+   * Soft-steal a sounding, sustained, or future-scheduled voice with a fast 25 ms fade-out
+   * and immediately remove it from `this.voices` so active polyphony strictly stays <= MAX_POLYPHONY.
+   */
+  private stealVoice(
+    voiceKey: string,
+    voice: ActiveVoice,
+    atTimeSec: number,
+    fadeSec: number = VOICE_STEAL_FADE_SEC,
+  ): void {
+    if (this.voices.get(voiceKey) === voice) {
+      this.voices.delete(voiceKey);
+    }
+    if (voice.stolen) return;
+    voice.stolen = true;
+    voice.released = true;
+    voice.sustained = false;
+
+    const ctx = this.ctx;
+    if (!ctx) {
+      this.disconnectVoiceNodes(voice);
+      return;
+    }
+
+    const fadeStart = Math.max(ctx.currentTime, atTimeSec);
+    const stopSec = fadeStart + fadeSec + 0.01;
+
     try {
+      voice.ampGain.gain.cancelScheduledValues(fadeStart);
+      voice.ampGain.gain.setTargetAtTime(0.0001, fadeStart, fadeSec / 3.2);
+      voice.oscA.stop(stopSec);
+      voice.oscB.stop(stopSec);
+      voice.oscSub?.stop(stopSec);
+    } catch {
+      // Already stopped
+    }
+
+    if (voice.cleanupTimer) {
+      clearTimeout(voice.cleanupTimer);
+    }
+    const msUntilClean = Math.max(25, (stopSec - ctx.currentTime) * 1000 + 35);
+    voice.cleanupTimer = setTimeout(() => {
+      voice.cleanupTimer = null;
+      this.disconnectVoiceNodes(voice);
+    }, msUntilClean);
+  }
+
+  private disconnectVoiceNodes(voice: ActiveVoice): void {
+    if (voice.cleanedUp) return;
+    voice.cleanedUp = true;
+    try {
+      voice.oscA.onended = null;
       voice.oscA.disconnect();
       voice.oscB.disconnect();
       voice.oscSub?.disconnect();
@@ -688,13 +772,16 @@ export class PianoSynth {
   }
 
   /**
-   * Silence all currently sounding or sustained notes cleanly.
+   * Silence all currently sounding, sustained, or future-scheduled notes cleanly.
+   * Uses `stealVoice` so voices that already have a future scheduled `noteOff`
+   * (e.g. PlaybackEngine's pre-scheduled pedaled notes) still have their future gain
+   * ramps cancelled and oscillators stopped immediately on Pause / Stop / Seek / Loop.
    */
   public allNotesOff(immediate: boolean = false): void {
     const now = this.ctx?.currentTime ?? 0;
     const releaseDur = immediate ? 0.015 : 0.065;
-    for (const [key, voice] of this.voices.entries()) {
-      this.releaseVoice(key, voice, now, releaseDur);
+    for (const [key, voice] of [...this.voices.entries()]) {
+      this.stealVoice(key, voice, now, releaseDur);
     }
     this.voices.clear();
   }

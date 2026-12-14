@@ -141,7 +141,7 @@ export interface PlaybackState {
 export type PlaybackStateListener = (state: PlaybackState) => void;
 
 const SCHEDULER_INTERVAL_MS = 20;
-const LOOKAHEAD_SEC = 0.095;
+const LOOKAHEAD_SEC = 0.25;
 
 /**
  * Single-AudioContext master clock synchronizing Layer 0 Original Audio (TimeStretchPlayer)
@@ -162,6 +162,7 @@ export class PlaybackEngine {
 
   private timeMap: TimeMap = new TimeMap();
   private scheduledNotes: ScheduledPlaybackNote[] = [];
+  private prefixMaxOffsetMs: number[] = [];
   private pedalSpansMs: PedalSpanMs[] = [];
   private pedalEvents: PedalControlEvent[] = [];
   private scorePedalProjects = new Set<string>();
@@ -193,6 +194,8 @@ export class PlaybackEngine {
   private loadedTakeId: string | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private lastScheduledMs = -1;
+  private nextNoteCursor = 0;
+  private nextPedalCursor = 0;
   private scheduledVoiceKeys = new Set<string>();
 
   private listeners = new Set<PlaybackStateListener>();
@@ -417,25 +420,94 @@ export class PlaybackEngine {
       }
     }
 
-    // Compute exact pedal-sustained sounding release per note (with same-pitch re-strike clamp)
-    for (let i = 0; i < events.length; i++) {
+    // Compute exact pedal-sustained sounding release per note in O(N log P) time:
+    // 1) Reverse pass computes exact next strictly-greater same-pitch onset in O(N)
+    const nextSamePitchOnsets = new Float64Array(events.length);
+    nextSamePitchOnsets.fill(-1);
+    const lastOnsetByPitch = new Float64Array(128).fill(-1);
+    const prevDistinctOnsetByPitch = new Float64Array(128).fill(-1);
+    for (let i = events.length - 1; i >= 0; i--) {
       const ev = events[i];
-      let nextSamePitchOnsetMs: number | null = null;
-      for (let j = i + 1; j < events.length; j++) {
-        if (events[j].pitchMidi === ev.pitchMidi && events[j].onsetMs > ev.onsetMs) {
-          nextSamePitchOnsetMs = events[j].onsetMs;
-          break;
+      const p = ev.pitchMidi >= 0 && ev.pitchMidi < 128 ? ev.pitchMidi : -1;
+      if (p >= 0) {
+        const lastOn = lastOnsetByPitch[p];
+        if (lastOn >= 0) {
+          if (lastOn > ev.onsetMs) {
+            nextSamePitchOnsets[i] = lastOn;
+            prevDistinctOnsetByPitch[p] = lastOn;
+            lastOnsetByPitch[p] = ev.onsetMs;
+          } else {
+            // Simultaneous same-pitch onset: use previously recorded strictly-greater onset
+            nextSamePitchOnsets[i] = prevDistinctOnsetByPitch[p];
+          }
+        } else {
+          lastOnsetByPitch[p] = ev.onsetMs;
         }
       }
-      ev.effectiveOffsetMs = computePedalSustainedOffsetMs(
-        ev.onsetMs,
-        ev.offsetMs,
-        this.pedalSpansMs,
-        nextSamePitchOnsetMs,
-      );
+    }
+
+    // 2) Prefix-max endMs over sorted pedalSpansMs allows O(log P) lookup per note
+    const spans = this.pedalSpansMs;
+    const spanPrefixMaxEnd = new Float64Array(spans.length);
+    let maxSpanEnd = Number.NEGATIVE_INFINITY;
+    for (let s = 0; s < spans.length; s++) {
+      if (spans[s].endMs > maxSpanEnd) maxSpanEnd = spans[s].endMs;
+      spanPrefixMaxEnd[s] = maxSpanEnd;
+    }
+
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const nextOn = nextSamePitchOnsets[i] >= 0 ? nextSamePitchOnsets[i] : null;
+      if (spans.length === 0) {
+        ev.effectiveOffsetMs = Math.max(ev.onsetMs + 30, ev.offsetMs);
+        continue;
+      }
+      const dryOffMs = Math.max(ev.onsetMs + 30, ev.offsetMs);
+      // Binary search rightmost span with startMs <= dryOffMs
+      let lo = 0;
+      let hi = spans.length - 1;
+      let rightIdx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (spans[mid].startMs <= dryOffMs) {
+          rightIdx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      let sustainedEndMs = dryOffMs;
+      for (let s = rightIdx; s >= 0; s--) {
+        if (spanPrefixMaxEnd[s] <= dryOffMs) break;
+        const sp = spans[s];
+        if (sp.endMs > sp.startMs && sp.startMs <= dryOffMs && dryOffMs < sp.endMs) {
+          if (sp.endMs > sustainedEndMs) sustainedEndMs = sp.endMs;
+        }
+      }
+      if (sustainedEndMs > dryOffMs) {
+        sustainedEndMs = Math.min(sustainedEndMs, ev.onsetMs + MAX_PEDAL_SUSTAIN_MS);
+        if (nextOn !== null && nextOn > ev.onsetMs) {
+          const reStrikeCap = Math.max(ev.onsetMs + 30, nextOn - RE_STRIKE_GAP_MS);
+          sustainedEndMs = Math.min(sustainedEndMs, reStrikeCap);
+        }
+        ev.effectiveOffsetMs = Math.max(ev.onsetMs + 30, sustainedEndMs);
+      } else {
+        ev.effectiveOffsetMs = dryOffMs;
+      }
     }
 
     this.scheduledNotes = events;
+    const prefixMax = new Array<number>(events.length);
+    let runningMaxOffset = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < events.length; i++) {
+      if (events[i].offsetMs > runningMaxOffset) {
+        runningMaxOffset = events[i].offsetMs;
+      }
+      prefixMax[i] = runningMaxOffset;
+    }
+    this.prefixMaxOffsetMs = prefixMax;
+    this.nextNoteCursor = 0;
+    this.nextPedalCursor = 0;
 
     // Derive total duration from take, TimeMap, and last note release
     const lastNoteEndMs = events.reduce(
@@ -566,6 +638,7 @@ export class PlaybackEngine {
 
     this.isPlaying = true;
     this.lastScheduledMs = this.anchorPosMs - 0.001;
+    this.resetCursorsForMs(this.lastScheduledMs);
     this.scheduledVoiceKeys.clear();
     this.anchorWallSec = this.wallNowSec();
     this.applyCrossfadeGains();
@@ -599,6 +672,7 @@ export class PlaybackEngine {
           this.anchorWallSec = this.wallNowSec();
           this.clockMode = 'audio';
           this.lastScheduledMs = this.anchorPosMs - 0.001;
+          this.resetCursorsForMs(this.lastScheduledMs);
           this.scheduledVoiceKeys.clear();
           this.applyCrossfadeGains();
 
@@ -687,6 +761,7 @@ export class PlaybackEngine {
     this.anchorTimeSec = now;
     this.anchorWallSec = this.wallNowSec();
     this.lastScheduledMs = clamped - 0.001;
+    this.resetCursorsForMs(this.lastScheduledMs);
 
     if (this.isPlaying) {
       this.synth.setSustainPedal(0, now);
@@ -726,6 +801,7 @@ export class PlaybackEngine {
       this.synth.allNotesOff(false);
       this.scheduledVoiceKeys.clear();
       this.lastScheduledMs = currentMs - 0.001;
+      this.resetCursorsForMs(this.lastScheduledMs);
       this.runSchedulerTick();
     }
 
@@ -858,13 +934,33 @@ export class PlaybackEngine {
 
   /**
    * Return notes actively sounding at `atMs` (defaulting to current playhead)
-   * for live 88-key keyboard highlight & score note glow.
+   * for live 88-key keyboard highlight & score note glow in O(log N + K) time.
    */
   public getActiveNotes(atMs?: number): ActivePlaybackNote[] {
     const t = atMs ?? this.getCurrentTimeMs();
+    const notes = this.scheduledNotes;
+    if (notes.length === 0) return [];
+
+    // Binary search for rightmost index where onsetMs <= t
+    let lo = 0;
+    let hi = notes.length - 1;
+    let upperIdx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (notes[mid].onsetMs <= t) {
+        upperIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (upperIdx < 0) return [];
+
     const active: ActivePlaybackNote[] = [];
-    for (const note of this.scheduledNotes) {
-      if (note.onsetMs > t) break;
+    for (let i = upperIdx; i >= 0; i--) {
+      // Stop immediately once no earlier note can still be sounding at time t
+      if (this.prefixMaxOffsetMs[i] < t) break;
+      const note = notes[i];
       if (note.offsetMs >= t) {
         active.push({
           id: note.id,
@@ -875,6 +971,9 @@ export class PlaybackEngine {
           hand: note.hand,
         });
       }
+    }
+    if (active.length > 1) {
+      active.reverse();
     }
     return active;
   }
@@ -966,6 +1065,41 @@ export class PlaybackEngine {
     }
   }
 
+  /**
+   * Synchronously run a single scheduler lookahead tick (used internally and by perf benchmarks).
+   */
+  public stepSchedulerTick(): void {
+    this.runSchedulerTick();
+  }
+
+  private resetCursorsForMs(afterMs: number): void {
+    const notes = this.scheduledNotes;
+    let lo = 0;
+    let hi = notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (notes[mid].onsetMs <= afterMs) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    this.nextNoteCursor = lo;
+
+    const pedals = this.pedalEvents;
+    let pLo = 0;
+    let pHi = pedals.length;
+    while (pLo < pHi) {
+      const mid = (pLo + pHi) >>> 1;
+      if (pedals[mid].timeMs <= afterMs) {
+        pLo = mid + 1;
+      } else {
+        pHi = mid;
+      }
+    }
+    this.nextPedalCursor = pLo;
+  }
+
   private runSchedulerTick(): void {
     if (!this.isPlaying || this.disposed) return;
 
@@ -980,6 +1114,7 @@ export class PlaybackEngine {
       this.anchorTimeSec = nowSec;
       this.anchorWallSec = this.wallNowSec();
       this.lastScheduledMs = wrappedMs - 0.001;
+      this.resetCursorsForMs(this.lastScheduledMs);
       this.synth.setSustainPedal(0, nowSec);
       this.synth.allNotesOff(false);
       this.scheduledVoiceKeys.clear();
@@ -1013,10 +1148,24 @@ export class PlaybackEngine {
     const latencyCompSec = this.stretchPlayer.getLatencyMs() / 1000;
     const audioNowSec = this.ctx ? this.ctx.currentTime : nowSec;
 
-    // Schedule PianoSynth note-on & sample-accurate pedal-sustained note-off inside lookahead window
-    for (const note of this.scheduledNotes) {
-      if (note.onsetMs <= this.lastScheduledMs) continue;
-      if (note.onsetMs > effectiveEndMs) break;
+    // Advance pedal cursor monotonically in O(1) amortized time
+    const pedals = this.pedalEvents;
+    while (this.nextPedalCursor < pedals.length && pedals[this.nextPedalCursor].timeMs <= effectiveEndMs) {
+      this.nextPedalCursor++;
+    }
+
+    // Schedule PianoSynth note-on & sample-accurate pedal-sustained note-off in O(1) amortized time
+    const notes = this.scheduledNotes;
+    while (this.nextNoteCursor < notes.length) {
+      const note = notes[this.nextNoteCursor];
+      if (note.onsetMs <= this.lastScheduledMs) {
+        this.nextNoteCursor++;
+        continue;
+      }
+      if (note.onsetMs > effectiveEndMs) {
+        break;
+      }
+      this.nextNoteCursor++;
 
       const onSec =
         audioNowSec +
@@ -1056,12 +1205,21 @@ export class PlaybackEngine {
   }
 
   private getSustainValueAtMs(ms: number): number {
-    let val = 0;
-    for (const ev of this.pedalEvents) {
-      if (ev.timeMs > ms) break;
-      val = ev.value;
+    const pedals = this.pedalEvents;
+    if (pedals.length === 0) return 0;
+    let lo = 0;
+    let hi = pedals.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (pedals[mid].timeMs <= ms) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
-    return val;
+    return idx >= 0 ? pedals[idx].value : 0;
   }
 
   private wallNowSec(): number {

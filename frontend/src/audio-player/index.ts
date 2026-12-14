@@ -10,7 +10,7 @@ export {
   spelledPitchToMidi,
 } from './timeMap';
 
-export { PianoSynth, type HandMixSettings } from './PianoSynth';
+export { MAX_POLYPHONY, PianoSynth, type HandMixSettings } from './PianoSynth';
 
 export {
   MAX_PLAYBACK_RATE,

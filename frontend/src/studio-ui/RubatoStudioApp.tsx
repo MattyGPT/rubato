@@ -246,29 +246,46 @@ export const RubatoStudioApp: React.FC = () => {
     a4SyncEnabled,
   ]);
 
-  // Subscribe to PlaybackEngine state + drive 60fps rAF playhead cursor across all 3 views
+  const currentTimeMsRef = useRef(currentTimeMs);
+  currentTimeMsRef.current = currentTimeMs;
+  const wasPlayingRef = useRef(false);
+
+  // Subscribe to PlaybackEngine play/pause/stop state.
+  // ZERO 60 Hz Zustand updates during playback: playhead rendering runs imperatively via
+  // stable getPlayheadMs() / getActiveScoreNoteIds() refs across Score, Transport, Waveform & Piano Roll.
+  // Zustand currentTimeMs is only synced on pause, stop, seek, or playback end.
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || engine.isDisposed()) return;
     const unsub = engine.subscribe((st) => {
+      const prevPlaying = wasPlayingRef.current;
+      wasPlayingRef.current = st.isPlaying;
       setIsPlaying(st.isPlaying);
+      if (prevPlaying && !st.isPlaying) {
+        setCurrentTimeMs(st.currentTimeMs);
+      }
     });
     return unsub;
-  }, [setIsPlaying]);
+  }, [setIsPlaying, setCurrentTimeMs]);
 
-  useEffect(() => {
-    if (!isPlaying) return;
-    let rafId = 0;
-    const tick = () => {
-      const engine = engineRef.current;
-      if (engine) {
-        setCurrentTimeMs(engine.getCurrentTimeMs());
+  const getPlayheadMs = useCallback(
+    () => engineRef.current?.getCurrentTimeMs() ?? currentTimeMsRef.current,
+    [],
+  );
+
+  const getActiveScoreNoteIds = useCallback((atMs?: number): readonly string[] => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return [];
+    const activeNotes = engine.getActiveNotes(atMs);
+    if (activeNotes.length === 0) return [];
+    const ids: string[] = [];
+    for (const active of activeNotes) {
+      for (const sid of active.scoreNoteIds) {
+        ids.push(sid);
       }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, setCurrentTimeMs]);
+    }
+    return ids;
+  }, []);
 
   const timeMap = useMemo(
     () =>
@@ -285,9 +302,15 @@ export const RubatoStudioApp: React.FC = () => {
     [timeMap, currentTimeMs],
   );
 
-  const localBpm = useMemo(
-    () => timeMap.getTempoAtMs(currentTimeMs),
-    [timeMap, currentTimeMs],
+  const scorePlayheadPos = useMemo(
+    () =>
+      mode === 'score'
+        ? {
+            measureNumber: playheadMeasureBeat.measureNumber,
+            beat: playheadMeasureBeat.beat,
+          }
+        : null,
+    [mode, playheadMeasureBeat.measureNumber, playheadMeasureBeat.beat],
   );
 
   const linkageIndex = useMemo(() => buildLinkageIndex(activeProject), [activeProject]);
@@ -301,20 +324,6 @@ export const RubatoStudioApp: React.FC = () => {
     () => new Set(selectedDetail?.tiedPartnerNoteIds ?? []),
     [selectedDetail],
   );
-
-  // Real-time sounding ScoreNote IDs at the current playhead millisecond for glowing sheet-music highlight
-  const activeScoreNoteIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (!isPlaying) return ids;
-    const engine = engineRef.current;
-    if (!engine || engine.isDisposed()) return ids;
-    for (const active of engine.getActiveNotes(currentTimeMs)) {
-      for (const sid of active.scoreNoteIds) {
-        ids.add(sid);
-      }
-    }
-    return ids;
-  }, [isPlaying, currentTimeMs]);
 
   const handleAuditionPitch = useCallback((midi: number, hand: 'RH' | 'LH') => {
     engineRef.current?.auditionNote(midi, 82, 0.38, hand);
@@ -774,10 +783,9 @@ export const RubatoStudioApp: React.FC = () => {
           {/* M2/M3 Studio Transport Bar in Score & Edit Mode */}
           {mode === 'score' && (
             <TransportBar
-              measureNumber={playheadMeasureBeat.measureNumber}
-              beatInMeasure={playheadMeasureBeat.beat}
-              localBpm={localBpm}
+              timeMap={timeMap}
               detectedA4Hz={detectedA4Hz}
+              getPlayheadMs={getPlayheadMs}
               onTogglePlay={handleTogglePlay}
               onStop={handleStop}
             />
@@ -813,7 +821,7 @@ export const RubatoStudioApp: React.FC = () => {
                     durationMs={totalDurationMs}
                     audioDurationMs={activeTake?.durationMs}
                     currentTimeMs={currentTimeMs}
-                    getPlayheadMs={() => engineRef.current?.getCurrentTimeMs() ?? currentTimeMs}
+                    getPlayheadMs={getPlayheadMs}
                     isPlaying={isPlaying}
                     beatWarpMode={beatWarpMode}
                     loopEnabled={loopEnabled}
@@ -848,16 +856,11 @@ export const RubatoStudioApp: React.FC = () => {
                   inlineMetadataEditing={mode === 'engrave'}
                   selectedNoteId={selectedNoteId}
                   hoveredNoteId={hoveredNoteId}
-                  playheadPos={
-                    mode === 'score'
-                      ? {
-                          measureNumber: playheadMeasureBeat.measureNumber,
-                          beat: playheadMeasureBeat.beat,
-                        }
-                      : null
-                  }
+                  playheadPos={scorePlayheadPos}
                   currentTimeMs={mode === 'score' ? currentTimeMs : undefined}
-                  activeScoreNoteIds={mode === 'score' ? activeScoreNoteIds : undefined}
+                  showPlayhead={mode === 'score'}
+                  getPlayheadMs={getPlayheadMs}
+                  getActiveScoreNoteIds={getActiveScoreNoteIds}
                   timeMap={timeMap}
                   isPlaying={isPlaying}
                   followPlayhead={followPlayhead}
@@ -887,7 +890,7 @@ export const RubatoStudioApp: React.FC = () => {
                     timeMap={timeMap}
                     durationMs={totalDurationMs}
                     currentTimeMs={currentTimeMs}
-                    getPlayheadMs={() => engineRef.current?.getCurrentTimeMs() ?? currentTimeMs}
+                    getPlayheadMs={getPlayheadMs}
                     isPlaying={isPlaying}
                     selectedNoteId={selectedNoteId}
                     selectedPerfNoteId={selectedDetail?.primaryPerfNote?.perfNoteId ?? null}

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Activity,
   AudioWaveform,
@@ -14,13 +14,13 @@ import {
   Undo2,
   Volume2,
 } from 'lucide-react';
+import type { TimeMap } from '@/audio-player/timeMap';
 import { useStudioStore } from '@/store/useStudioStore';
 
 export interface TransportBarProps {
-  measureNumber: number;
-  beatInMeasure: number;
-  localBpm: number;
+  timeMap: TimeMap;
   detectedA4Hz: number;
+  getPlayheadMs?: () => number;
   onTogglePlay: () => void;
   onStop: () => void;
 }
@@ -35,16 +35,106 @@ function formatTimecode(ms: number): string {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}.${tenths}`;
 }
 
-export const TransportBar: React.FC<TransportBarProps> = ({
-  measureNumber,
-  beatInMeasure,
-  localBpm,
+/**
+ * Self-contained timecode LCD: updates DOM textContent via ref at ~15 Hz during playback
+ * so TransportBar and RubatoStudioApp trigger ZERO React re-renders while playing.
+ */
+const TransportTimecodeDisplay: React.FC<{
+  isPlaying: boolean;
+  timeMap: TimeMap;
+  getPlayheadMs?: () => number;
+}> = React.memo(({ isPlaying, timeMap, getPlayheadMs }) => {
+  const staticTimeMs = useStudioStore((s) => s.currentTimeMs);
+  const timecodeRef = useRef<HTMLSpanElement | null>(null);
+  const barBeatRef = useRef<HTMLSpanElement | null>(null);
+  const bpmRef = useRef<HTMLSpanElement | null>(null);
+
+  const staticMb = timeMap.audioMsToMeasureBeat(staticTimeMs);
+  const staticTcText = formatTimecode(staticTimeMs);
+  const staticBarText = `Bar ${staticMb.measureNumber}:${staticMb.beat.toFixed(1)}`;
+  const staticBpmText = `♩=${Math.round(timeMap.getTempoAtMs(staticTimeMs))}`;
+
+  // Keep DOM refs synchronized whenever paused/seeked state changes
+  useEffect(() => {
+    if (isPlaying) return;
+    if (timecodeRef.current && timecodeRef.current.textContent !== staticTcText) {
+      timecodeRef.current.textContent = staticTcText;
+    }
+    if (barBeatRef.current && barBeatRef.current.textContent !== staticBarText) {
+      barBeatRef.current.textContent = staticBarText;
+    }
+    if (bpmRef.current && bpmRef.current.textContent !== staticBpmText) {
+      bpmRef.current.textContent = staticBpmText;
+    }
+  }, [isPlaying, staticTcText, staticBarText, staticBpmText]);
+
+  // Imperative ~15 Hz rAF readout while playing — zero React state updates
+  useEffect(() => {
+    if (!isPlaying || !getPlayheadMs) return;
+    let rafId = 0;
+    let lastDrawAt = -100;
+    let lastTc = '';
+    let lastBar = '';
+    let lastBpm = '';
+
+    const updateReadout = (now: number) => {
+      if (now - lastDrawAt >= 66) {
+        lastDrawAt = now;
+        const ms = getPlayheadMs();
+        const tc = formatTimecode(ms);
+        if (tc !== lastTc && timecodeRef.current) {
+          lastTc = tc;
+          timecodeRef.current.textContent = tc;
+        }
+        const mb = timeMap.audioMsToMeasureBeat(ms);
+        const bar = `Bar ${mb.measureNumber}:${mb.beat.toFixed(1)}`;
+        if (bar !== lastBar && barBeatRef.current) {
+          lastBar = bar;
+          barBeatRef.current.textContent = bar;
+        }
+        const bpm = `♩=${Math.round(timeMap.getTempoAtMs(ms))}`;
+        if (bpm !== lastBpm && bpmRef.current) {
+          lastBpm = bpm;
+          bpmRef.current.textContent = bpm;
+        }
+      }
+      rafId = requestAnimationFrame(updateReadout);
+    };
+
+    rafId = requestAnimationFrame(updateReadout);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, timeMap, getPlayheadMs]);
+
+  return (
+    <div
+      className="flex items-center gap-2 rounded-md border border-[#2A2F3D] bg-[#0B0D11] px-2.5 py-1 font-mono-tabular text-[11px]"
+      data-testid="transport-readout"
+    >
+      <span ref={timecodeRef} className="text-[#FCFBF7]" data-testid="transport-timecode">
+        {staticTcText}
+      </span>
+      <span className="text-[#2A2F3D]">|</span>
+      <span ref={barBeatRef} className="text-[#E5A93C]">
+        {staticBarText}
+      </span>
+      <span className="hidden xl:inline text-[#2A2F3D]">|</span>
+      <span ref={bpmRef} className="hidden xl:inline text-[#8E96AA]">
+        {staticBpmText}
+      </span>
+    </div>
+  );
+});
+
+TransportTimecodeDisplay.displayName = 'TransportTimecodeDisplay';
+
+export const TransportBar: React.FC<TransportBarProps> = React.memo(({
+  timeMap,
   detectedA4Hz,
+  getPlayheadMs,
   onTogglePlay,
   onStop,
 }) => {
   const isPlaying = useStudioStore((s) => s.isPlaying);
-  const currentTimeMs = useStudioStore((s) => s.currentTimeMs);
   const playbackRate = useStudioStore((s) => s.playbackRate);
   const setPlaybackRate = useStudioStore((s) => s.setPlaybackRate);
   const abBlend = useStudioStore((s) => s.abBlend);
@@ -141,21 +231,12 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           </button>
         </div>
 
-        {/* Tabular Timecode & Bar:Beat LCD */}
-        <div
-          className="flex items-center gap-2 rounded-md border border-[#2A2F3D] bg-[#0B0D11] px-2.5 py-1 font-mono-tabular text-[11px]"
-          data-testid="transport-readout"
-        >
-          <span className="text-[#FCFBF7]" data-testid="transport-timecode">
-            {formatTimecode(currentTimeMs)}
-          </span>
-          <span className="text-[#2A2F3D]">|</span>
-          <span className="text-[#E5A93C]">
-            Bar {measureNumber}:{beatInMeasure.toFixed(1)}
-          </span>
-          <span className="hidden xl:inline text-[#2A2F3D]">|</span>
-          <span className="hidden xl:inline text-[#8E96AA]">♩={Math.round(localBpm)}</span>
-        </div>
+        {/* Tabular Timecode & Bar:Beat LCD (isolated imperative 15 Hz updater) */}
+        <TransportTimecodeDisplay
+          isPlaying={isPlaying}
+          timeMap={timeMap}
+          getPlayheadMs={getPlayheadMs}
+        />
 
         {/* Speed Selector */}
         <select
@@ -351,4 +432,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
       </div>
     </div>
   );
-};
+});
+
+TransportBar.displayName = 'TransportBar';
