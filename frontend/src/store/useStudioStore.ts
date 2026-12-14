@@ -25,6 +25,7 @@ import {
   copilotPolishApi,
   createProjectApi,
   deleteProjectApi,
+  getCopilotConfigApi,
   getProjectApi,
   listProjectsApi,
   requantizeProjectApi,
@@ -1766,7 +1767,10 @@ export const useStudioStore = create<StudioState>()(
 
     fetchProjectsFromBackend: async () => {
       try {
-        const list = await listProjectsApi();
+        const [list, copilotCfg] = await Promise.all([
+          listProjectsApi(),
+          getCopilotConfigApi().catch(() => null),
+        ]);
         if (list.length > 0) {
           const rememberedId = readRememberedProjectId();
           const targetId =
@@ -1783,6 +1787,15 @@ export const useStudioStore = create<StudioState>()(
             s.backendConnected = true;
             s.backendStatusText = 'Local Engine Connected';
             s.lastSavedIso = bundle.manifest.updatedAtIso;
+            if (copilotCfg?.settings) {
+              s.copilotSettings = { ...DEFAULT_COPILOT_SETTINGS, ...copilotCfg.settings };
+            }
+          });
+        } else if (copilotCfg?.settings) {
+          set((s) => {
+            s.backendConnected = true;
+            s.backendStatusText = 'Local Engine Connected';
+            s.copilotSettings = { ...DEFAULT_COPILOT_SETTINGS, ...copilotCfg.settings };
           });
         }
       } catch {

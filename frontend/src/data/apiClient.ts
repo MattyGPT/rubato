@@ -913,6 +913,13 @@ async function copilotJsonWithTimeout<T>(
   }
 }
 
+export async function getCopilotConfigApi(): Promise<{
+  settings: CopilotSettings;
+  hasApiKey: boolean;
+}> {
+  return apiJson<{ settings: CopilotSettings; hasApiKey: boolean }>('/api/copilot/config');
+}
+
 export async function updateCopilotConfigApi(
   settings: CopilotSettings,
   apiKey?: string,
