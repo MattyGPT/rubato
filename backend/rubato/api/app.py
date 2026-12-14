@@ -139,6 +139,15 @@ def create_app(
         seed_sample=cfg.seed_sample,
         sample_fixture_dir=sample_fixture_dir,
     )
+    if mount_extensions:
+        from rubato.copilot.providers import get_copilot_client
+        from rubato.copilot.router import load_persisted_copilot_settings
+
+        persisted_copilot = load_persisted_copilot_settings(library.data_dir)
+        if persisted_copilot is not None:
+            cfg.copilot = persisted_copilot
+        get_copilot_client().state.settings = cfg.copilot
+
     ws_hub = ProjectEventHub()
     dep_manager = DependencyInstallerManager()
 

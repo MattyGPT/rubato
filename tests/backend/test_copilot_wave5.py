@@ -560,3 +560,65 @@ def test_copilot_explicit_timeout_and_valid_audio_excerpt_encoding(tmp_path: Pat
     assert info.samplerate == 16000
     assert info.channels == 1
     assert 19.5 <= info.duration <= 20.5
+
+
+def test_copilot_settings_persist_across_restart_without_api_key(tmp_path: Path) -> None:
+    data_dir = tmp_path / "projects"
+    token = "persist-token"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    app1 = create_app(
+        data_dir=data_dir,
+        auth_enabled=True,
+        auth_token=token,
+        seed_sample=False,
+        mount_extensions=True,
+    )
+    tc1 = TestClient(app1)
+    assert tc1.get("/api/copilot/config", headers=headers).json()["settings"]["enabled"] is False
+
+    r_put = tc1.put(
+        "/api/copilot/config",
+        headers=headers,
+        json={
+            "settings": {
+                "enabled": True,
+                "provider": "openai_compatible",
+                "endpointUrl": "http://127.0.0.1:1234/v1",
+                "model": "qwen/qwen4-35b-a3b",
+                "timeoutSeconds": 120,
+                "isRemoteTailscaleOrLan": False,
+            },
+            "apiKey": "sk-secret-must-never-touch-disk",
+        },
+    )
+    assert r_put.status_code == 200
+
+    cfg_file = data_dir / ".rubato-copilot-settings.json"
+    assert cfg_file.is_file()
+    raw_disk = cfg_file.read_text(encoding="utf-8")
+    assert "sk-secret-must-never-touch-disk" not in raw_disk
+    assert "qwen/qwen4-35b-a3b" in raw_disk
+
+    # Simulate full app restart by resetting singleton and creating a fresh app on same data_dir
+    singleton = get_copilot_client()
+    singleton.state.settings = CopilotSettings()
+    singleton.state.runtime_api_key = None
+
+    app2 = create_app(
+        data_dir=data_dir,
+        auth_enabled=True,
+        auth_token=token,
+        seed_sample=False,
+        mount_extensions=True,
+    )
+    tc2 = TestClient(app2)
+    restored = tc2.get("/api/copilot/config", headers=headers).json()
+    assert restored["settings"]["enabled"] is True
+    assert restored["settings"]["provider"] == "openai_compatible"
+    assert restored["settings"]["endpointUrl"] == "http://127.0.0.1:1234/v1"
+    assert restored["settings"]["model"] == "qwen/qwen4-35b-a3b"
+    assert restored["settings"]["timeoutSeconds"] == 120.0
+    assert restored["hasApiKey"] is False
+    # Clean up singleton for subsequent tests
+    singleton.state.settings = CopilotSettings()

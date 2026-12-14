@@ -11,6 +11,8 @@ Endpoints (mounted under ``/api`` by ``rubato.api.app``):
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,38 @@ from .patch_validator import ALLOWED_SCOPES
 from .providers import CopilotDisabledError, get_copilot_client
 
 router = APIRouter(prefix="/api", tags=["copilot"])
+
+COPILOT_SETTINGS_FILENAME = ".rubato-copilot-settings.json"
+
+
+def load_persisted_copilot_settings(data_dir: Path) -> CopilotSettings | None:
+    """Load persisted non-secret Copilot settings from `data_dir`, if present."""
+    path = Path(data_dir) / COPILOT_SETTINGS_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        return CopilotSettings.model_validate_json(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_persisted_copilot_settings(data_dir: Path, settings: CopilotSettings) -> None:
+    """Atomically persist non-secret Copilot settings (never stores runtime API keys)."""
+    target_dir = Path(data_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dst = target_dir / COPILOT_SETTINGS_FILENAME
+    payload = settings.model_dump_json(by_alias=True, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".copilot_cfg_", suffix=".tmp", dir=str(target_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dst)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 class CopilotConfigUpdateRequest(RubatoModel):
@@ -85,6 +119,11 @@ def update_copilot_config(req: CopilotConfigUpdateRequest, request: Request) -> 
     app_settings = getattr(request.app.state, "settings", None)
     if app_settings is not None:
         app_settings.copilot = req.settings
+
+    # Persist non-secret settings into the active library data_dir so they survive restarts
+    lib = getattr(request.app.state, "library", None)
+    if lib is not None:
+        save_persisted_copilot_settings(lib.data_dir, req.settings)
 
     return client.state.to_public_dict()
 
