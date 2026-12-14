@@ -223,6 +223,8 @@ interface StudioState {
   saveCopilotSettingsToBackend: (apiKeyOverride?: string) => Promise<boolean>;
   runCopilotPolish: () => Promise<void>;
   askCopilot: (prompt: string) => Promise<void>;
+  runOfflineCopilotCommand: (prompt: string) => void;
+  cancelCopilotRequest: () => void;
   acceptCopilotSuggestion: (suggestionId: string) => void;
   rejectCopilotSuggestion: (suggestionId: string) => void;
 
@@ -284,6 +286,14 @@ function writeRememberedProjectId(projectId: string): void {
 }
 
 let toastCounter = 0;
+let activeCopilotAbortController: AbortController | null = null;
+
+function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === 'AbortError' || err.message.toLowerCase().includes('cancelled'))
+  );
+}
 
 export const useStudioStore = create<StudioState>()(
   immer((set, get) => ({
@@ -1276,6 +1286,46 @@ export const useStudioStore = create<StudioState>()(
       return true;
     },
 
+    cancelCopilotRequest: () => {
+      if (activeCopilotAbortController) {
+        activeCopilotAbortController.abort();
+        activeCopilotAbortController = null;
+      }
+      set((s) => {
+        s.isCopilotBusy = false;
+        s.copilotError = null;
+      });
+      get().pushToast('info', 'Copilot request cancelled');
+    },
+
+    runOfflineCopilotCommand: (prompt) => {
+      const state = get();
+      if (!prompt.trim()) return;
+      const offlineSuggestions = parseOfflineCopilotCommand(prompt, state.activeProject);
+      if (offlineSuggestions.length > 0) {
+        set((s) => {
+          s.copilotSuggestions = [...offlineSuggestions, ...s.copilotSuggestions];
+          s.copilotError = null;
+        });
+        state.pushToast(
+          'success',
+          `Instant offline command ready: ${offlineSuggestions[0].title}`,
+          'Review & click Accept below (Undoable via Ctrl/Cmd+Z)',
+        );
+      } else {
+        const hint =
+          'Offline Command Mode understood no matching edit. Try: "add pedal pause marks", "add a pedal symbol at the beginning", "use Ped. symbol for all pedals", "add mf at bar 2", "add cresc from bar 1 to bar 4", "change key to G major at bar 5", "change time signature to 7/8 at bar 3".';
+        set((s) => {
+          s.copilotError = hint;
+        });
+        state.pushToast(
+          'info',
+          'Offline command not recognized',
+          'Try pedal pause marks, dynamics, key, meter, tempo, or chords',
+        );
+      }
+    },
+
     runCopilotPolish: async () => {
       const state = get();
       if (!state.copilotSettings.enabled) {
@@ -1286,6 +1336,13 @@ export const useStudioStore = create<StudioState>()(
         );
         return;
       }
+
+      if (activeCopilotAbortController) {
+        activeCopilotAbortController.abort();
+      }
+      const controller = new AbortController();
+      activeCopilotAbortController = controller;
+      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 30) + 5) * 1000);
 
       set((s) => {
         s.isCopilotBusy = true;
@@ -1298,12 +1355,15 @@ export const useStudioStore = create<StudioState>()(
           await updateCopilotConfigApi(
             state.copilotSettings,
             state.copilotRuntimeApiKey.trim() || undefined,
+            controller.signal,
           );
           const data = await copilotPolishApi(
             projectId,
             state.copilotSettings.allowAudioExcerpts,
             state.copilotPreservePlayedPitches,
+            { signal: controller.signal, timeoutMs },
           );
+          if (controller.signal.aborted) return;
           const suggestions = data.suggestions ?? [];
           set((s) => {
             s.copilotSuggestions = suggestions;
@@ -1319,6 +1379,12 @@ export const useStudioStore = create<StudioState>()(
           }
           return;
         } catch (err) {
+          if (controller.signal.aborted || isAbortError(err)) {
+            set((s) => {
+              s.isCopilotBusy = false;
+            });
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           set((s) => {
             s.isCopilotBusy = false;
@@ -1326,7 +1392,15 @@ export const useStudioStore = create<StudioState>()(
           });
           state.pushToast('error', 'Copilot polish failed', msg);
           return;
+        } finally {
+          if (activeCopilotAbortController === controller) {
+            activeCopilotAbortController = null;
+          }
         }
+      }
+
+      if (activeCopilotAbortController === controller) {
+        activeCopilotAbortController = null;
       }
 
       // Deterministic offline preview suggestions (only when backend is offline)
@@ -1386,27 +1460,16 @@ export const useStudioStore = create<StudioState>()(
 
       // 100% Offline Built-In Musical Command Assistant (instant, zero LLM calls)
       if (!state.copilotSettings.enabled) {
-        const offlineSuggestions = parseOfflineCopilotCommand(prompt, state.activeProject);
-        if (offlineSuggestions.length > 0) {
-          set((s) => {
-            s.copilotSuggestions = [...offlineSuggestions, ...s.copilotSuggestions];
-            s.copilotError = null;
-          });
-          state.pushToast(
-            'success',
-            `Offline command ready: ${offlineSuggestions[0].title}`,
-            'Review & click Accept below (Undoable via Ctrl/Cmd+Z)',
-          );
-        } else {
-          const hint =
-            'Offline Command Mode understood no matching edit. Try: "add a pedal symbol at the beginning", "use Ped. symbol for all pedals", "add mf at bar 2", "add cresc from bar 1 to bar 4", "change key to G major at bar 5", "change time signature to 7/8 at bar 3", or enable Ollama/Gemini in Settings.';
-          set((s) => {
-            s.copilotError = hint;
-          });
-          state.pushToast('info', 'Offline command not recognized', 'Check supported syntax in Copilot panel');
-        }
+        state.runOfflineCopilotCommand(prompt);
         return;
       }
+
+      if (activeCopilotAbortController) {
+        activeCopilotAbortController.abort();
+      }
+      const controller = new AbortController();
+      activeCopilotAbortController = controller;
+      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 30) + 5) * 1000);
 
       set((s) => {
         s.isCopilotBusy = true;
@@ -1419,13 +1482,16 @@ export const useStudioStore = create<StudioState>()(
           await updateCopilotConfigApi(
             state.copilotSettings,
             state.copilotRuntimeApiKey.trim() || undefined,
+            controller.signal,
           );
           const data = await copilotAskApi(
             projectId,
             prompt,
             state.copilotSettings.allowAudioExcerpts,
             state.copilotPreservePlayedPitches,
+            { signal: controller.signal, timeoutMs },
           );
+          if (controller.signal.aborted) return;
           const incoming = data.suggestions ?? [];
           set((s) => {
             s.copilotSuggestions = [...incoming, ...s.copilotSuggestions];
@@ -1437,6 +1503,12 @@ export const useStudioStore = create<StudioState>()(
           }
           return;
         } catch (err) {
+          if (controller.signal.aborted || isAbortError(err)) {
+            set((s) => {
+              s.isCopilotBusy = false;
+            });
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           const localFallback = parseOfflineCopilotCommand(prompt, state.activeProject);
           if (localFallback.length > 0) {
@@ -1454,7 +1526,15 @@ export const useStudioStore = create<StudioState>()(
           });
           state.pushToast('error', 'Copilot request failed', msg);
           return;
+        } finally {
+          if (activeCopilotAbortController === controller) {
+            activeCopilotAbortController = null;
+          }
         }
+      }
+
+      if (activeCopilotAbortController === controller) {
+        activeCopilotAbortController = null;
       }
 
       const offlineMatches = parseOfflineCopilotCommand(prompt, state.activeProject);

@@ -596,13 +596,71 @@ export async function importAudioFileApi(file: File): Promise<ImportedAudioRespo
 // Stage 3 Optional Copilot
 // ---------------------------------------------------------------------------
 
+export interface CopilotRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+const DEFAULT_COPILOT_TIMEOUT_MS = 35_000;
+
+async function copilotJsonWithTimeout<T>(
+  path: string,
+  init: RequestInit,
+  options?: CopilotRequestOptions,
+): Promise<T> {
+  const timeoutMs = Math.max(5_000, options?.timeoutMs ?? DEFAULT_COPILOT_TIMEOUT_MS);
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(options?.signal?.reason);
+  };
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      const err = new Error('Copilot request cancelled');
+      err.name = 'AbortError';
+      throw err;
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await apiJson<T>(path, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(
+        `Copilot request timed out after ${Math.round(timeoutMs / 1000)}s — check your Ollama/Gemini endpoint or use Run Instant Offline.`,
+      );
+    }
+    if (options?.signal?.aborted) {
+      const cancelErr = new Error('Copilot request cancelled');
+      cancelErr.name = 'AbortError';
+      throw cancelErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    options?.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 export async function updateCopilotConfigApi(
   settings: CopilotSettings,
   apiKey?: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   return apiJson<Record<string, unknown>>('/api/copilot/config', {
     method: 'PUT',
     body: JSON.stringify({ settings, ...(apiKey ? { apiKey } : {}) }),
+    signal,
   });
 }
 
@@ -642,11 +700,16 @@ export async function copilotPolishApi(
   projectId: string,
   includeAudioExcerpt = false,
   preservePlayedPitches = true,
+  options?: CopilotRequestOptions,
 ): Promise<{ suggestions: CopilotSuggestion[]; rejectedReasons?: string[] }> {
-  return apiJson(`/api/projects/${encodeURIComponent(projectId)}/copilot/polish`, {
-    method: 'POST',
-    body: JSON.stringify({ includeAudioExcerpt, preservePlayedPitches }),
-  });
+  return copilotJsonWithTimeout(
+    `/api/projects/${encodeURIComponent(projectId)}/copilot/polish`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ includeAudioExcerpt, preservePlayedPitches }),
+    },
+    options,
+  );
 }
 
 export async function copilotAskApi(
@@ -654,9 +717,14 @@ export async function copilotAskApi(
   prompt: string,
   includeAudioExcerpt = false,
   preservePlayedPitches = true,
+  options?: CopilotRequestOptions,
 ): Promise<{ suggestions: CopilotSuggestion[]; rejectedReasons?: string[] }> {
-  return apiJson(`/api/projects/${encodeURIComponent(projectId)}/copilot/ask`, {
-    method: 'POST',
-    body: JSON.stringify({ prompt, includeAudioExcerpt, preservePlayedPitches }),
-  });
+  return copilotJsonWithTimeout(
+    `/api/projects/${encodeURIComponent(projectId)}/copilot/ask`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ prompt, includeAudioExcerpt, preservePlayedPitches }),
+    },
+    options,
+  );
 }

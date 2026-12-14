@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 from pathlib import Path
 
 import httpx
+import numpy as np
+import soundfile as sf
 from fastapi.testclient import TestClient
 
 from rubato.api import create_app
 from rubato.copilot.patch_validator import validate_copilot_response
-from rubato.copilot.providers import CopilotRuntimeState, MusicalityCopilotClient
+from rubato.copilot.providers import (
+    CopilotRuntimeState,
+    MusicalityCopilotClient,
+    _encode_audio_excerpt_b64,
+)
 from rubato.copilot.router import get_copilot_client
 from rubato.schema import (
     CopilotSettings,
@@ -516,3 +524,39 @@ def test_copilot_add_pedal_and_set_pedal_style_validation() -> None:
     assert cmds[1].payload["pedalStyle"] == "altpedstar"
     assert cmds[1].payload["applyToAll"] is True
     assert len(res.rejected_reasons) == 3
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 7 Explicit httpx.Timeout & Valid 16 kHz Mono Audio Excerpt Extraction
+# ---------------------------------------------------------------------------
+
+
+def test_copilot_explicit_timeout_and_valid_audio_excerpt_encoding(tmp_path: Path) -> None:
+    client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(settings=CopilotSettings(timeout_seconds=30.0))
+    )
+    with client._client() as http_client:
+        assert http_client.timeout.connect == 8.0
+        assert http_client.timeout.read == 30.0
+        assert http_client.timeout.write == 15.0
+        assert http_client.timeout.pool == 8.0
+
+    # Create a 25-second 48 kHz stereo FLAC and force excerpt downsampling via a low max_bytes cap
+    sr = 48000
+    t = np.arange(sr * 25, dtype=np.float32) / float(sr)
+    sig = 0.2 * np.sin(2.0 * np.pi * 440.0 * t)
+    stereo = np.stack([sig, sig * 0.8], axis=1)
+    flac_path = tmp_path / "long_take.flac"
+    sf.write(flac_path, stereo, sr, format="FLAC", subtype="PCM_24")
+
+    encoded = _encode_audio_excerpt_b64(flac_path, max_bytes=1024, max_seconds=20.0)
+    assert encoded is not None
+    mime, b64_str = encoded
+    assert mime == "audio/flac"
+
+    decoded_bytes = base64.b64decode(b64_str)
+    assert decoded_bytes[:4] == b"fLaC"
+    info = sf.info(io.BytesIO(decoded_bytes))
+    assert info.samplerate == 16000
+    assert info.channels == 1
+    assert 19.5 <= info.duration <= 20.5

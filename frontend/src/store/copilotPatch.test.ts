@@ -434,4 +434,85 @@ describe('Wave 5 Copilot Patch Application, MEI Compilation & Lossless Undo', ()
         ),
     ).toBe(true);
   });
+
+  it('splits multi-bar pedal spans with "add pedal pause marks" (0 ms offline), compiles crisp Ped. * lifts, reverts cleanly on undo(), and supports cancelCopilotRequest()', () => {
+    const bundle = getBundledNocturneBundle();
+    bundle.score.measures = bundle.score.measures.slice(0, 8);
+    // Clear chord symbols on bars 1..8 to test clean per-bar pause splitting, and seed one giant Bar 1..8 pedal
+    for (const m of bundle.score.measures) {
+      m.chordSymbols = [];
+    }
+    bundle.score.spanners = [
+      {
+        spannerId: 'sp_giant_1_to_8',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 1,
+        startTick: 0,
+        endMeasure: 8,
+        endTick: 3600,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'line',
+      },
+    ];
+    useStudioStore.getState().replaceActiveProject(bundle);
+    // Even with Gemini enabled, Run Instant Offline must work instantaneously (0 ms, zero network!)
+    useStudioStore.getState().updateCopilotSettings({ enabled: true, provider: 'gemini' });
+    useStudioStore.setState({ copilotSuggestions: [], copilotError: null });
+
+    const beforeScoreJson = JSON.stringify(useStudioStore.getState().activeProject.score);
+
+    useStudioStore.getState().runOfflineCopilotCommand('add pedal pause marks');
+    const pauseSugs = useStudioStore.getState().copilotSuggestions;
+    expect(pauseSugs.length).toBe(1);
+    expect(pauseSugs[0].commands[0].payload.op).toBe('split_pedal_pauses');
+
+    useStudioStore.getState().acceptCopilotSuggestion(pauseSugs[0].suggestionId);
+    const afterPedals = useStudioStore
+      .getState()
+      .activeProject.score.spanners.filter((s) => s.kind === 'pedal');
+    expect(afterPedals).toHaveLength(8);
+    for (let i = 0; i < 8; i++) {
+      expect(afterPedals[i].startMeasure).toBe(i + 1);
+      expect(afterPedals[i].endMeasure).toBe(i + 1);
+      expect(afterPedals[i].pedalStyle).toBe('pedstar');
+      expect(afterPedals[i].endTick).toBeLessThan(bundle.score.measures[i].durationTicks);
+    }
+
+    const mei = compileScoreToMei(useStudioStore.getState().activeProject.score).meiXml;
+    expect((mei.match(/dir="down" form="pedstar"/g) ?? []).length).toBe(8);
+    expect((mei.match(/dir="up" form="pedstar"/g) ?? []).length).toBe(8);
+
+    // Undo restores the single giant Bar 1..8 pedal byte-for-byte
+    useStudioStore.getState().undo();
+    expect(JSON.stringify(useStudioStore.getState().activeProject.score)).toBe(beforeScoreJson);
+
+    // Verify chord-boundary splitting too (chords at Bar 1, Bar 3, Bar 6 -> 3 phrase segments)
+    const chordBundle = structuredClone(bundle);
+    chordBundle.score.measures[0].chordSymbols = [{ id: 'c1', onsetTick: 0, text: 'Cm', staff: 1 }];
+    chordBundle.score.measures[2].chordSymbols = [{ id: 'c3', onsetTick: 0, text: 'Fm', staff: 1 }];
+    chordBundle.score.measures[5].chordSymbols = [{ id: 'c6', onsetTick: 0, text: 'G7', staff: 1 }];
+    useStudioStore.getState().replaceActiveProject(chordBundle);
+    useStudioStore.setState({ copilotSuggestions: [] });
+    useStudioStore.getState().runOfflineCopilotCommand('break pedal at chord changes');
+    useStudioStore.getState().acceptCopilotSuggestion(
+      useStudioStore.getState().copilotSuggestions[0].suggestionId,
+    );
+    const chordPedals = useStudioStore
+      .getState()
+      .activeProject.score.spanners.filter((s) => s.kind === 'pedal');
+    expect(chordPedals).toHaveLength(3);
+    expect(chordPedals[0]).toMatchObject({ startMeasure: 1, endMeasure: 2, pedalStyle: 'pedstar' });
+    expect(chordPedals[1]).toMatchObject({ startMeasure: 3, endMeasure: 5, pedalStyle: 'pedstar' });
+    expect(chordPedals[2]).toMatchObject({ startMeasure: 6, endMeasure: 8, pedalStyle: 'pedstar' });
+
+    // Verify cancelCopilotRequest() immediately clears isCopilotBusy & notifies user
+    useStudioStore.setState({ isCopilotBusy: true });
+    expect(useStudioStore.getState().isCopilotBusy).toBe(true);
+    useStudioStore.getState().cancelCopilotRequest();
+    expect(useStudioStore.getState().isCopilotBusy).toBe(false);
+    expect(useStudioStore.getState().toast?.message).toBe('Copilot request cancelled');
+  });
 });

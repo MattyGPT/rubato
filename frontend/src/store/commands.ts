@@ -1557,6 +1557,191 @@ export function applyCopilotCommandsToBundle(
         continue;
       }
 
+      if (op === 'split_pedal_pauses') {
+        const rangeStart = Math.max(
+          1,
+          Math.min(
+            maxMeasure,
+            Math.round(readNumber(payload.startMeasure ?? payload.start_measure) ?? 1),
+          ),
+        );
+        const rangeEnd = Math.max(
+          rangeStart,
+          Math.min(
+            maxMeasure,
+            Math.round(readNumber(payload.endMeasure ?? payload.end_measure) ?? maxMeasure),
+          ),
+        );
+        const pedalStyle = normalizePedalStyle(
+          payload.pedalStyle ?? payload.pedal_style ?? payload.style,
+          'pedstar',
+        );
+        const splitEveryBars = Math.max(
+          1,
+          Math.min(8, Math.round(readNumber(payload.splitEveryBars ?? payload.split_every_bars) ?? 1)),
+        );
+
+        const measureByNum = new Map(bundle.score.measures.map((m) => [m.measureNumber, m]));
+        const getMeasureEndLiftTick = (mNum: number, fallbackTick?: number): number => {
+          const m = measureByNum.get(mNum);
+          const dur = m?.durationTicks ?? bundle.score.ppq * 4;
+          const liftGap = Math.min(240, Math.floor(dur * 0.12));
+          const maxLift = Math.max(120, dur - liftGap);
+          if (fallbackTick !== undefined) {
+            return Math.max(120, Math.min(maxLift, Math.round(fallbackTick)));
+          }
+          return maxLift;
+        };
+
+        const existingPedalsInRange = bundle.score.spanners.filter(
+          (sp) =>
+            sp.kind === 'pedal' &&
+            sp.endMeasure >= rangeStart &&
+            sp.startMeasure <= rangeEnd,
+        );
+
+        const nextSpanners: ScoreSpanner[] = [];
+        for (const sp of bundle.score.spanners) {
+          if (sp.kind !== 'pedal' || sp.endMeasure < rangeStart || sp.startMeasure > rangeEnd) {
+            nextSpanners.push(sp);
+            continue;
+          }
+
+          // Collect chord-change split points strictly inside [sp.startMeasure..sp.endMeasure]
+          const chordPoints: Array<{ measureNumber: number; onsetTick: number }> = [];
+          for (let b = sp.startMeasure; b <= sp.endMeasure; b++) {
+            const m = measureByNum.get(b);
+            if (!m || m.chordSymbols.length === 0) continue;
+            for (const ch of m.chordSymbols) {
+              const afterStart =
+                b > sp.startMeasure || (b === sp.startMeasure && ch.onsetTick > sp.startTick + 120);
+              const beforeEnd =
+                b < sp.endMeasure || (b === sp.endMeasure && ch.onsetTick + 120 < sp.endTick);
+              if (afterStart && beforeEnd) {
+                chordPoints.push({ measureNumber: b, onsetTick: ch.onsetTick });
+              }
+            }
+          }
+
+          if (chordPoints.length > 0) {
+            // Split cleanly right before each chord change (creating crisp * lift before next Ped. retake)
+            let curStartM = sp.startMeasure;
+            let curStartTick = sp.startTick;
+
+            for (const pt of chordPoints) {
+              let segEndM = pt.measureNumber;
+              let segEndTick = Math.max(120, pt.onsetTick - 120);
+              if (pt.onsetTick < 120 && pt.measureNumber > curStartM) {
+                segEndM = pt.measureNumber - 1;
+                segEndTick = getMeasureEndLiftTick(segEndM);
+              }
+              if (segEndM > curStartM || (segEndM === curStartM && segEndTick > curStartTick + 60)) {
+                nextSpanners.push({
+                  spannerId: makeId('sp_ped_pause'),
+                  kind: 'pedal',
+                  staff: 2,
+                  voice: null,
+                  startMeasure: curStartM,
+                  startTick: curStartTick,
+                  endMeasure: segEndM,
+                  endTick: segEndTick,
+                  startNoteId: null,
+                  endNoteId: null,
+                  pedalStyle,
+                });
+              }
+              curStartM = pt.measureNumber;
+              curStartTick = pt.onsetTick;
+            }
+
+            // Final tail segment up to sp.endMeasure
+            const finalEndTick = getMeasureEndLiftTick(sp.endMeasure, sp.endTick);
+            if (
+              sp.endMeasure > curStartM ||
+              (sp.endMeasure === curStartM && finalEndTick > curStartTick + 60)
+            ) {
+              nextSpanners.push({
+                spannerId: makeId('sp_ped_pause'),
+                kind: 'pedal',
+                staff: 2,
+                voice: null,
+                startMeasure: curStartM,
+                startTick: curStartTick,
+                endMeasure: sp.endMeasure,
+                endTick: finalEndTick,
+                startNoteId: null,
+                endNoteId: null,
+                pedalStyle,
+              });
+            }
+          } else if (sp.endMeasure - sp.startMeasure >= splitEveryBars) {
+            // No chord symbols in span: split into clean phrase/measure chunks with crisp * lift before each retake
+            for (let b = sp.startMeasure; b <= sp.endMeasure; b += splitEveryBars) {
+              const chunkEnd = Math.min(sp.endMeasure, b + splitEveryBars - 1);
+              const segStartTick = b === sp.startMeasure ? sp.startTick : 0;
+              const segEndTick =
+                chunkEnd === sp.endMeasure
+                  ? getMeasureEndLiftTick(chunkEnd, sp.endTick)
+                  : getMeasureEndLiftTick(chunkEnd);
+              nextSpanners.push({
+                spannerId: makeId('sp_ped_pause'),
+                kind: 'pedal',
+                staff: 2,
+                voice: null,
+                startMeasure: b,
+                startTick: segStartTick,
+                endMeasure: chunkEnd,
+                endTick: segEndTick,
+                startNoteId: null,
+                endNoteId: null,
+                pedalStyle,
+              });
+            }
+          } else {
+            // Already a short 1-bar span: ensure pedstar style and clear lift gap before barline
+            nextSpanners.push({
+              ...sp,
+              pedalStyle,
+              endTick: getMeasureEndLiftTick(sp.endMeasure, sp.endTick),
+            });
+          }
+        }
+
+        // If no pedals existed in range at all, generate crisp per-bar Ped. * spans with lifts
+        if (existingPedalsInRange.length === 0) {
+          const explicitRange =
+            payload.startMeasure !== undefined ||
+            payload.start_measure !== undefined ||
+            payload.endMeasure !== undefined ||
+            payload.end_measure !== undefined;
+          const genEnd = explicitRange ? rangeEnd : Math.min(rangeEnd, rangeStart + 7);
+          for (let b = rangeStart; b <= genEnd; b += splitEveryBars) {
+            const chunkEnd = Math.min(genEnd, b + splitEveryBars - 1);
+            nextSpanners.push({
+              spannerId: makeId('sp_ped_pause'),
+              kind: 'pedal',
+              staff: 2,
+              voice: null,
+              startMeasure: b,
+              startTick: 0,
+              endMeasure: chunkEnd,
+              endTick: getMeasureEndLiftTick(chunkEnd),
+              startNoteId: null,
+              endNoteId: null,
+              pedalStyle,
+            });
+          }
+        }
+
+        bundle.score.spanners = nextSpanners;
+        if (bundle.musicality) {
+          bundle.musicality.params.pedalNotationStyle =
+            pedalStyle === 'pedstar' ? 'ped_star' : 'bracket';
+        }
+        appliedCount++;
+        continue;
+      }
+
       if (op === 'remove_pedal' || op === 'clear_pedal') {
         const applyToAll = Boolean(payload.applyToAll ?? payload.apply_to_all ?? false);
         const targetBar = readNumber(

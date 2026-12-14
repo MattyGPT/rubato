@@ -132,11 +132,26 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const isCopilotBusy = useStudioStore((s) => s.isCopilotBusy);
   const runCopilotPolish = useStudioStore((s) => s.runCopilotPolish);
   const askCopilot = useStudioStore((s) => s.askCopilot);
+  const runOfflineCopilotCommand = useStudioStore((s) => s.runOfflineCopilotCommand);
+  const cancelCopilotRequest = useStudioStore((s) => s.cancelCopilotRequest);
   const acceptCopilotSuggestion = useStudioStore((s) => s.acceptCopilotSuggestion);
   const rejectCopilotSuggestion = useStudioStore((s) => s.rejectCopilotSuggestion);
   const setSettingsModalOpen = useStudioStore((s) => s.setSettingsModalOpen);
 
   const [copilotPrompt, setCopilotPrompt] = useState('');
+  const [copilotElapsedSec, setCopilotElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!isCopilotBusy) {
+      setCopilotElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setCopilotElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isCopilotBusy]);
 
   const score = activeProject.score;
   const pageSetup = score.pageSetup;
@@ -1511,6 +1526,28 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </div>
             )}
 
+            {isCopilotBusy && (
+              <div
+                data-testid="copilot-busy-banner"
+                className="flex items-center justify-between gap-2 rounded-lg border border-[#F0A84B]/45 bg-[#F0A84B]/10 px-3 py-2 text-[11px] text-[#F9D89C]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E5A93C]" />
+                  <span className="truncate font-mono-tabular">
+                    Waiting for {copilotSettings.provider} ({copilotElapsedSec}s)…
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="copilot-cancel-btn"
+                  onClick={cancelCopilotRequest}
+                  className="shrink-0 rounded border border-[#E05263]/60 bg-[#E05263]/20 px-2.5 py-0.5 text-[10px] font-semibold text-[#FCA5AF] hover:bg-[#E05263]/35 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               data-testid="copilot-polish-btn"
@@ -1519,7 +1556,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               className="flex w-full items-center justify-center gap-2 rounded-md bg-[#E5A93C] py-2 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] disabled:opacity-50 cursor-pointer"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>{isCopilotBusy ? 'Analyzing Phrase…' : 'Polish Musicality'}</span>
+              <span>
+                {isCopilotBusy ? `Analyzing Phrase (${copilotElapsedSec}s)…` : 'Polish Musicality'}
+              </span>
             </button>
 
             <form
@@ -1549,21 +1588,45 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 onChange={(e) => setCopilotPrompt(e.target.value)}
                 placeholder={
                   copilotSettings.enabled
-                    ? 'Ask e.g. "Add a pedal symbol at the beginning" or "Suggest jazz chord extensions"'
-                    : 'Try e.g. "Add a pedal symbol at the beginning", "Add mf at bar 2", "Change time signature to 7/8 at bar 3"'
+                    ? 'Ask e.g. "Add pedal pause marks" or "Suggest jazz chord extensions"'
+                    : 'Try e.g. "Add pedal pause marks", "Add a pedal symbol at the beginning", "Add mf at bar 2"'
                 }
                 className="w-full rounded-md border border-[#2A2F3D] bg-[#101217] p-2.5 text-xs text-[#FCFBF7] placeholder:text-[#666F84] focus:border-[#E5A93C] focus:outline-none"
               />
-              <button
-                type="submit"
-                data-testid="copilot-ask-submit-btn"
-                disabled={isCopilotBusy || !copilotPrompt.trim()}
-                className="w-full rounded-md border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] disabled:opacity-40 cursor-pointer"
-              >
-                {copilotSettings.enabled
-                  ? 'Generate Reviewable Diff Patch'
-                  : 'Run Offline Command (Reviewable Patch)'}
-              </button>
+              {copilotSettings.enabled ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="submit"
+                    data-testid="copilot-ask-submit-btn"
+                    disabled={isCopilotBusy || !copilotPrompt.trim()}
+                    className="flex-1 rounded-md border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] disabled:opacity-40 cursor-pointer"
+                  >
+                    Generate Reviewable Diff Patch
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="copilot-run-offline-btn"
+                    disabled={!copilotPrompt.trim()}
+                    onClick={() => {
+                      runOfflineCopilotCommand(copilotPrompt);
+                      setCopilotPrompt('');
+                    }}
+                    title="Execute pedal, dynamic, key, meter, tempo, or chord edits instantaneously (0 ms, no LLM)"
+                    className="shrink-0 rounded-md border border-[#E5A93C]/45 bg-[#E5A93C]/12 px-2.5 py-1.5 text-[11px] font-semibold text-[#E5A93C] hover:bg-[#E5A93C]/22 disabled:opacity-40 cursor-pointer"
+                  >
+                    Run Instant Offline
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="submit"
+                  data-testid="copilot-ask-submit-btn"
+                  disabled={isCopilotBusy || !copilotPrompt.trim()}
+                  className="w-full rounded-md border border-[#2A2F3D] bg-[#212530] py-1.5 text-xs font-medium text-[#FCFBF7] hover:bg-[#2B3040] disabled:opacity-40 cursor-pointer"
+                >
+                  Run Offline Command (Reviewable Patch)
+                </button>
+              )}
             </form>
 
             {/* Reviewable Diff Suggestion Cards */}

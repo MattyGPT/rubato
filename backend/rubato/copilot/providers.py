@@ -18,6 +18,7 @@ First-class supported providers:
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 from dataclasses import dataclass
@@ -25,6 +26,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
+import soundfile as sf
+import soxr
 
 from rubato.schema import (
     CopilotSettings,
@@ -195,14 +199,21 @@ def _build_user_prompt(
 
 
 def _encode_audio_excerpt_b64(
-    audio_path: Path, max_bytes: int = 2 * 1024 * 1024
+    audio_path: Path,
+    max_bytes: int = 2 * 1024 * 1024,
+    max_seconds: float = 20.0,
 ) -> tuple[str, str] | None:
-    """Read and base64-encode a bounded audio excerpt for multimodal Gemini calls."""
+    """Read and base64-encode a valid, bounded audio excerpt for multimodal Gemini calls.
+
+    Files within ``max_bytes`` are sent intact. Larger recordings are decoded cleanly to
+    a valid 20-second mono 16 kHz FLAC clip in memory (never raw mid-frame truncation).
+    """
     if not audio_path.is_file():
         return None
-    raw = audio_path.read_bytes()[:max_bytes]
-    if not raw:
+    file_size = audio_path.stat().st_size
+    if file_size == 0:
         return None
+
     suffix = audio_path.suffix.lower()
     mime = {
         ".flac": "audio/flac",
@@ -211,7 +222,37 @@ def _encode_audio_excerpt_b64(
         ".ogg": "audio/ogg",
         ".m4a": "audio/mp4",
     }.get(suffix, "audio/flac")
-    return mime, base64.b64encode(raw).decode("ascii")
+
+    if file_size <= max_bytes:
+        raw = audio_path.read_bytes()
+        return mime, base64.b64encode(raw).decode("ascii")
+
+    try:
+        with sf.SoundFile(str(audio_path), mode="r") as f:
+            sr = int(f.samplerate)
+            frames_to_read = max(1, int(round(max_seconds * sr)))
+            samples = f.read(frames=frames_to_read, dtype="float32", always_2d=True)
+        if samples.shape[0] == 0:
+            return None
+        mono = (
+            np.mean(samples, axis=1, dtype=np.float32)
+            if samples.shape[1] > 1
+            else samples[:, 0]
+        )
+        target_sr = 16000
+        if sr != target_sr:
+            mono = soxr.resample(
+                mono,
+                in_rate=float(sr),
+                out_rate=float(target_sr),
+                quality="HQ",
+            ).astype(np.float32)
+        buf = io.BytesIO()
+        sf.write(buf, mono, target_sr, format="FLAC", subtype="PCM_16")
+        encoded_bytes = buf.getvalue()
+        return "audio/flac", base64.b64encode(encoded_bytes).decode("ascii")
+    except Exception:
+        return None
 
 
 class MusicalityCopilotClient:
@@ -226,8 +267,15 @@ class MusicalityCopilotClient:
         self._transport = transport
 
     def _client(self, timeout: float | None = None) -> httpx.Client:
+        effective_read = timeout if timeout is not None else self.state.settings.timeout_seconds
+        read_timeout = float(effective_read)
         kwargs: dict[str, Any] = {
-            "timeout": timeout or self.state.settings.timeout_seconds,
+            "timeout": httpx.Timeout(
+                connect=8.0,
+                read=read_timeout,
+                write=15.0,
+                pool=8.0,
+            ),
         }
         if self._transport is not None:
             kwargs["transport"] = self._transport
