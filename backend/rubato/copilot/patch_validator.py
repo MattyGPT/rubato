@@ -64,9 +64,12 @@ ALLOWED_PATCH_OPS: frozenset[str] = frozenset(
         "add_dynamic",
         "add_articulation",
         "add_slur",
+        "add_pedal",
+        "set_pedal_style",
         "set_character_direction",
     }
 )
+ALLOWED_PEDAL_STYLES: frozenset[str] = frozenset({"pedstar", "line", "altpedstar"})
 ALLOWED_PITCH_STEPS: frozenset[str] = frozenset({"A", "B", "C", "D", "E", "F", "G"})
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
@@ -294,6 +297,76 @@ def _validate_command(
                 return None, f"add_slur invalid start note {sn!r}"
             if en is not None and en not in valid_note_ids:
                 return None, f"add_slur invalid end note {en!r}"
+        if op == "add_pedal":
+            sm = payload.get(
+                "startMeasure",
+                payload.get("start_measure", payload.get("measure", payload.get("measureNumber"))),
+            )
+            em = payload.get("endMeasure", payload.get("end_measure", sm))
+            pstyle = payload.get("pedalStyle", payload.get("pedal_style", "pedstar"))
+            if pstyle not in ALLOWED_PEDAL_STYLES:
+                return (
+                    None,
+                    f"add_pedal invalid pedalStyle {pstyle!r} "
+                    f"(must be one of pedstar, line, altpedstar)",
+                )
+            if (
+                not _is_strict_int(sm)
+                or not _is_strict_int(em)
+                or sm < 1
+                or em < sm
+                or em > max_measure
+            ):
+                return (
+                    None,
+                    f"add_pedal measure range [{sm}, {em}] out of score bounds 1..{max_measure}",
+                )
+            payload = {
+                **payload,
+                "startMeasure": sm,
+                "endMeasure": em,
+                "pedalStyle": pstyle,
+            }
+        if op == "set_pedal_style":
+            pstyle = payload.get("pedalStyle", payload.get("pedal_style"))
+            if pstyle not in ALLOWED_PEDAL_STYLES:
+                return (
+                    None,
+                    f"set_pedal_style invalid pedalStyle {pstyle!r} "
+                    f"(must be one of pedstar, line, altpedstar)",
+                )
+            apply_all = payload.get("applyToAll", payload.get("apply_to_all", False))
+            if not isinstance(apply_all, bool):
+                return None, f"set_pedal_style applyToAll must be boolean, got {apply_all!r}"
+            sm = payload.get(
+                "startMeasure",
+                payload.get("start_measure", payload.get("measure", payload.get("measureNumber"))),
+            )
+            em = payload.get("endMeasure", payload.get("end_measure", sm))
+            if sm is not None and (not _is_strict_int(sm) or sm < 1 or sm > max_measure):
+                return (
+                    None,
+                    f"set_pedal_style startMeasure {sm!r} out of score bounds 1..{max_measure}",
+                )
+            if em is not None and (
+                not _is_strict_int(em)
+                or em < (sm if _is_strict_int(sm) else 1)
+                or em > max_measure
+            ):
+                return (
+                    None,
+                    f"set_pedal_style endMeasure {em!r} out of score bounds 1..{max_measure}",
+                )
+            normalized_ps: dict[str, Any] = {
+                **payload,
+                "pedalStyle": pstyle,
+                "applyToAll": apply_all,
+            }
+            if sm is not None:
+                normalized_ps["startMeasure"] = sm
+            if em is not None:
+                normalized_ps["endMeasure"] = em
+            payload = normalized_ps
 
     description = str(raw_cmd.get("description") or f"Copilot {cmd_type}").strip()[:200]
     cmd_id = str(

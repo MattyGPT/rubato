@@ -424,3 +424,95 @@ def test_static_spa_serving_injects_token_and_protects_api(tmp_path: Path) -> No
     health_res = client.get("/api/health")
     assert health_res.status_code == 200
     assert "__RUBATO_TOKEN__" not in health_res.text
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 6 Copilot Pedal Ops (`add_pedal` & `set_pedal_style`)
+# ---------------------------------------------------------------------------
+
+
+def test_copilot_add_pedal_and_set_pedal_style_validation() -> None:
+    score = _sample_score()
+    payload = {
+        "suggestions": [
+            {
+                "scope": "expression",
+                "title": "Add Ped. * symbol at opening and switch all pedals to altpedstar",
+                "rationale": "Clarifies sustain pedaling at the start of the phrase.",
+                "startMeasure": 1,
+                "endMeasure": 2,
+                "commands": [
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Add Ped. * at Bar 1-2",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 1,
+                            "endMeasure": 2,
+                            "pedalStyle": "pedstar",
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Use Ped. line across entire piece",
+                        "payload": {
+                            "op": "set_pedal_style",
+                            "pedalStyle": "altpedstar",
+                            "applyToAll": True,
+                        },
+                    },
+                ],
+            },
+            {
+                "scope": "expression",
+                "title": "Invalid pedal styles and out-of-range measures",
+                "rationale": "Must be rejected safely.",
+                "startMeasure": 1,
+                "endMeasure": 2,
+                "commands": [
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Bad style",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 1,
+                            "endMeasure": 2,
+                            "pedalStyle": "sparkle",
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Out-of-bounds endMeasure",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 2,
+                            "endMeasure": 99,
+                            "pedalStyle": "line",
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Non-bool applyToAll",
+                        "payload": {
+                            "op": "set_pedal_style",
+                            "pedalStyle": "pedstar",
+                            "applyToAll": "yes",
+                        },
+                    },
+                ],
+            },
+        ]
+    }
+
+    res = validate_copilot_response(payload, score)
+    assert len(res.suggestions) == 1
+    cmds = res.suggestions[0].commands
+    assert len(cmds) == 2
+    assert cmds[0].payload["op"] == "add_pedal"
+    assert cmds[0].payload["startMeasure"] == 1
+    assert cmds[0].payload["endMeasure"] == 2
+    assert cmds[0].payload["pedalStyle"] == "pedstar"
+    assert cmds[1].payload["op"] == "set_pedal_style"
+    assert cmds[1].payload["pedalStyle"] == "altpedstar"
+    assert cmds[1].payload["applyToAll"] is True
+    assert len(res.rejected_reasons) == 3

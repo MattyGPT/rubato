@@ -72,7 +72,13 @@ Rules:
   {"measureNumber": int, "timeSignature": {"numerator": 1..32, "denominator": 1|2|4|8|16|32}}.
 - For apply_copilot_patch, payload.op must be one of:
   set_tempo_text, set_chord_symbol, refine_chord_symbol,
-  add_dynamic, add_articulation, add_slur, set_character_direction.
+  add_dynamic, add_articulation, add_slur, add_pedal, set_pedal_style,
+  set_character_direction.
+  - add_pedal: {"op": "add_pedal", "startMeasure": int, "endMeasure": int,
+    "pedalStyle": "pedstar"|"line"|"altpedstar"}
+  - set_pedal_style: {"op": "set_pedal_style",
+    "pedalStyle": "pedstar"|"line"|"altpedstar", "applyToAll": bool,
+    "startMeasure": int (optional), "endMeasure": int (optional)}
 """
 
 
