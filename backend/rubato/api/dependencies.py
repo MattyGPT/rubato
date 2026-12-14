@@ -138,7 +138,7 @@ class DependencyInstallerManager:
         *,
         http_transport: httpx.BaseTransport | None = None,
         subprocess_runner: Callable[[list[str], Callable[[str], None]], int] | None = None,
-        basic_pitch_downloader: Callable[[Callable[[int, int], None]], Path | Any] | None = None,
+        basic_pitch_downloader: Callable[..., Path | Any] | None = None,
         transkun_available_fn: Callable[[], bool] | None = None,
         basic_pitch_available_fn: Callable[[], bool] | None = None,
         ffmpeg_which_fn: Callable[[str], str | None] | None = None,
@@ -398,13 +398,22 @@ class DependencyInstallerManager:
             log_line="Fetching Spotify Basic Pitch ONNX weights into ~/.cache/rubato/models/...",
         )
 
-        def _on_progress(downloaded: int, total: int) -> None:
-            if total > 0:
+        def _on_progress(
+            downloaded: int,
+            total: int | None = None,
+            message: str = "",
+        ) -> None:
+            if total is not None and total > 0:
                 pct = 10.0 + 82.0 * min(1.0, downloaded / float(total))
                 self._update_job(
                     job_id,
                     progress_pct=pct,
                     stage=f"Downloading Basic Pitch ONNX ({downloaded // 1024} KB)",
+                )
+            elif message:
+                self._update_job(
+                    job_id,
+                    stage=message,
                 )
 
         if self._basic_pitch_downloader is not None:
