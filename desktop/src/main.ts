@@ -847,12 +847,14 @@ async function createMainWindow(): Promise<void> {
   const iconPath = resolveAppIconPath();
   const iconImage = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
 
+  const showImmediately = process.platform === "linux" && !IS_SMOKE_TEST;
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1080,
     minHeight: 700,
-    show: false,
+    show: showImmediately,
     title: WINDOW_TITLE,
     backgroundColor: "#101217",
     icon: iconImage && !iconImage.isEmpty() ? iconImage : iconPath,
@@ -891,14 +893,21 @@ async function createMainWindow(): Promise<void> {
     }
   });
 
+  const revealWindow = () => {
+    if (IS_SMOKE_TEST || !mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+    mainWindow.focus();
+  };
+
   if (!IS_SMOKE_TEST) {
-    mainWindow.once("ready-to-show", () => {
-      mainWindow?.show();
-    });
+    mainWindow.once("ready-to-show", revealWindow);
   }
 
   mainWindow.webContents.on("did-finish-load", () => {
     rendererReady = true;
+    revealWindow();
     while (pendingOpenFiles.length > 0) {
       const next = pendingOpenFiles.shift();
       if (next) {
