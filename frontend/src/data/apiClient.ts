@@ -641,6 +641,7 @@ export interface MlWeightArtifact {
   filename: string;
   cached: boolean;
   sizeBytes: number | null;
+  downloadUrl: string | null;
   description: string | null;
 }
 
@@ -684,6 +685,9 @@ export async function listMlWeightsApi(): Promise<{
       cached: Boolean(a.cached ?? a.exists ?? a.installed),
       sizeBytes: typeof (a.size_bytes ?? a.sizeBytes) === 'number'
         ? Number(a.size_bytes ?? a.sizeBytes)
+        : null,
+      downloadUrl: typeof (a.download_url ?? a.downloadUrl) === 'string' && String(a.download_url ?? a.downloadUrl).trim().length > 0
+        ? String(a.download_url ?? a.downloadUrl)
         : null,
       description: typeof a.description === 'string' ? a.description : null,
     })),

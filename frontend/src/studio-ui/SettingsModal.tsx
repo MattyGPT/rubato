@@ -168,6 +168,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
           filename: 'transkun_v2_0.1.pt',
           cached: true,
           sizeBytes: 59_139_686,
+          downloadUrl: null,
           description: 'Transkun V2 Piano AMT (MIT · Commercial-Clean)',
         },
         {
@@ -176,6 +177,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
           filename: 'nmp.onnx',
           cached: true,
           sizeBytes: 235_520,
+          downloadUrl: null,
           description: 'Basic Pitch ONNX (Apache-2.0 · Commercial-Clean)',
         },
       ]);
@@ -696,7 +698,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                           <span className="rounded bg-[#3DB8A8]/18 px-2 py-0.5 font-mono-tabular text-[10px] font-semibold text-[#3DB8A8]">
                             Ready · {formatArtifactSize(art.sizeBytes)}
                           </span>
-                        ) : (
+                        ) : art.downloadUrl ? (
                           <button
                             type="button"
                             disabled={downloadingArtifactId !== null || !backendConnected}
@@ -710,6 +712,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                                 : 'Download'}
                             </span>
                           </button>
+                        ) : art.artifactId === 'transkun_v2_checkpoint' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              setSetupWizardOpen(true);
+                            }}
+                            className="flex items-center gap-1 rounded border border-[#E5A93C]/50 bg-[#E5A93C]/15 px-2 py-0.5 text-[10px] font-semibold text-[#E5A93C] hover:bg-[#E5A93C]/25 cursor-pointer"
+                          >
+                            <Download className="h-3 w-3" />
+                            <span>Install via Setup</span>
+                          </button>
+                        ) : (
+                          <span
+                            title="Optional local ONNX export — Transkun V2 already runs directly with the bundled 2.0.pt PyTorch checkpoint."
+                            className="rounded border border-[#2A2F3D] bg-[#212530] px-2 py-0.5 font-mono-tabular text-[10px] text-[#8E96AA]"
+                          >
+                            Optional · Local Export
+                          </span>
                         )}
                       </div>
                     </div>
