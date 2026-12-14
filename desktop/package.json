@@ -6,7 +6,9 @@
   "main": "dist/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "start": "electron .",
     "dev": "tsc -p tsconfig.json && electron .",
+    "smoke": "tsc -p tsconfig.json && electron . --smoke-test",
     "package:linux": "tsc -p tsconfig.json && electron-builder --linux AppImage",
     "package:mac": "tsc -p tsconfig.json && electron-builder --mac dmg",
     "package:win": "tsc -p tsconfig.json && electron-builder --win nsis"
@@ -25,6 +27,7 @@
     },
     "files": [
       "dist/**/*",
+      "assets/**/*",
       "../frontend/dist/**/*"
     ],
     "extraResources": [

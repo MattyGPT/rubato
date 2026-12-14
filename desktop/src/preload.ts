@@ -1,66 +1,156 @@
 /**
- * Rubato Desktop Shell (M6) — Secure Context-Isolated Preload Bridge
+ * Rubato Desktop Shell — Secure Context-Isolated Preload Bridge
  *
  * Exposes `window.__RUBATO_BRIDGE__` implementing the `PlatformBridge` contract
- * so `frontend/` stays 100% decoupled from Electron APIs.
+ * under `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`,
+ * keeping `frontend/` 100% decoupled from Electron internals.
  */
 
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
-interface BridgeInfo {
+export interface RubatoFileFilter {
+  name: string;
+  extensions: string[];
+}
+
+export interface BridgeInfo {
   apiBaseUrl: string;
   authToken: string;
   platform: string;
-  isDesktop: boolean;
+  isDesktop: true;
 }
 
-let cachedInfo: BridgeInfo | null = null;
-const infoPromise: Promise<BridgeInfo> = ipcRenderer
-  .invoke("rubato:get-bridge-info")
-  .then((info: BridgeInfo) => {
-    cachedInfo = info;
-    return info;
-  });
+export interface PrintToPdfOptions {
+  defaultFilename?: string;
+  title?: string;
+  pageSize?: "Letter" | "A4" | "A5" | { width: number; height: number };
+  landscape?: boolean;
+  savePath?: string;
+  skipDialog?: boolean;
+}
+
+export interface PrintToPdfResult {
+  canceled: boolean;
+  saved: boolean;
+  filePath?: string;
+  savedPath?: string;
+  base64?: string;
+  byteLength: number;
+}
+
+export interface SaveBinaryFileOptions {
+  defaultFilename?: string;
+  defaultPath?: string;
+  title?: string;
+  filters?: RubatoFileFilter[];
+  base64Data: string;
+}
+
+export interface SaveBinaryFileResult {
+  canceled: boolean;
+  saved: boolean;
+  filePath?: string;
+  savedPath?: string;
+  byteLength: number;
+}
+
+export interface OpenFilePayload {
+  canceled?: boolean;
+  path: string;
+  filename: string;
+  base64Data?: string;
+}
+
+export type RubatoMenuAction =
+  | "new-song"
+  | "open-file"
+  | "save"
+  | "snapshots"
+  | "export-pdf"
+  | "print"
+  | "toggle-roll"
+  | "toggle-play"
+  | "record"
+  | "flip-ab"
+  | "shortcuts"
+  | "about";
 
 export interface RubatoPlatformBridge {
-  isDesktop: () => boolean;
+  readonly isDesktop: true;
+  readonly platform: string;
   getBridgeInfo: () => Promise<BridgeInfo>;
-  getApiBaseUrl: () => string | null;
-  getAuthToken: () => string | null;
+  getApiBaseUrl: () => string;
+  getAuthToken: () => string;
+  printToPDF: (opts?: PrintToPdfOptions) => Promise<PrintToPdfResult>;
+  printToPdf: (opts?: PrintToPdfOptions) => Promise<PrintToPdfResult>;
+  saveBinaryFile: (opts: SaveBinaryFileOptions) => Promise<SaveBinaryFileResult>;
   openFileDialog: (opts?: {
     title?: string;
-    filters?: Array<{ name: string; extensions: string[] }>;
-  }) => Promise<string | null>;
+    filters?: RubatoFileFilter[];
+  }) => Promise<OpenFilePayload | null>;
   saveFileDialog: (opts?: {
     title?: string;
     defaultPath?: string;
-    filters?: Array<{ name: string; extensions: string[] }>;
+    filters?: RubatoFileFilter[];
   }) => Promise<string | null>;
-  printToPdf: (opts?: {
-    pageSize?: "Letter" | "A4" | "A5" | { width: number; height: number };
-    landscape?: boolean;
-    savePath?: string;
-  }) => Promise<{ savedPath?: string; base64?: string; byteLength: number }>;
   openExternal: (url: string) => Promise<void>;
+  onMenuAction: (callback: (action: RubatoMenuAction) => void) => () => void;
+  onOpenFile: (callback: (payload: OpenFilePayload) => void) => () => void;
   onOpenExternalFile: (callback: (filePath: string) => void) => () => void;
 }
 
+// Fetch bridge metadata synchronously once at preload time so React's very first
+// render immediately has the loopback API URL, 256-bit auth token, and platform.
+const initialInfo = (ipcRenderer.sendSync("rubato:get-bridge-info-sync") ?? {
+  apiBaseUrl: "",
+  authToken: "",
+  platform: process.platform,
+  isDesktop: true,
+}) as BridgeInfo;
+
+const invokePrintToPdf = (opts?: PrintToPdfOptions): Promise<PrintToPdfResult> =>
+  ipcRenderer.invoke("rubato:print-to-pdf", opts);
+
 const bridge: RubatoPlatformBridge = {
-  isDesktop: () => true,
-  getBridgeInfo: () => infoPromise,
-  getApiBaseUrl: () => cachedInfo?.apiBaseUrl ?? null,
-  getAuthToken: () => cachedInfo?.authToken ?? null,
+  isDesktop: true,
+  platform: initialInfo.platform,
+  getBridgeInfo: () => ipcRenderer.invoke("rubato:get-bridge-info"),
+  getApiBaseUrl: () => initialInfo.apiBaseUrl,
+  getAuthToken: () => initialInfo.authToken,
+  printToPDF: invokePrintToPdf,
+  printToPdf: invokePrintToPdf,
+  saveBinaryFile: (opts) => ipcRenderer.invoke("rubato:save-binary-file", opts),
   openFileDialog: (opts) => ipcRenderer.invoke("rubato:open-file-dialog", opts),
   saveFileDialog: (opts) => ipcRenderer.invoke("rubato:save-file-dialog", opts),
-  printToPdf: (opts) => ipcRenderer.invoke("rubato:print-to-pdf", opts),
   openExternal: (url) => ipcRenderer.invoke("rubato:open-external", url),
-  onOpenExternalFile: (callback) => {
-    const handler = (_event: Electron.IpcRendererEvent, filePath: string) => {
-      callback(filePath);
+  onMenuAction: (callback) => {
+    const handler = (_event: IpcRendererEvent, action: RubatoMenuAction) => {
+      callback(action);
     };
-    ipcRenderer.on("rubato:open-external-file", handler);
+    ipcRenderer.on("rubato:menu-action", handler);
     return () => {
-      ipcRenderer.removeListener("rubato:open-external-file", handler);
+      ipcRenderer.removeListener("rubato:menu-action", handler);
+    };
+  },
+  onOpenFile: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: OpenFilePayload) => {
+      callback(payload);
+    };
+    ipcRenderer.on("rubato:open-file", handler);
+    return () => {
+      ipcRenderer.removeListener("rubato:open-file", handler);
+    };
+  },
+  onOpenExternalFile: (callback) => {
+    const handler = (_event: IpcRendererEvent, payload: OpenFilePayload | string) => {
+      const filePath = typeof payload === "string" ? payload : payload.path;
+      if (filePath) {
+        callback(filePath);
+      }
+    };
+    ipcRenderer.on("rubato:open-file", handler);
+    return () => {
+      ipcRenderer.removeListener("rubato:open-file", handler);
     };
   },
 };

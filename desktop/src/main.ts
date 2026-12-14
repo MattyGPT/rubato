@@ -1,20 +1,31 @@
 /**
- * Rubato Desktop Shell (M6) — Electron Main Process
+ * Rubato Desktop Application — Electron Main Process
+ *
+ * Play freely. Engrave faithfully.
  *
  * Responsibilities:
- *  1. Spawns the authenticated Python 3.12 FastAPI backend sidecar on a free loopback port
- *     with a freshly generated 256-bit ephemeral Bearer token (`RUBATO_AUTH_TOKEN`).
- *  2. Polls `/api/health` before revealing the 1440×900 dark-studio BrowserWindow.
- *  3. Implements native OS menus, `.pscribe`/`.musicxml` file-association forwarding,
- *     native file dialogs, and Chromium `webContents.printToPDF()` parity export.
- *  4. Guarantees clean sidecar teardown on app quit or OS termination signals.
+ *  1. Single-instance lock (`app.requestSingleInstanceLock()`): focuses & restores
+ *     existing window and forwards supported file arguments (`.pscribe`, `.musicxml`,
+ *     `.mxl`, `.mid`, `.midi`, `.flac`, `.wav`, `.mp3`) via `rubato:open-file`.
+ *  2. Invisible Python 3.12 FastAPI sidecar supervisor: allocates a free loopback
+ *     port on `127.0.0.1`, generates a 256-bit `RUBATO_AUTH_TOKEN`, serves compiled
+ *     `frontend/dist/` directly (`RUBATO_SERVE_STATIC=1`, zero Vite HMR), polls BOTH
+ *     `/api/health` and authenticated `/api/projects`, and cleanly tears down the
+ *     entire sidecar process group on quit/SIGINT/SIGTERM.
+ *  3. Native OS menus (File, Edit, View, Transport, Help) forwarding studio actions
+ *     via `rubato:menu-action`, native OS Open/Save dialogs with atomic writes, and
+ *     native Chromium `webContents.printToPDF()` + Save dialog export.
+ *  4. Clean Wayland/Hyprland, X11, macOS, and Windows support + automated
+ *     `--smoke-test` (`RUBATO_DESKTOP_SMOKE=1`) verification mode.
  */
 
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 
 import {
@@ -23,15 +34,79 @@ import {
   dialog,
   ipcMain,
   Menu,
-  MenuItemConstructorOptions,
+  type MenuItemConstructorOptions,
+  nativeImage,
+  session,
   shell,
 } from "electron";
+
+import type {
+  BridgeInfo,
+  OpenFilePayload,
+  PrintToPdfOptions,
+  PrintToPdfResult,
+  RubatoMenuAction,
+  SaveBinaryFileOptions,
+  SaveBinaryFileResult,
+} from "./preload";
+
+const APP_DISPLAY_NAME = "Rubato";
+const WINDOW_TITLE = "Rubato — Play freely. Engrave faithfully.";
+const SUPPORTED_OPEN_EXT_RE = /\.(pscribe|musicxml|mxl|mid|midi|flac|wav|mp3)$/i;
+const MAX_INLINE_OPEN_BYTES = 256 * 1024 * 1024; // 256 MiB safety cap
+
+const IS_SMOKE_TEST =
+  process.argv.includes("--smoke-test") ||
+  process.env.RUBATO_DESKTOP_SMOKE === "1" ||
+  process.env.RUBATO_DESKTOP_SMOKE?.toLowerCase() === "true";
+
+app.setName(APP_DISPLAY_NAME);
+if (process.platform === "linux") {
+  // Align desktop integration with rubato.desktop (StartupWMClass=rubato)
+  const linuxApp = app as typeof app & { setDesktopName?: (name: string) => void };
+  if (typeof linuxApp.setDesktopName === "function") {
+    linuxApp.setDesktopName("rubato.desktop");
+  }
+}
+
+if (IS_SMOKE_TEST) {
+  process.on("uncaughtException", (err) => {
+    process.stderr.write(`[rubato-desktop] Uncaught exception in smoke test:\n${err.stack || err.message}\n`);
+    stopBackendSidecarSync();
+    cleanupSmokeTempDirs();
+    process.exit(1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    process.stderr.write(`[rubato-desktop] Unhandled rejection in smoke test:\n${String(reason)}\n`);
+    stopBackendSidecarSync();
+    cleanupSmokeTempDirs();
+    process.exit(1);
+  });
+}
+
+let smokeTempRoot: string | null = null;
+let smokeDataDir: string | null = null;
+
+if (IS_SMOKE_TEST) {
+  // Keep automated smoke tests completely isolated from a user's running instance
+  // and from their ~/.local/share/rubato project library.
+  smokeTempRoot = fsSync.mkdtempSync(path.join(os.tmpdir(), "rubato-desktop-smoke-"));
+  app.setPath("userData", path.join(smokeTempRoot, "user-data"));
+  if (!process.env.RUBATO_DATA_DIR) {
+    smokeDataDir = path.join(smokeTempRoot, "data");
+    fsSync.mkdirSync(smokeDataDir, { recursive: true });
+  }
+}
 
 interface SidecarState {
   port: number;
   baseUrl: string;
   authToken: string;
   process: ChildProcess | null;
+  exited: boolean;
+  exitCode: number | null;
+  exitSignal: NodeJS.Signals | null;
+  recentLogs: string[];
 }
 
 const sidecar: SidecarState = {
@@ -39,10 +114,26 @@ const sidecar: SidecarState = {
   baseUrl: "",
   authToken: "",
   process: null,
+  exited: false,
+  exitCode: null,
+  exitSignal: null,
+  recentLogs: [],
 };
 
 let mainWindow: BrowserWindow | null = null;
-let pendingOpenFile: string | null = null;
+let rendererReady = false;
+const pendingOpenFiles: string[] = [];
+let shuttingDown = false;
+
+function appendSidecarLog(chunk: string): void {
+  const lines = chunk.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  for (const line of lines) {
+    sidecar.recentLogs.push(line);
+    if (sidecar.recentLogs.length > 80) {
+      sidecar.recentLogs.shift();
+    }
+  }
+}
 
 function findFreeLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -62,35 +153,72 @@ function findFreeLoopbackPort(): Promise<number> {
   });
 }
 
-function pollHealth(baseUrl: string, timeoutMs = 20_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+function httpGetJsonStatus(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = 1500,
+): Promise<{ statusCode: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const attempt = () => {
-      const req = http.get(`${baseUrl}/api/health`, (res) => {
-        res.resume();
-        if (res.statusCode === 200) {
-          resolve();
+    const req = http.get(url, { headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => {
+        resolve({
+          statusCode: res.statusCode ?? 0,
+          body: Buffer.concat(chunks).toString("utf-8"),
+        });
+      });
+    });
+    req.on("error", reject);
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`HTTP timeout for ${url}`));
+    });
+  });
+}
+
+async function pollSidecarReady(
+  baseUrl: string,
+  authToken: string,
+  timeoutMs = 25_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() <= deadline) {
+    if (sidecar.exited) {
+      const tail = sidecar.recentLogs.slice(-12).join("\n");
+      throw new Error(
+        `Rubato Python sidecar exited prematurely (code=${sidecar.exitCode}, signal=${sidecar.exitSignal}).\n${tail}`,
+      );
+    }
+
+    try {
+      const health = await httpGetJsonStatus(`${baseUrl}/api/health`);
+      if (health.statusCode === 200) {
+        const projects = await httpGetJsonStatus(`${baseUrl}/api/projects`, {
+          Authorization: `Bearer ${authToken}`,
+        });
+        if (projects.statusCode === 200) {
           return;
         }
-        retry();
-      });
-      req.on("error", retry);
-      req.setTimeout(1000, () => {
-        req.destroy();
-        retry();
-      });
-    };
-
-    const retry = () => {
-      if (Date.now() > deadline) {
-        reject(new Error(`Timed out waiting for Rubato sidecar at ${baseUrl}/api/health`));
-        return;
+        if (projects.statusCode === 401) {
+          throw new Error(
+            `Rubato sidecar at ${baseUrl} rejected ephemeral RUBATO_AUTH_TOKEN (HTTP 401).`,
+          );
+        }
       }
-      setTimeout(attempt, 200);
-    };
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("HTTP 401")) {
+        throw err;
+      }
+    }
 
-    attempt();
-  });
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  const tail = sidecar.recentLogs.slice(-12).join("\n");
+  throw new Error(
+    `Timed out waiting for Rubato sidecar health + authenticated /api/projects at ${baseUrl}.\n${tail}`,
+  );
 }
 
 function resolveBackendDir(): string {
@@ -100,128 +228,383 @@ function resolveBackendDir(): string {
   return path.resolve(__dirname, "..", "..", "backend");
 }
 
-function resolveFrontendEntry(): { url?: string; file?: string } {
-  const devUrl = process.env.RUBATO_DEV_UI_URL;
-  if (devUrl) {
-    return { url: devUrl };
+function resolveFrontendDistDir(): string {
+  if (process.env.RUBATO_FRONTEND_DIST) {
+    return path.resolve(process.env.RUBATO_FRONTEND_DIST);
   }
-  const distIndex = app.isPackaged
-    ? path.join(app.getAppPath(), "frontend", "dist", "index.html")
-    : path.resolve(__dirname, "..", "..", "frontend", "dist", "index.html");
-  return { file: distIndex };
+  if (app.isPackaged) {
+    return path.join(app.getAppPath(), "frontend", "dist");
+  }
+  return path.resolve(__dirname, "..", "..", "frontend", "dist");
+}
+
+function resolveAppIconPath(): string | undefined {
+  const candidates = app.isPackaged
+    ? [
+        path.join(app.getAppPath(), "assets", "icon.png"),
+        path.join(process.resourcesPath, "icon.png"),
+        path.join(app.getAppPath(), "frontend", "dist", "favicon.svg"),
+      ]
+    : [
+        path.resolve(__dirname, "..", "assets", "icon.png"),
+        path.resolve(__dirname, "..", "..", "frontend", "public", "favicon.svg"),
+        path.resolve(__dirname, "..", "..", "frontend", "dist", "favicon.svg"),
+      ];
+
+  for (const candidate of candidates) {
+    if (fsSync.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function resolveUvBinary(): string {
+  if (process.env.RUBATO_UV_BIN) {
+    return process.env.RUBATO_UV_BIN;
+  }
+  const homeLocalUv = path.join(os.homedir(), ".local", "bin", "uv");
+  if (fsSync.existsSync(homeLocalUv)) {
+    return homeLocalUv;
+  }
+  return "uv";
 }
 
 async function startBackendSidecar(): Promise<void> {
   const port = await findFreeLoopbackPort();
   const token = crypto.randomBytes(32).toString("base64url");
   const backendDir = resolveBackendDir();
+  const frontendDistDir = resolveFrontendDistDir();
 
+  const indexHtml = path.join(frontendDistDir, "index.html");
+  if (!process.env.RUBATO_DEV_UI_URL && !fsSync.existsSync(indexHtml)) {
+    throw new Error(
+      `Compiled frontend bundle missing at ${indexHtml}. Run 'pnpm --dir frontend build' or './scripts/desktop.sh --rebuild'.`,
+    );
+  }
+
+  const baseUrl = `http://127.0.0.1:${port}`;
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    PATH: `${path.join(os.homedir(), ".local", "bin")}${path.delimiter}${process.env.PATH ?? ""}`,
     RUBATO_AUTH_TOKEN: token,
     RUBATO_HOST: "127.0.0.1",
     RUBATO_PORT: String(port),
-    RUBATO_CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173,file://",
+    RUBATO_SERVE_STATIC: "1",
+    RUBATO_FRONTEND_DIST: frontendDistDir,
+    RUBATO_CORS_ORIGINS: `${baseUrl},http://localhost:${port},http://localhost:5173,http://127.0.0.1:5173`,
   };
 
-  const uvBin = process.env.RUBATO_UV_BIN || "uv";
-  const child = spawn(
-    uvBin,
-    [
-      "run",
-      "--directory",
-      backendDir,
-      "uvicorn",
-      "rubato.api.app:app",
-      "--host",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--log-level",
-      "warning",
-    ],
-    {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
+  if (smokeDataDir) {
+    env.RUBATO_DATA_DIR = smokeDataDir;
+  }
 
-  child.stderr?.on("data", (chunk: Buffer) => {
-    process.stderr.write(`[rubato-sidecar] ${chunk.toString("utf-8")}`);
-  });
+  const uvBin = resolveUvBinary();
+  const args = [
+    "run",
+    "--no-sync",
+    "--directory",
+    backendDir,
+    "uvicorn",
+    "rubato.api.app:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(port),
+    "--log-level",
+    "warning",
+  ];
 
   sidecar.port = port;
-  sidecar.baseUrl = `http://127.0.0.1:${port}`;
+  sidecar.baseUrl = baseUrl;
   sidecar.authToken = token;
-  sidecar.process = child;
+  sidecar.exited = false;
+  sidecar.exitCode = null;
+  sidecar.exitSignal = null;
+  sidecar.recentLogs = [];
 
-  await pollHealth(sidecar.baseUrl);
+  const child = spawn(uvBin, args, {
+    env,
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    appendSidecarLog(chunk.toString("utf-8"));
+  });
+
+  child.stderr?.on("data", (chunk: Buffer) => {
+    const text = chunk.toString("utf-8");
+    appendSidecarLog(text);
+    if (!IS_SMOKE_TEST) {
+      process.stderr.write(`[rubato-sidecar] ${text}`);
+    }
+  });
+
+  child.on("error", (err) => {
+    appendSidecarLog(`spawn error: ${err.message}`);
+    sidecar.exited = true;
+  });
+
+  child.on("exit", (code, signal) => {
+    sidecar.exited = true;
+    sidecar.exitCode = code;
+    sidecar.exitSignal = signal;
+  });
+
+  sidecar.process = child;
+  await pollSidecarReady(baseUrl, token);
 }
 
-function stopBackendSidecar(): void {
-  const child = sidecar.process;
-  if (!child) return;
-  sidecar.process = null;
-  if (!child.killed) {
-    child.kill("SIGTERM");
-    setTimeout(() => {
-      if (!child.killed) {
-        child.kill("SIGKILL");
-      }
-    }, 3000).unref();
+function sendProcessGroupSignal(pid: number, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32") {
+    try {
+      // Negative PID signals the entire detached process group (uv + python/uvicorn)
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Fall through to direct PID signal if process group already gone
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already exited
   }
 }
 
-function forwardOpenFile(filePath: string): void {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("rubato:open-external-file", filePath);
+function stopBackendSidecarSync(): void {
+  const child = sidecar.process;
+  if (!child) return;
+  sidecar.process = null;
+  const pid = child.pid;
+  if (!pid || sidecar.exited) return;
+
+  sendProcessGroupSignal(pid, "SIGTERM");
+  const timer = setTimeout(() => {
+    if (!sidecar.exited) {
+      sendProcessGroupSignal(pid, "SIGKILL");
+    }
+  }, 2500);
+  timer.unref();
+}
+
+async function stopBackendSidecarAndWait(): Promise<void> {
+  const child = sidecar.process;
+  if (!child) return;
+  sidecar.process = null;
+  const pid = child.pid;
+  if (!pid || sidecar.exited) return;
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
+    child.once("exit", finish);
+    sendProcessGroupSignal(pid, "SIGTERM");
+
+    const killTimer = setTimeout(() => {
+      if (!sidecar.exited) {
+        sendProcessGroupSignal(pid, "SIGKILL");
+      }
+      setTimeout(finish, 300).unref();
+    }, 2500);
+    killTimer.unref();
+  });
+}
+
+function cleanupSmokeTempDirs(): void {
+  if (smokeTempRoot && fsSync.existsSync(smokeTempRoot)) {
+    try {
+      fsSync.rmSync(smokeTempRoot, { recursive: true, force: true });
+    } catch {
+      // Best-effort temp cleanup
+    }
+  }
+}
+
+async function writeFileAtomic(targetPath: string, data: Buffer): Promise<void> {
+  const dir = path.dirname(targetPath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.rubato-tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`,
+  );
+  try {
+    const handle = await fs.open(tmpPath, "w", 0o644);
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function buildOpenFilePayload(filePath: string): Promise<OpenFilePayload> {
+  const resolved = path.resolve(filePath);
+  const filename = path.basename(resolved);
+  try {
+    const st = await fs.stat(resolved);
+    if (st.isFile() && st.size <= MAX_INLINE_OPEN_BYTES) {
+      const buf = await fs.readFile(resolved);
+      return {
+        canceled: false,
+        path: resolved,
+        filename,
+        base64Data: buf.toString("base64"),
+      };
+    }
+  } catch {
+    // Directory bundle (e.g. unpacked .pscribe/) or unreadable file: forward path + filename
+  }
+  return {
+    canceled: false,
+    path: resolved,
+    filename,
+  };
+}
+
+function findSupportedFileArg(argv: string[]): string | undefined {
+  for (const arg of argv) {
+    if (!arg || arg.startsWith("-")) continue;
+    if (SUPPORTED_OPEN_EXT_RE.test(arg)) {
+      return arg;
+    }
+  }
+  return undefined;
+}
+
+async function forwardOpenFile(filePath: string): Promise<void> {
+  if (mainWindow && !mainWindow.isDestroyed() && rendererReady) {
+    const payload = await buildOpenFilePayload(filePath);
+    mainWindow.webContents.send("rubato:open-file", payload);
   } else {
-    pendingOpenFile = filePath;
+    pendingOpenFiles.push(filePath);
+  }
+}
+
+function sendMenuAction(action: RubatoMenuAction): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("rubato:menu-action", action);
+  }
+}
+
+function showAboutDialog(): void {
+  const options: Electron.MessageBoxOptions = {
+    type: "info",
+    title: "About Rubato",
+    message: WINDOW_TITLE,
+    detail:
+      `Version ${app.getVersion()}\n\n` +
+      "Local-first acoustic piano transcription & engraving studio.\n" +
+      "Engraving powered by Verovio (LGPLv3) + SMuFL Leland/Bravura/Petaluma (SIL OFL 1.1).\n" +
+      "See THIRD_PARTY_LICENSES.md for complete attributions.",
+  };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    void dialog.showMessageBox(mainWindow, options);
+  } else {
+    void dialog.showMessageBox(options);
   }
 }
 
 function buildAppMenu(): Menu {
+  const isMac = process.platform === "darwin";
+
+  const macAppMenu: MenuItemConstructorOptions[] = isMac
+    ? [
+        {
+          label: APP_DISPLAY_NAME,
+          submenu: [
+            { label: "About Rubato", click: showAboutDialog },
+            { type: "separator" },
+            { role: "services" },
+            { type: "separator" },
+            { role: "hide" },
+            { role: "hideOthers" },
+            { role: "unhide" },
+            { type: "separator" },
+            { role: "quit" },
+          ],
+        },
+      ]
+    : [];
+
   const template: MenuItemConstructorOptions[] = [
+    ...macAppMenu,
     {
       label: "File",
       submenu: [
         {
-          label: "Open Project or Score...",
+          label: "New Song",
+          accelerator: "CmdOrCtrl+N",
+          click: () => sendMenuAction("new-song"),
+        },
+        {
+          label: "Open File…",
           accelerator: "CmdOrCtrl+O",
           click: async () => {
-            if (!mainWindow) return;
+            if (!mainWindow || mainWindow.isDestroyed()) return;
             const res = await dialog.showOpenDialog(mainWindow, {
-              title: "Open Rubato Project or Score",
+              title: "Open Rubato Project, Score, or Recording",
               properties: ["openFile"],
               filters: [
                 {
                   name: "Rubato & Music Files",
-                  extensions: ["pscribe", "musicxml", "mxl", "mid", "midi", "wav", "flac", "mp3"],
+                  extensions: ["pscribe", "musicxml", "mxl", "mid", "midi", "flac", "wav", "mp3"],
                 },
+                { name: "All Files", extensions: ["*"] },
               ],
             });
             if (!res.canceled && res.filePaths[0]) {
-              forwardOpenFile(res.filePaths[0]);
+              await forwardOpenFile(res.filePaths[0]);
+            }
+          },
+        },
+        {
+          label: "Save",
+          accelerator: "CmdOrCtrl+S",
+          click: () => sendMenuAction("save"),
+        },
+        {
+          label: "Snapshots…",
+          accelerator: "CmdOrCtrl+Shift+S",
+          click: () => sendMenuAction("snapshots"),
+        },
+        { type: "separator" },
+        {
+          label: "Export Vector PDF…",
+          accelerator: "CmdOrCtrl+Shift+E",
+          click: () => sendMenuAction("export-pdf"),
+        },
+        {
+          label: "Print…",
+          accelerator: "CmdOrCtrl+P",
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.print({ silent: false, printBackground: true });
             }
           },
         },
         { type: "separator" },
-        {
-          label: "Print Score...",
-          accelerator: "CmdOrCtrl+P",
-          click: () => {
-            mainWindow?.webContents.print({ silent: false, printBackground: true });
-          },
-        },
-        { type: "separator" },
-        { role: "quit" },
+        isMac ? { role: "close" } : { role: "quit" },
       ],
     },
     {
       label: "Edit",
       submenu: [
-        { role: "undo" },
-        { role: "redo" },
+        // `registerAccelerator: false` keeps Ctrl/Cmd+Z flowing cleanly to
+        // Rubato's score Undo/Redo stack AND native text inputs.
+        { role: "undo", registerAccelerator: false },
+        { role: "redo", registerAccelerator: false },
         { type: "separator" },
         { role: "cut" },
         { role: "copy" },
@@ -232,57 +615,101 @@ function buildAppMenu(): Menu {
     {
       label: "View",
       submenu: [
+        {
+          label: "Toggle Piano Roll",
+          accelerator: "CmdOrCtrl+Shift+P",
+          click: () => sendMenuAction("toggle-roll"),
+        },
+        { type: "separator" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { role: "resetZoom" },
+        { type: "separator" },
         { role: "reload" },
         { role: "toggleDevTools" },
         { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
-        { type: "separator" },
         { role: "togglefullscreen" },
+      ],
+    },
+    {
+      label: "Transport",
+      submenu: [
+        {
+          label: "Play / Pause",
+          accelerator: "Space",
+          registerAccelerator: false,
+          click: () => sendMenuAction("toggle-play"),
+        },
+        {
+          label: "Record",
+          accelerator: "CmdOrCtrl+Shift+R",
+          click: () => sendMenuAction("record"),
+        },
+        {
+          label: "Flip Mic / Synth",
+          accelerator: "CmdOrCtrl+B",
+          click: () => sendMenuAction("flip-ab"),
+        },
       ],
     },
     {
       label: "Help",
       submenu: [
         {
+          label: "Keyboard Shortcuts",
+          accelerator: "CmdOrCtrl+/",
+          click: () => sendMenuAction("shortcuts"),
+        },
+        { type: "separator" },
+        {
           label: "About Rubato",
-          click: () => {
-            dialog.showMessageBox({
-              type: "info",
-              title: "About Rubato",
-              message: "Rubato — Play freely. Engrave faithfully.",
-              detail:
-                "Local-first acoustic-to-engraved-score piano studio.\n" +
-                "Engraving powered by Verovio (LGPLv3) + SMuFL Leland/Bravura/Petaluma (SIL OFL 1.1).\n" +
-                "See THIRD_PARTY_LICENSES.md for complete attributions.",
-            });
-          },
+          click: showAboutDialog,
         },
       ],
     },
   ];
+
   return Menu.buildFromTemplate(template);
 }
 
-function registerIpcHandlers(): void {
-  ipcMain.handle("rubato:get-bridge-info", () => ({
+function getBridgeInfoPayload(): BridgeInfo {
+  return {
     apiBaseUrl: sidecar.baseUrl,
     authToken: sidecar.authToken,
     platform: process.platform,
     isDesktop: true,
-  }));
+  };
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.on("rubato:get-bridge-info-sync", (event) => {
+    event.returnValue = getBridgeInfoPayload();
+  });
+
+  ipcMain.handle("rubato:get-bridge-info", () => getBridgeInfoPayload());
 
   ipcMain.handle(
     "rubato:open-file-dialog",
-    async (_evt, opts?: { title?: string; filters?: Electron.FileFilter[] }) => {
-      if (!mainWindow) return null;
+    async (
+      _evt,
+      opts?: { title?: string; filters?: Electron.FileFilter[] },
+    ): Promise<OpenFilePayload | null> => {
+      if (!mainWindow || mainWindow.isDestroyed()) return null;
       const res = await dialog.showOpenDialog(mainWindow, {
         title: opts?.title || "Open File",
         properties: ["openFile"],
-        filters: opts?.filters,
+        filters: opts?.filters ?? [
+          {
+            name: "Rubato & Music Files",
+            extensions: ["pscribe", "musicxml", "mxl", "mid", "midi", "flac", "wav", "mp3"],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ],
       });
-      return res.canceled ? null : (res.filePaths[0] ?? null);
+      if (res.canceled || !res.filePaths[0]) {
+        return null;
+      }
+      return buildOpenFilePayload(res.filePaths[0]);
     },
   );
 
@@ -291,8 +718,8 @@ function registerIpcHandlers(): void {
     async (
       _evt,
       opts?: { title?: string; defaultPath?: string; filters?: Electron.FileFilter[] },
-    ) => {
-      if (!mainWindow) return null;
+    ): Promise<string | null> => {
+      if (!mainWindow || mainWindow.isDestroyed()) return null;
       const res = await dialog.showSaveDialog(mainWindow, {
         title: opts?.title || "Save File",
         defaultPath: opts?.defaultPath,
@@ -303,48 +730,134 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    "rubato:save-binary-file",
+    async (_evt, opts: SaveBinaryFileOptions): Promise<SaveBinaryFileResult> => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        throw new Error("No active Rubato window for saveBinaryFile");
+      }
+      const defaultPath = opts?.defaultFilename || opts?.defaultPath || "rubato-export.bin";
+      const res = await dialog.showSaveDialog(mainWindow, {
+        title: opts?.title || "Save Export",
+        defaultPath,
+        filters: opts?.filters,
+      });
+      if (res.canceled || !res.filePath) {
+        return { canceled: true, saved: false, byteLength: 0 };
+      }
+
+      const buf = Buffer.from(opts.base64Data || "", "base64");
+      await writeFileAtomic(res.filePath, buf);
+      return {
+        canceled: false,
+        saved: true,
+        filePath: res.filePath,
+        savedPath: res.filePath,
+        byteLength: buf.byteLength,
+      };
+    },
+  );
+
+  ipcMain.handle(
     "rubato:print-to-pdf",
-    async (
-      _evt,
-      opts?: {
-        pageSize?: "Letter" | "A4" | "A5" | { width: number; height: number };
-        landscape?: boolean;
-        savePath?: string;
-      },
-    ) => {
-      if (!mainWindow) {
+    async (_evt, opts?: PrintToPdfOptions): Promise<PrintToPdfResult> => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
         throw new Error("No active Rubato window for printToPDF");
       }
+
       const pdfBuf = await mainWindow.webContents.printToPDF({
         printBackground: true,
         landscape: Boolean(opts?.landscape),
         pageSize: opts?.pageSize ?? "Letter",
         margins: { top: 0, bottom: 0, left: 0, right: 0 },
       });
+
       if (opts?.savePath) {
-        await fs.writeFile(opts.savePath, pdfBuf);
-        return { savedPath: opts.savePath, byteLength: pdfBuf.byteLength };
+        await writeFileAtomic(opts.savePath, pdfBuf);
+        return {
+          canceled: false,
+          saved: true,
+          filePath: opts.savePath,
+          savedPath: opts.savePath,
+          byteLength: pdfBuf.byteLength,
+        };
       }
-      return { base64: pdfBuf.toString("base64"), byteLength: pdfBuf.byteLength };
+
+      if (opts?.skipDialog) {
+        return {
+          canceled: false,
+          saved: false,
+          base64: pdfBuf.toString("base64"),
+          byteLength: pdfBuf.byteLength,
+        };
+      }
+
+      const res = await dialog.showSaveDialog(mainWindow, {
+        title: opts?.title || "Export Score to PDF",
+        defaultPath: opts?.defaultFilename || "rubato-score.pdf",
+        filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+      });
+
+      if (res.canceled || !res.filePath) {
+        return { canceled: true, saved: false, byteLength: 0 };
+      }
+
+      await writeFileAtomic(res.filePath, pdfBuf);
+      return {
+        canceled: false,
+        saved: true,
+        filePath: res.filePath,
+        savedPath: res.filePath,
+        byteLength: pdfBuf.byteLength,
+      };
     },
   );
 
   ipcMain.handle("rubato:open-external", async (_evt, url: string) => {
-    if (url.startsWith("https://") || url.startsWith("http://")) {
+    if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
       await shell.openExternal(url);
     }
   });
 }
 
+function configureSessionPermissions(): void {
+  const allowedOrigin = new URL(process.env.RUBATO_DEV_UI_URL || sidecar.baseUrl).origin;
+  const allowedPermissions = new Set([
+    "media",
+    "audioCapture",
+    "midi",
+    "midiSysex",
+    "clipboard-read",
+    "clipboard-sanitized-write",
+    "fullscreen",
+  ]);
+
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    try {
+      const origin = new URL(webContents.getURL()).origin;
+      callback(origin === allowedOrigin && allowedPermissions.has(permission));
+    } catch {
+      callback(false);
+    }
+  });
+}
+
 async function createMainWindow(): Promise<void> {
+  rendererReady = false;
+
+  const iconPath = resolveAppIconPath();
+  const iconImage = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1080,
     minHeight: 700,
-    title: "Rubato — Play freely. Engrave faithfully.",
+    show: false,
+    title: WINDOW_TITLE,
     backgroundColor: "#101217",
+    icon: iconImage && !iconImage.isEmpty() ? iconImage : iconPath,
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
+    autoHideMenuBar: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -355,81 +868,241 @@ async function createMainWindow(): Promise<void> {
 
   Menu.setApplicationMenu(buildAppMenu());
 
-  const entry = resolveFrontendEntry();
-  if (entry.url) {
-    await mainWindow.loadURL(entry.url);
-  } else if (entry.file) {
-    await mainWindow.loadFile(entry.file);
+  const targetUrl = process.env.RUBATO_DEV_UI_URL || sidecar.baseUrl;
+  const allowedOrigin = new URL(targetUrl).origin;
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith("https://") || url.startsWith("http://")) {
+      void shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
+
+  mainWindow.webContents.on("will-navigate", (event, navUrl) => {
+    try {
+      if (new URL(navUrl).origin !== allowedOrigin) {
+        event.preventDefault();
+        if (navUrl.startsWith("https://") || navUrl.startsWith("http://")) {
+          void shell.openExternal(navUrl);
+        }
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+
+  if (!IS_SMOKE_TEST) {
+    mainWindow.once("ready-to-show", () => {
+      mainWindow?.show();
+    });
   }
 
-  mainWindow.webContents.once("did-finish-load", () => {
-    if (pendingOpenFile) {
-      forwardOpenFile(pendingOpenFile);
-      pendingOpenFile = null;
+  mainWindow.webContents.on("did-finish-load", () => {
+    rendererReady = true;
+    while (pendingOpenFiles.length > 0) {
+      const next = pendingOpenFiles.shift();
+      if (next) {
+        void forwardOpenFile(next);
+      }
     }
   });
 
   mainWindow.on("closed", () => {
     mainWindow = null;
+    rendererReady = false;
   });
+
+  await mainWindow.loadURL(targetUrl);
 }
 
-// Handle macOS Finder file-association double-clicks
+async function runSmokeVerification(): Promise<void> {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    throw new Error("Smoke test failed: mainWindow not created");
+  }
+
+  // 1. Verify unauthenticated API request is rejected (401)
+  const unauth = await httpGetJsonStatus(`${sidecar.baseUrl}/api/projects`);
+  if (unauth.statusCode !== 401) {
+    throw new Error(`Expected 401 for unauthenticated /api/projects, got ${unauth.statusCode}`);
+  }
+
+  // 2. Verify authenticated API request returns projects JSON
+  const authed = await httpGetJsonStatus(`${sidecar.baseUrl}/api/projects`, {
+    Authorization: `Bearer ${sidecar.authToken}`,
+  });
+  if (authed.statusCode !== 200) {
+    throw new Error(`Expected 200 for authenticated /api/projects, got ${authed.statusCode}`);
+  }
+  const projects = JSON.parse(authed.body) as unknown[];
+  if (!Array.isArray(projects)) {
+    throw new Error("Expected /api/projects to return a JSON array");
+  }
+
+  // 3. Verify renderer loaded compiled frontend/dist + complete window.__RUBATO_BRIDGE__
+  const probe = (await mainWindow.webContents.executeJavaScript(
+    `(async () => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const root = document.getElementById('root');
+        if (root && root.childElementCount > 0) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const b = window.__RUBATO_BRIDGE__;
+      return {
+        title: document.title,
+        origin: window.location.origin,
+        rootChildren: document.getElementById('root')?.childElementCount ?? 0,
+        hasBridge: Boolean(b),
+        isDesktop: b?.isDesktop === true,
+        platform: b?.platform ?? null,
+        apiBaseUrl: b?.getApiBaseUrl?.() ?? null,
+        tokenMatches: b?.getAuthToken?.() === ${JSON.stringify(sidecar.authToken)},
+        methods: {
+          printToPDF: typeof b?.printToPDF === 'function',
+          saveBinaryFile: typeof b?.saveBinaryFile === 'function',
+          openFileDialog: typeof b?.openFileDialog === 'function',
+          onMenuAction: typeof b?.onMenuAction === 'function',
+          onOpenFile: typeof b?.onOpenFile === 'function',
+        },
+      };
+    })()`,
+    true,
+  )) as {
+    title: string;
+    origin: string;
+    rootChildren: number;
+    hasBridge: boolean;
+    isDesktop: boolean;
+    platform: string | null;
+    apiBaseUrl: string | null;
+    tokenMatches: boolean;
+    methods: Record<string, boolean>;
+  };
+
+  if (!probe.hasBridge || !probe.isDesktop) {
+    throw new Error(`PlatformBridge missing or isDesktop !== true: ${JSON.stringify(probe)}`);
+  }
+  if (probe.apiBaseUrl !== sidecar.baseUrl) {
+    throw new Error(`Bridge apiBaseUrl mismatch: expected ${sidecar.baseUrl}, got ${probe.apiBaseUrl}`);
+  }
+  if (!probe.tokenMatches) {
+    throw new Error("Bridge authToken did not match ephemeral sidecar token");
+  }
+  for (const [name, ok] of Object.entries(probe.methods)) {
+    if (!ok) {
+      throw new Error(`Bridge method missing: ${name}`);
+    }
+  }
+  if (!probe.title.includes("Rubato") || probe.rootChildren < 1) {
+    throw new Error(`Frontend SPA did not hydrate properly: ${JSON.stringify(probe)}`);
+  }
+
+  // 4. Verify native Chromium printToPDF works end-to-end
+  const pdfBuf = await mainWindow.webContents.printToPDF({
+    printBackground: true,
+    pageSize: "Letter",
+  });
+  if (!pdfBuf.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
+    throw new Error("printToPDF did not emit a valid %PDF- document");
+  }
+
+  process.stdout.write(
+    `RUBATO_DESKTOP_SMOKE_OK port=${sidecar.port} platform=${probe.platform} projects=${projects.length} rootChildren=${probe.rootChildren} pdfBytes=${pdfBuf.byteLength}\n`,
+  );
+}
+
+async function shutdownGracefully(exitCode = 0): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.destroy();
+    mainWindow = null;
+  }
+  await stopBackendSidecarAndWait();
+  cleanupSmokeTempDirs();
+  app.exit(exitCode);
+}
+
+// macOS Finder file-association double-clicks
 app.on("open-file", (event, filePath) => {
   event.preventDefault();
-  forwardOpenFile(filePath);
+  void forwardOpenFile(filePath);
 });
 
-// Single-instance lock so double-clicking .pscribe on Linux/Windows focuses existing window
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
-    const fileArg = argv.find((arg) =>
-      /\.(pscribe|musicxml|mxl|mid|midi)$/i.test(arg),
-    );
+    const fileArg = findSupportedFileArg(argv);
     if (fileArg) {
-      forwardOpenFile(fileArg);
+      void forwardOpenFile(fileArg);
     }
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
       mainWindow.focus();
     }
   });
 
   app.whenReady().then(async () => {
-    // Pass startup CLI file argument if launched by file association
-    const cliFile = process.argv.find((arg) =>
-      /\.(pscribe|musicxml|mxl|mid|midi)$/i.test(arg),
-    );
-    if (cliFile) {
-      pendingOpenFile = cliFile;
-    }
+    try {
+      const cliFile = findSupportedFileArg(process.argv.slice(1));
+      if (cliFile) {
+        pendingOpenFiles.push(cliFile);
+      }
 
-    registerIpcHandlers();
-    await startBackendSidecar();
-    await createMainWindow();
+      registerIpcHandlers();
+      await startBackendSidecar();
+      configureSessionPermissions();
+      await createMainWindow();
+
+      if (IS_SMOKE_TEST) {
+        await runSmokeVerification();
+        await shutdownGracefully(0);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.stack || err.message : String(err);
+      process.stderr.write(`[rubato-desktop] Startup failed:\n${message}\n`);
+      if (!IS_SMOKE_TEST) {
+        dialog.showErrorBox("Rubato Failed to Start", err instanceof Error ? err.message : String(err));
+      }
+      await shutdownGracefully(1);
+    }
+  });
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0 && sidecar.baseUrl && !IS_SMOKE_TEST) {
+      void createMainWindow();
+    }
   });
 
   app.on("before-quit", () => {
-    stopBackendSidecar();
+    stopBackendSidecarSync();
+  });
+
+  app.on("will-quit", () => {
+    stopBackendSidecarSync();
+    cleanupSmokeTempDirs();
   });
 
   app.on("window-all-closed", () => {
-    stopBackendSidecar();
+    if (IS_SMOKE_TEST) return;
     if (process.platform !== "darwin") {
+      stopBackendSidecarSync();
       app.quit();
     }
   });
 
   process.on("SIGINT", () => {
-    stopBackendSidecar();
-    app.quit();
+    void shutdownGracefully(0);
   });
 
   process.on("SIGTERM", () => {
-    stopBackendSidecar();
-    app.quit();
+    void shutdownGracefully(0);
+  });
+
+  process.on("exit", () => {
+    stopBackendSidecarSync();
   });
 }

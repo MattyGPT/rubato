@@ -1,35 +1,49 @@
-# Rubato Desktop Shell (`desktop/`)
+# Rubato Desktop Application (`desktop/`)
 
-Thin **Electron** desktop wrapper (Milestone `M6`) hosting the local-first Rubato Studio UI and supervising the authenticated Python 3.12 FastAPI audio/ML sidecar.
+Native **Electron** desktop application for **Rubato** (*"Play freely. Engrave faithfully."*) across Linux (Omarchy/Hyprland Wayland + X11), macOS, and Windows.
 
-## Why Electron (Blink/Chromium)
-Rubato relies on deterministic Chromium `AudioWorklet` timing (`SpessaSynth` + WSOLA time-stretching locked to one `AudioContext` master clock) and crisp SVG/Canvas rendering across Linux (PipeWire/ALSA), macOS (CoreAudio), and Windows (WASAPI). Wrapping the React/Vite app in a thin context-isolated Electron shell avoids Linux WebKitGTK `AudioWorklet` and GStreamer inconsistencies while keeping desktop-specific APIs strictly behind `window.__RUBATO_BRIDGE__`.
+## Architecture
+- **Zero localhost URL & zero Vite HMR:** The Electron main process (`desktop/src/main.ts`) spawns the Python 3.12 FastAPI sidecar invisibly on a random free loopback port (`127.0.0.1`) with an ephemeral 256-bit `RUBATO_AUTH_TOKEN` and `RUBATO_SERVE_STATIC=1`, serving the compiled `frontend/dist/` bundle directly.
+- **Deterministic Audio & Engraving:** Blink/Chromium provides consistent `AudioWorklet` timing (`SpessaSynth` + WSOLA time-stretching locked to one `AudioContext` master clock) and crisp Verovio SMuFL SVG/Canvas engraving across PipeWire/ALSA, CoreAudio, and WASAPI.
+- **Process-Group Supervision:** Polls both `/api/health` and authenticated `/api/projects` before showing the window, and terminates the entire sidecar process group (`uv` + `uvicorn`) cleanly on quit, `SIGINT`, or `SIGTERM`.
+- **Single-Instance Lock & File Associations:** Second invocations focus & restore the active window and forward `.pscribe`, `.musicxml`, `.mxl`, `.mid`, `.midi`, `.flac`, `.wav`, and `.mp3` paths via `rubato:open-file`.
 
 ## `PlatformBridge` Contract (`window.__RUBATO_BRIDGE__`)
 Exposed safely via `desktop/src/preload.ts` (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`):
-- `isDesktop()` — `true` inside Electron
-- `getBridgeInfo()` / `getApiBaseUrl()` / `getAuthToken()` — loopback sidecar URL + per-launch 256-bit ephemeral Bearer token
-- `openFileDialog(opts)` / `saveFileDialog(opts)` — native OS file pickers
-- `printToPdf(opts)` — native Chromium `webContents.printToPDF()` parity fallback (full Unicode shaping for CJK/Cyrillic/Arabic titles & lyrics)
-- `onOpenExternalFile(cb)` — handles OS `.pscribe`, `.musicxml`, `.mxl`, and `.mid` file-association double-clicks
+- `isDesktop: true`, `platform` — synchronous desktop detection and OS platform
+- `getApiBaseUrl()` / `getAuthToken()` / `getBridgeInfo()` — loopback sidecar URL + ephemeral 256-bit Bearer token (loaded synchronously before first React render)
+- `printToPDF(opts?)` — native Chromium `webContents.printToPDF()` + native OS Save dialog with atomic write
+- `saveBinaryFile({ defaultFilename, filters, base64Data })` — native OS Save dialog with atomic write
+- `openFileDialog({ filters })` — native OS Open dialog returning `{ path, filename, base64Data }`
+- `onMenuAction(cb)` — subscribes to native OS menu actions (`new-song`, `save`, `snapshots`, `export-pdf`, `toggle-roll`, `toggle-play`, `record`, `flip-ab`, `shortcuts`), returning an unsubscribe function
+- `onOpenFile(cb)` — subscribes to OS file-open / single-instance forwarded files, returning an unsubscribe function
 
-## Development & Packaging
+## Quick Start
 ```bash
-# 1. Build the frontend production bundle
-cd frontend && pnpm build
+# Launch the native desktop app (auto-builds frontend/dist and desktop/dist if needed)
+./scripts/desktop.sh
 
-# 2. Install desktop dependencies & run Electron locally
-cd ../desktop
-pnpm install
-pnpm dev
+# Force clean rebuild of frontend + desktop before launching
+./scripts/desktop.sh --rebuild
 
-# 3. Package cross-platform installers
-pnpm package:linux   # Linux AppImage
-pnpm package:mac     # macOS Universal DMG
-pnpm package:win     # Windows NSIS installer
+# Run automated end-to-end desktop smoke test (sidecar auth + Electron + PlatformBridge + PDF)
+./scripts/desktop.sh --smoke-test
+
+# Install Omarchy/Linux app launcher entry (Super + Space -> Rubato)
+./scripts/install-desktop-entry.sh
+```
+
+## Packaging
+```bash
+pnpm --dir frontend build
+pnpm --dir desktop install
+pnpm --dir desktop run build
+pnpm --dir desktop run package:linux   # Linux AppImage
+pnpm --dir desktop run package:mac     # macOS DMG
+pnpm --dir desktop run package:win     # Windows NSIS installer
 ```
 
 To attach Electron to a running Vite HMR server during UI development:
 ```bash
-RUBATO_DEV_UI_URL=http://127.0.0.1:5173 pnpm dev
+RUBATO_DEV_UI_URL=http://127.0.0.1:5173 pnpm --dir desktop run dev
 ```
