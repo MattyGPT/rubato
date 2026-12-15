@@ -15,9 +15,13 @@ from fastapi.testclient import TestClient
 from rubato.api import create_app
 from rubato.copilot.patch_validator import validate_copilot_response
 from rubato.copilot.providers import (
+    COPILOT_MAX_OUTPUT_TOKENS,
     CopilotRuntimeState,
     MusicalityCopilotClient,
     _encode_audio_excerpt_b64,
+    build_symbolic_score_context,
+    parse_prompt_measure_range,
+    parse_prompt_requested_count,
 )
 from rubato.copilot.router import get_copilot_client
 from rubato.schema import (
@@ -25,6 +29,7 @@ from rubato.schema import (
     ScoreDocument,
     ScoreMeasure,
     ScoreNote,
+    ScoreSpanner,
     SpelledPitch,
 )
 
@@ -622,3 +627,417 @@ def test_copilot_settings_persist_across_restart_without_api_key(tmp_path: Path)
     assert restored["hasApiKey"] is False
     # Clean up singleton for subsequent tests
     singleton.state.settings = CopilotSettings()
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 10: Long-Score Range Context, Count Parsing, 8192 Token Budget & Scope Aliases
+# ---------------------------------------------------------------------------
+
+
+def _long_score(num_measures: int = 259) -> ScoreDocument:
+    """Create a realistic long piano score (default 259 bars, 10 RH + 10 LH notes/bar)."""
+    measures: list[ScoreMeasure] = []
+    for m_num in range(1, num_measures + 1):
+        notes: list[ScoreNote] = []
+        for idx in range(10):
+            notes.append(
+                ScoreNote(
+                    note_id=f"n_{m_num}_rh_{idx}",
+                    pitch=SpelledPitch(step="C", alter=0, octave=5),
+                    onset_tick=idx * 320,
+                    duration_ticks=320,
+                    notated_duration="eighth",
+                    staff=1,
+                    voice=1,
+                )
+            )
+            notes.append(
+                ScoreNote(
+                    note_id=f"n_{m_num}_lh_{idx}",
+                    pitch=SpelledPitch(step="C", alter=0, octave=3),
+                    onset_tick=idx * 320,
+                    duration_ticks=320,
+                    notated_duration="eighth",
+                    staff=2,
+                    voice=1,
+                )
+            )
+        measures.append(
+            ScoreMeasure(
+                measure_id=f"m_{m_num:03d}",
+                measure_number=m_num,
+                duration_ticks=3840,
+                notes=notes,
+            )
+        )
+    return ScoreDocument(
+        measures=measures,
+        spanners=[
+            ScoreSpanner(
+                spanner_id="ped_200",
+                kind="pedal",
+                staff=2,
+                start_measure=200,
+                start_tick=0,
+                end_measure=205,
+                end_tick=3840,
+                pedal_style="pedstar",
+            )
+        ],
+    )
+
+
+def test_copilot_prompt_range_and_count_parsers_on_259_bars() -> None:
+    prompt = "tell me at least 20 changes to make in the last 100 measures"
+    assert parse_prompt_measure_range(prompt, 259) == (160, 259)
+    assert parse_prompt_requested_count(prompt) == 20
+
+    # Tolerates real-world typo "meassures"
+    assert (
+        parse_prompt_measure_range(
+            "tell me at least 20 changes to make in the last 100 meassures", 259
+        )
+        == (160, 259)
+    )
+    assert parse_prompt_measure_range("final 40 bars", 259) == (220, 259)
+    assert parse_prompt_measure_range("first 24 measures", 259) == (1, 24)
+    assert parse_prompt_measure_range("polish bars 150 to 259", 259) == (150, 259)
+    assert parse_prompt_measure_range("from bar 80-120 add slurs", 259) == (80, 120)
+    assert parse_prompt_measure_range("work on the second half", 259) == (130, 259)
+    assert parse_prompt_measure_range("refine the first half", 259) == (1, 129)
+    assert parse_prompt_measure_range("polish dynamics everywhere", 259) is None
+
+    assert parse_prompt_requested_count("give me 12 suggestions for the ending") == 12
+    assert parse_prompt_requested_count("propose 60 improvements") == 40  # clamped 1..40
+    assert parse_prompt_requested_count("make the last 100 measures louder") is None
+
+
+def test_copilot_symbolic_context_slices_last_100_and_samples_full_259_bars() -> None:
+    score = _long_score(259)
+    prompt = "tell me at least 20 changes to make in the last 100 measures"
+
+    # Prompt-targeted range: includes ALL 100 measures 160..259 (and NOT bars 1..32!)
+    ctx = build_symbolic_score_context(score, user_prompt=prompt)
+    assert ctx["totalMeasures"] == 259
+    assert ctx["contextMeasureRange"] == [160, 259]
+    measure_nums = [m["m"] for m in ctx["measures"]]
+    assert len(measure_nums) == 100
+    assert measure_nums[0] == 160
+    assert measure_nums[-1] == 259
+    assert all(m >= 160 for m in measure_nums)
+    assert "contextSampled" not in ctx
+    # Compact mode (>40 bars) caps RH/LH to <= 8 notes each and includes pedal flag
+    assert len(ctx["measures"][0]["rh"]) == 8
+    assert len(ctx["measures"][0]["lh"]) == 8
+    m200 = next(m for m in ctx["measures"] if m["m"] == 200)
+    assert m200["ped"] is True
+
+    # Full-song context with no range prompt: spans 1..259 evenly (never truncated to [:32]!)
+    full_ctx = build_symbolic_score_context(score)
+    assert full_ctx["totalMeasures"] == 259
+    assert full_ctx["contextMeasureRange"] == [1, 259]
+    assert full_ctx["contextSampled"] is True
+    full_nums = [m["m"] for m in full_ctx["measures"]]
+    assert len(full_nums) == 120
+    assert full_nums[0] == 1
+    assert full_nums[-1] == 259
+
+
+def test_copilot_8192_token_budgets_range_directives_and_generous_timeout() -> None:
+    score = _long_score(259)
+    prompt = "tell me at least 20 changes to make in the last 100 measures"
+    valid_20_reply = {
+        "suggestions": [
+            {
+                "scope": ["dynamics", "pedal", "tempo", "expression"][i % 4],
+                "title": f"Refine phrasing at Bar {160 + i * 5}",
+                "rationale": "Builds late-piece momentum across the final 100 bars.",
+                "startMeasure": 160 + i * 5,
+                "endMeasure": 160 + i * 5,
+                "commands": [
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": f"Add dynamic at Bar {160 + i * 5}",
+                        "payload": {
+                            "op": "add_dynamic",
+                            "measure": 160 + i * 5,
+                            "marking": "mf" if i % 2 == 0 else "f",
+                        },
+                    }
+                ],
+            }
+            for i in range(20)
+        ]
+    }
+    reply_str = json.dumps(valid_20_reply)
+
+    # 1. Ollama: options.num_predict == 8192 + range/count directives + timeout >= 90s
+    ollama_bodies: list[dict] = []
+    seen_timeouts: list[float] = []
+
+    def ollama_handler(req: httpx.Request) -> httpx.Response:
+        ollama_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"message": {"content": reply_str}})
+
+    ollama_client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(
+                enabled=True,
+                provider="ollama",
+                endpoint_url="http://127.0.0.1:11434",
+                model="qwen2.5:14b",
+                timeout_seconds=30.0,
+            )
+        ),
+        transport=httpx.MockTransport(ollama_handler),
+    )
+    orig_client_factory = ollama_client._client
+
+    def spy_client(timeout: float | None = None) -> httpx.Client:
+        c = orig_client_factory(timeout=timeout)
+        seen_timeouts.append(float(c.timeout.read or 0.0))
+        return c
+
+    ollama_client._client = spy_client  # type: ignore[method-assign]
+    ol_res = ollama_client.suggest_refinements(score, user_prompt=prompt)
+    assert len(ol_res.suggestions) == 20
+    assert ol_res.rejected_reasons == []
+    assert ollama_bodies[0]["options"]["num_predict"] == COPILOT_MAX_OUTPUT_TOKENS == 8192
+    assert seen_timeouts == [90.0]
+    user_msg = ollama_bodies[0]["messages"][1]["content"]
+    assert "TARGET MEASURE RANGE: Bars 160..259" in user_msg
+    assert "do NOT suggest changes in Bars 1..159" in user_msg
+    assert "REQUESTED COUNT: Return at least 20" in user_msg
+    assert '"contextMeasureRange":[160,259]' in user_msg
+
+    # 2. OpenAI-compatible: max_tokens == 8192
+    oai_bodies: list[dict] = []
+
+    def oai_handler(req: httpx.Request) -> httpx.Response:
+        oai_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": reply_str}}]})
+
+    oai_client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(
+                enabled=True,
+                provider="openai_compatible",
+                endpoint_url="http://127.0.0.1:1234/v1",
+                model="qwen2.5:14b",
+            )
+        ),
+        transport=httpx.MockTransport(oai_handler),
+    )
+    assert len(oai_client.suggest_refinements(score, user_prompt=prompt).suggestions) == 20
+    assert oai_bodies[0]["max_tokens"] == 8192
+
+    # 3. Gemini: generationConfig.maxOutputTokens == 8192
+    gem_bodies: list[dict] = []
+
+    def gem_handler(req: httpx.Request) -> httpx.Response:
+        gem_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": reply_str}]}}]},
+        )
+
+    gem_client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(enabled=True, provider="gemini", model="gemini-2.5-flash"),
+            runtime_api_key="test-key",
+        ),
+        transport=httpx.MockTransport(gem_handler),
+    )
+    assert len(gem_client.suggest_refinements(score, user_prompt=prompt).suggestions) == 20
+    assert gem_bodies[0]["generationConfig"]["maxOutputTokens"] == 8192
+
+    # 4. Anthropic: max_tokens == 8192
+    ant_bodies: list[dict] = []
+
+    def ant_handler(req: httpx.Request) -> httpx.Response:
+        ant_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"content": [{"text": reply_str}]})
+
+    ant_client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(enabled=True, provider="anthropic"),
+            runtime_api_key="test-ant-key",
+        ),
+        transport=httpx.MockTransport(ant_handler),
+    )
+    assert len(ant_client.suggest_refinements(score, user_prompt=prompt).suggestions) == 20
+    assert ant_bodies[0]["max_tokens"] == 8192
+
+
+def test_copilot_validator_scope_aliases_and_off_range_filtering(tmp_path: Path) -> None:
+    score = _long_score(259)
+    raw = {
+        "suggestions": [
+            {
+                "scope": "dynamics",
+                "title": "Alias dynamics -> expression",
+                "rationale": "Crescendo toward climax",
+                "startMeasure": 180,
+                "endMeasure": 180,
+                "commands": [
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Add f at Bar 180",
+                        "payload": {"op": "add_dynamic", "measure": 180, "marking": "f"},
+                    }
+                ],
+            },
+            {
+                "scope": "pedal",
+                "title": "Alias pedal -> expression",
+                "rationale": "Clean sustain pedal in finale",
+                "startMeasure": 210,
+                "endMeasure": 212,
+                "commands": [
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Add pedal 210-212",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 210,
+                            "endMeasure": 212,
+                            "pedalStyle": "pedstar",
+                        },
+                    }
+                ],
+            },
+            {
+                "scope": "tempo",
+                "title": "Alias tempo -> tempo_text",
+                "rationale": "Expressive heading",
+                "startMeasure": 220,
+                "endMeasure": 225,
+                "commands": [
+                    {
+                        "commandType": "update_metadata",
+                        "description": "Update tempo text",
+                        "payload": {"tempoText": "Appassionato"},
+                    }
+                ],
+            },
+            {
+                "scope": "key",
+                "title": "Alias key -> meter_key",
+                "rationale": "Late modulation",
+                "startMeasure": 240,
+                "endMeasure": 240,
+                "commands": [
+                    {
+                        "commandType": "set_measure_key_signature",
+                        "description": "Modulate to G major",
+                        "payload": {
+                            "measureNumber": 240,
+                            "keySignature": {"fifths": 1, "mode": "major"},
+                        },
+                    }
+                ],
+            },
+            {
+                "scope": "expression",
+                "title": "Off-range Bar 3 hallucination",
+                "rationale": "Should be filtered out for Bar 160..259 request",
+                "startMeasure": 3,
+                "endMeasure": 5,
+                "commands": [
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Add p at Bar 3",
+                        "payload": {"op": "add_dynamic", "measure": 3, "marking": "p"},
+                    }
+                ],
+            },
+        ]
+    }
+
+    res = validate_copilot_response(raw, score, target_measure_range=(160, 259))
+    assert len(res.suggestions) == 4
+    assert [s.scope for s in res.suggestions] == [
+        "expression",
+        "expression",
+        "tempo_text",
+        "meter_key",
+    ]
+    assert len(res.rejected_reasons) == 1
+    assert "outside requested target range 160..259" in res.rejected_reasons[0]
+
+    # Verify FastAPI /copilot/ask accepts explicit startMeasure / endMeasure
+    token = "wave10-token"
+    app = create_app(
+        data_dir=tmp_path / "projects",
+        auth_enabled=True,
+        auth_token=token,
+        seed_sample=True,
+        mount_extensions=True,
+    )
+    captured_prompts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        captured_prompts.append(body["messages"][1]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "suggestions": [
+                                {
+                                    "scope": "dynamics",
+                                    "title": "Bar 30 swell",
+                                    "rationale": "Expressive lift",
+                                    "startMeasure": 30,
+                                    "endMeasure": 32,
+                                    "commands": [
+                                        {
+                                            "commandType": "apply_copilot_patch",
+                                            "description": "Add mf at Bar 30",
+                                            "payload": {
+                                                "op": "add_dynamic",
+                                                "measure": 30,
+                                                "marking": "mf",
+                                            },
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    )
+                }
+            },
+        )
+
+    singleton = get_copilot_client()
+    prev_settings = singleton.state.settings
+    prev_transport = singleton._transport
+    try:
+        singleton.state.settings = CopilotSettings(
+            enabled=True,
+            provider="ollama",
+            endpoint_url="http://127.0.0.1:11434",
+            model="qwen2.5:14b",
+        )
+        singleton._transport = httpx.MockTransport(handler)
+        tc = TestClient(app)
+        resp = tc.post(
+            "/api/projects/nocturne-c-minor-sample/copilot/ask",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "prompt": "Refine expression here",
+                "startMeasure": 28,
+                "endMeasure": 40,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["suggestions"]) == 1
+        assert body["suggestions"][0]["scope"] == "expression"
+        assert "TARGET MEASURE RANGE: Bars 28..40" in captured_prompts[0]
+        assert '"contextMeasureRange":[28,40]' in captured_prompts[0]
+    finally:
+        singleton.state.settings = prev_settings
+        singleton._transport = prev_transport

@@ -22,7 +22,7 @@ from pydantic import Field
 from rubato.schema import CopilotSettings, RubatoModel
 from rubato.storage import InvalidProjectIdError, ProjectLibrary, ProjectNotFoundError
 
-from .patch_validator import ALLOWED_SCOPES
+from .patch_validator import ALLOWED_SCOPES, normalize_scope
 from .providers import CopilotDisabledError, get_copilot_client
 
 router = APIRouter(prefix="/api", tags=["copilot"])
@@ -71,6 +71,8 @@ class CopilotPolishRequest(RubatoModel):
     allowed_scopes: list[str] | None = None
     include_audio_excerpt: bool = False
     preserve_played_pitches: bool = True
+    start_measure: int | None = Field(default=None, ge=1)
+    end_measure: int | None = Field(default=None, ge=1)
 
 
 class CopilotAskRequest(RubatoModel):
@@ -78,6 +80,15 @@ class CopilotAskRequest(RubatoModel):
     allowed_scopes: list[str] | None = None
     include_audio_excerpt: bool = False
     preserve_played_pitches: bool = True
+    start_measure: int | None = Field(default=None, ge=1)
+    end_measure: int | None = Field(default=None, ge=1)
+
+
+def _resolve_allowed_scopes(requested: list[str] | None) -> set[str]:
+    if not requested:
+        return set(ALLOWED_SCOPES)
+    normalized = {s for item in requested if (s := normalize_scope(item)) in ALLOWED_SCOPES}
+    return normalized if normalized else set(ALLOWED_SCOPES)
 
 
 def _get_library(request: Request) -> ProjectLibrary:
@@ -165,9 +176,7 @@ async def copilot_polish_project(
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    scopes = (
-        set(req.allowed_scopes) & set(ALLOWED_SCOPES) if req.allowed_scopes else set(ALLOWED_SCOPES)
-    )
+    scopes = _resolve_allowed_scopes(req.allowed_scopes)
     client = get_copilot_client()
     audio_path = (
         _resolve_audio_excerpt(project_dir, bundle)
@@ -184,6 +193,8 @@ async def copilot_polish_project(
             audio_excerpt_path=audio_path,
             allowed_scopes=scopes,
             preserve_played_pitches=req.preserve_played_pitches,
+            start_measure=req.start_measure,
+            end_measure=req.end_measure,
         )
     except CopilotDisabledError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -212,9 +223,7 @@ async def copilot_ask_project(
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    scopes = (
-        set(req.allowed_scopes) & set(ALLOWED_SCOPES) if req.allowed_scopes else set(ALLOWED_SCOPES)
-    )
+    scopes = _resolve_allowed_scopes(req.allowed_scopes)
     client = get_copilot_client()
     audio_path = (
         _resolve_audio_excerpt(project_dir, bundle)
@@ -231,6 +240,8 @@ async def copilot_ask_project(
             audio_excerpt_path=audio_path,
             allowed_scopes=scopes,
             preserve_played_pitches=req.preserve_played_pitches,
+            start_measure=req.start_measure,
+            end_measure=req.end_measure,
         )
     except CopilotDisabledError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

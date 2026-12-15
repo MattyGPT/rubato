@@ -21,6 +21,7 @@ import base64
 import io
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -85,8 +86,113 @@ Rules:
   - set_pedal_style: {"op": "set_pedal_style",
     "pedalStyle": "pedstar"|"line"|"altpedstar", "applyToAll": bool,
     "startMeasure": int (optional), "endMeasure": int (optional)}
-- Keep output concise: return 2 to 4 high-impact suggestions (at most 8 commands total).
+- Unless the user requests a specific number of changes, return 3 to 6 high-impact suggestions.
+  When the user specifies a requested count (e.g. "at least 20 changes"), honor that count closely
+  with distinct, concrete, spread-out suggestions across the target measure range.
 """
+
+COPILOT_MAX_OUTPUT_TOKENS = 8192
+
+_BAR_WORD = r"(?:bars?|measures?|meassures?|meas\.?|mm?\.?)"
+_RANGE_EXPLICIT_RE = re.compile(
+    rf"\b(?:from\s+)?{_BAR_WORD}\s*(\d+)\s*"
+    rf"(?:to|through|thru|until|-|–|—|\.\.)\s*(?:{_BAR_WORD}\s*)?(\d+)\b",
+    re.IGNORECASE,
+)
+_RANGE_BETWEEN_RE = re.compile(
+    rf"\bbetween\s+{_BAR_WORD}\s*(\d+)\s+and\s+(?:{_BAR_WORD}\s*)?(\d+)\b",
+    re.IGNORECASE,
+)
+_RANGE_FROM_END_RE = re.compile(
+    rf"\b(?:from\s+)?{_BAR_WORD}\s*(\d+)\s+(?:to\s+the\s+end|until\s+the\s+end|onwards?|onward)\b",
+    re.IGNORECASE,
+)
+_RANGE_LAST_N_RE = re.compile(
+    rf"\b(?:last|final|closing|ending)\s+(\d+)\s+{_BAR_WORD}\b",
+    re.IGNORECASE,
+)
+_RANGE_FIRST_N_RE = re.compile(
+    rf"\b(?:first|opening|initial)\s+(\d+)\s+{_BAR_WORD}\b",
+    re.IGNORECASE,
+)
+_RANGE_SECOND_HALF_RE = re.compile(r"\b(?:second|latter|back)\s+half\b", re.IGNORECASE)
+_RANGE_FIRST_HALF_RE = re.compile(r"\b(?:first|front|opening)\s+half\b", re.IGNORECASE)
+
+_UNIT_GUARD = r"(?!\s*(?:bars?|measures?|meassures?|meas\.?|beats?|seconds?|secs?|bpm|hz)\b)"
+_COUNT_AT_LEAST_RE = re.compile(rf"\bat\s+least\s+(\d+)\b{_UNIT_GUARD}", re.IGNORECASE)
+_COUNT_NOUN_RE = re.compile(
+    r"\b(\d+)\s+(?:distinct\s+|concrete\s+|specific\s+|musical\s+|different\s+|new\s+|more\s+)?"
+    r"(?:changes?|suggestions?|edits?|improvements?|refinements?|ideas?|things?|markings?|tweaks?|"
+    r"fixes?|recommendations?)\b",
+    re.IGNORECASE,
+)
+_COUNT_VERB_RE = re.compile(
+    rf"\b(?:give\s+me|tell\s+me|suggest|propose|find|list|return|make)\s+"
+    rf"(?:about\s+|around\s+|up\s+to\s+|at\s+least\s+)?(\d+)\b{_UNIT_GUARD}",
+    re.IGNORECASE,
+)
+
+
+def parse_prompt_measure_range(
+    prompt: str | None,
+    total_measures: int,
+) -> tuple[int, int] | None:
+    """Parse natural-language measure ranges (e.g. 'last 100 measures', 'bars 150 to 259')."""
+    if not prompt or total_measures <= 0:
+        return None
+    text = prompt.strip()
+    if not text:
+        return None
+
+    def _clamp(val: int) -> int:
+        return max(1, min(total_measures, val))
+
+    for rx in (_RANGE_EXPLICIT_RE, _RANGE_BETWEEN_RE):
+        m = rx.search(text)
+        if m:
+            a, b = _clamp(int(m.group(1))), _clamp(int(m.group(2)))
+            return (min(a, b), max(a, b))
+
+    m = _RANGE_FROM_END_RE.search(text)
+    if m:
+        return (_clamp(int(m.group(1))), total_measures)
+
+    m = _RANGE_LAST_N_RE.search(text)
+    if m:
+        n = int(m.group(1))
+        if n >= 1:
+            return (max(1, total_measures - n + 1), total_measures)
+
+    m = _RANGE_FIRST_N_RE.search(text)
+    if m:
+        n = int(m.group(1))
+        if n >= 1:
+            return (1, min(total_measures, n))
+
+    if _RANGE_SECOND_HALF_RE.search(text):
+        return (min(total_measures, total_measures // 2 + 1), total_measures)
+
+    if _RANGE_FIRST_HALF_RE.search(text):
+        return (1, max(1, total_measures // 2))
+
+    return None
+
+
+def parse_prompt_requested_count(prompt: str | None) -> int | None:
+    """Parse an explicit requested change/suggestion count (clamped 1..40) from user prompt."""
+    if not prompt:
+        return None
+    text = prompt.strip()
+    if not text:
+        return None
+
+    for rx in (_COUNT_AT_LEAST_RE, _COUNT_NOUN_RE, _COUNT_VERB_RE):
+        m = rx.search(text)
+        if m:
+            n = int(m.group(1))
+            if n >= 1:
+                return max(1, min(40, n))
+    return None
 
 
 class CopilotDisabledError(RuntimeError):
@@ -125,9 +231,12 @@ class CopilotRuntimeState:
 def build_symbolic_score_context(
     score: ScoreDocument,
     musicality: MusicalityInterpretation | None = None,
-    max_measures: int = 24,
+    max_measures: int = 120,
+    start_measure: int | None = None,
+    end_measure: int | None = None,
+    user_prompt: str | None = None,
 ) -> dict[str, Any]:
-    """Build a compact symbolic JSON representation of the score for LLM context."""
+    """Build a range-focused, compact symbolic JSON summary of the score for LLM context."""
     dur_short = {
         "whole": "w",
         "half": "h",
@@ -136,10 +245,65 @@ def build_symbolic_score_context(
         "16th": "16",
         "32nd": "32",
     }
+    all_measures = score.measures
+    total_measures = len(all_measures)
+    max_measure_num = max((m.measure_number for m in all_measures), default=0)
+    min_measure_num = min((m.measure_number for m in all_measures), default=0)
+
+    # Resolve target window: explicit bounds > prompt-parsed range > full piece
+    if total_measures == 0:
+        selected: list[Any] = []
+        ctx_start, ctx_end = 0, 0
+    else:
+        if start_measure is not None or end_measure is not None:
+            s = (
+                max(min_measure_num, min(max_measure_num, start_measure))
+                if start_measure is not None
+                else min_measure_num
+            )
+            e = (
+                max(min_measure_num, min(max_measure_num, end_measure))
+                if end_measure is not None
+                else max_measure_num
+            )
+            if s > e:
+                s, e = e, s
+            ctx_start, ctx_end = s, e
+        else:
+            parsed_range = parse_prompt_measure_range(user_prompt, max_measure_num)
+            if parsed_range is not None:
+                ctx_start, ctx_end = parsed_range
+            else:
+                ctx_start, ctx_end = min_measure_num, max_measure_num
+
+        selected = [m for m in all_measures if ctx_start <= m.measure_number <= ctx_end]
+
+    sampled = False
+    if max_measures > 0 and len(selected) > max_measures:
+        sampled = True
+        if max_measures == 1:
+            selected = [selected[0]]
+        else:
+            step = (len(selected) - 1) / float(max_measures - 1)
+            indices = sorted({int(round(i * step)) for i in range(max_measures)})
+            selected = [selected[i] for i in indices]
+
+    # Precompute pedal coverage per measure for compact pedaling flags
+    pedal_measures: set[int] = set()
+    for sp in score.spanners:
+        if sp.kind == "pedal":
+            lo = max(ctx_start, sp.start_measure)
+            hi = min(ctx_end, sp.end_measure)
+            if lo <= hi:
+                pedal_measures.update(range(lo, hi + 1))
+
+    compact_mode = len(selected) > 40
+    max_notes_per_hand = 8 if compact_mode else 12
+
     measures_summary: list[dict[str, Any]] = []
-    for m in score.measures[:max_measures]:
-        rh_notes = [n for n in m.notes if n.staff == 1][:12]
-        lh_notes = [n for n in m.notes if n.staff == 2][:12]
+    for m in selected:
+        rh_notes = [n for n in m.notes if n.staff == 1][:max_notes_per_hand]
+        lh_notes = [n for n in m.notes if n.staff == 2][:max_notes_per_hand]
 
         def _fmt(n: Any) -> str:
             acc = {-2: "bb", -1: "b", 0: "", 1: "#", 2: "##"}[n.pitch.alter]
@@ -156,13 +320,21 @@ def build_symbolic_score_context(
             entry["chords"] = [c.text for c in m.chord_symbols]
         if m.dynamics:
             entry["dyn"] = [d.marking for d in m.dynamics]
+        if m.measure_number in pedal_measures:
+            entry["ped"] = True
+        if m.measure_number > 1 and m.key_signature is not None:
+            entry["ks"] = f"{m.key_signature.fifths}:{m.key_signature.mode}"
+        if m.measure_number > 1 and m.time_signature is not None:
+            entry["ts"] = f"{m.time_signature.numerator}/{m.time_signature.denominator}"
         measures_summary.append(entry)
 
-    first_m = score.measures[0] if score.measures else None
+    first_m = all_measures[0] if all_measures else None
     ctx: dict[str, Any] = {
         "title": score.metadata.title,
         "tempoText": score.metadata.tempo_text,
-        "measureCount": len(score.measures),
+        "totalMeasures": total_measures,
+        "measureCount": total_measures,
+        "contextMeasureRange": [ctx_start, ctx_end],
         "keySignature": first_m.key_signature.model_dump(by_alias=True)
         if first_m and first_m.key_signature
         else None,
@@ -173,6 +345,8 @@ def build_symbolic_score_context(
         "noteFormat": "noteId:pitch@tick/dur/vVel",
         "measures": measures_summary,
     }
+    if sampled:
+        ctx["contextSampled"] = True
     return ctx
 
 
@@ -181,6 +355,9 @@ def _build_user_prompt(
     user_prompt: str | None,
     allowed_scopes: set[str],
     preserve_played_pitches: bool = True,
+    target_range: tuple[int, int] | None = None,
+    requested_count: int | None = None,
+    total_measures: int | None = None,
 ) -> str:
     task = (
         user_prompt.strip()
@@ -199,9 +376,37 @@ def _build_user_prompt(
         if preserve_played_pitches
         else "Pitch edits are permitted when musically justified (preservePlayedPitches=false).\n"
     )
+    directives: list[str] = []
+    ctx_range = score_ctx.get("contextMeasureRange") or [1, total_measures or 1]
+    effective_start = target_range[0] if target_range is not None else int(ctx_range[0])
+    effective_end = target_range[1] if target_range is not None else int(ctx_range[1])
+
+    if target_range is not None:
+        t_start, t_end = target_range
+        exclusions: list[str] = []
+        if t_start > 1:
+            exclusions.append(f"Bars 1..{t_start - 1}")
+        if total_measures is not None and t_end < total_measures:
+            exclusions.append(f"Bars {t_end + 1}..{total_measures}")
+        excl_clause = (
+            f" (do NOT suggest changes in {' or '.join(exclusions)})" if exclusions else ""
+        )
+        directives.append(
+            f"TARGET MEASURE RANGE: Bars {t_start}..{t_end}. EVERY suggestion MUST fall strictly "
+            f"within Bars {t_start}..{t_end}{excl_clause}."
+        )
+
+    if requested_count is not None:
+        directives.append(
+            f"REQUESTED COUNT: Return at least {requested_count} distinct, concrete, spread-out "
+            f"suggestions across Bars {effective_start}..{effective_end}."
+        )
+
+    directive_block = ("\n".join(directives) + "\n") if directives else ""
     return (
         f"Allowed scopes: {sorted(allowed_scopes)}\n"
         f"{pitch_rule}"
+        f"{directive_block}"
         f"User instruction: {task}\n\n"
         f"Score summary JSON:\n{json.dumps(score_ctx, separators=(',', ':'))}"
     )
@@ -459,12 +664,13 @@ class MusicalityCopilotClient:
         self,
         prompt: str,
         audio_excerpt_path: Path | None = None,
+        read_timeout: float | None = None,
     ) -> str:
         """Execute one provider-specific HTTP request and return raw text response."""
         cfg = self._ensure_enabled()
         api_key = self.state.resolve_api_key()
 
-        with self._client() as client:
+        with self._client(timeout=read_timeout) as client:
             if cfg.provider == "ollama":
                 base = (cfg.endpoint_url or "http://127.0.0.1:11434").rstrip("/")
                 model = cfg.model or "qwen2.5:14b"
@@ -475,6 +681,10 @@ class MusicalityCopilotClient:
                     "model": model,
                     "stream": False,
                     "format": "json",
+                    "options": {
+                        "num_predict": COPILOT_MAX_OUTPUT_TOKENS,
+                        "temperature": 0.2,
+                    },
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": prompt},
@@ -496,7 +706,7 @@ class MusicalityCopilotClient:
                 body: dict[str, Any] = {
                     "model": model,
                     "temperature": 0.2,
-                    "max_tokens": 2048,
+                    "max_tokens": COPILOT_MAX_OUTPUT_TOKENS,
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
@@ -531,6 +741,7 @@ class MusicalityCopilotClient:
                     "contents": [{"role": "user", "parts": parts}],
                     "generationConfig": {
                         "temperature": 0.2,
+                        "maxOutputTokens": COPILOT_MAX_OUTPUT_TOKENS,
                         "responseMimeType": "application/json",
                     },
                 }
@@ -555,7 +766,7 @@ class MusicalityCopilotClient:
                 base = (cfg.endpoint_url or "https://api.anthropic.com/v1").rstrip("/")
                 body = {
                     "model": model,
-                    "max_tokens": 2048,
+                    "max_tokens": COPILOT_MAX_OUTPUT_TOKENS,
                     "system": SYSTEM_PROMPT,
                     "messages": [{"role": "user", "content": prompt}],
                 }
@@ -583,23 +794,74 @@ class MusicalityCopilotClient:
         audio_excerpt_path: Path | None = None,
         allowed_scopes: set[str] | None = None,
         preserve_played_pitches: bool = True,
+        start_measure: int | None = None,
+        end_measure: int | None = None,
     ) -> PatchValidationResult:
         """Invoke the enabled LLM provider and return strictly validated diff patches."""
-        self._ensure_enabled()
+        cfg = self._ensure_enabled()
         scopes = allowed_scopes if allowed_scopes is not None else set(ALLOWED_SCOPES)
-        score_ctx = build_symbolic_score_context(score, musicality)
+        max_measure = max((m.measure_number for m in score.measures), default=len(score.measures))
+        min_measure = min((m.measure_number for m in score.measures), default=1)
+
+        target_range: tuple[int, int] | None = None
+        if max_measure > 0:
+            if start_measure is not None or end_measure is not None:
+                s = (
+                    max(min_measure, min(max_measure, start_measure))
+                    if start_measure is not None
+                    else min_measure
+                )
+                e = (
+                    max(min_measure, min(max_measure, end_measure))
+                    if end_measure is not None
+                    else max_measure
+                )
+                if s > e:
+                    s, e = e, s
+                target_range = (s, e)
+            else:
+                target_range = parse_prompt_measure_range(user_prompt, max_measure)
+
+        requested_count = parse_prompt_requested_count(user_prompt)
+
+        score_ctx = build_symbolic_score_context(
+            score,
+            musicality,
+            start_measure=target_range[0] if target_range is not None else None,
+            end_measure=target_range[1] if target_range is not None else None,
+            user_prompt=user_prompt,
+        )
         prompt = _build_user_prompt(
             score_ctx,
             user_prompt,
             scopes,
             preserve_played_pitches=preserve_played_pitches,
+            target_range=target_range,
+            requested_count=requested_count,
+            total_measures=max_measure if max_measure > 0 else None,
         )
-        raw_response = self._invoke_provider_raw(prompt, audio_excerpt_path=audio_excerpt_path)
+
+        ctx_range = score_ctx.get("contextMeasureRange") or [1, max(1, max_measure)]
+        range_span = (
+            int(ctx_range[1]) - int(ctx_range[0]) + 1
+            if len(ctx_range) == 2 and ctx_range[1] >= ctx_range[0]
+            else len(score_ctx.get("measures", []))
+        )
+        read_timeout = float(cfg.timeout_seconds)
+        if (requested_count is not None and requested_count >= 10) or range_span > 40:
+            read_timeout = max(read_timeout, 90.0)
+
+        raw_response = self._invoke_provider_raw(
+            prompt,
+            audio_excerpt_path=audio_excerpt_path,
+            read_timeout=read_timeout,
+        )
         return validate_copilot_response(
             raw_response,
             score,
             allowed_scopes=scopes,
             preserve_played_pitches=preserve_played_pitches,
+            target_measure_range=target_range,
         )
 
 

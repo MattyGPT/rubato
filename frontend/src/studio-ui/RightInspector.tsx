@@ -5,6 +5,9 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Download,
   Link2,
   Lock,
@@ -148,17 +151,24 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const copilotError = useStudioStore((s) => s.copilotError);
   const clearCopilotError = useStudioStore((s) => s.clearCopilotError);
   const copilotSuggestions = useStudioStore((s) => s.copilotSuggestions);
+  const copilotTargetStartMeasure = useStudioStore((s) => s.copilotTargetStartMeasure);
+  const copilotTargetEndMeasure = useStudioStore((s) => s.copilotTargetEndMeasure);
+  const copilotRejectedReasons = useStudioStore((s) => s.copilotRejectedReasons);
   const isCopilotBusy = useStudioStore((s) => s.isCopilotBusy);
+  const setCopilotTargetRange = useStudioStore((s) => s.setCopilotTargetRange);
   const runCopilotPolish = useStudioStore((s) => s.runCopilotPolish);
   const askCopilot = useStudioStore((s) => s.askCopilot);
   const runOfflineCopilotCommand = useStudioStore((s) => s.runOfflineCopilotCommand);
   const cancelCopilotRequest = useStudioStore((s) => s.cancelCopilotRequest);
   const acceptCopilotSuggestion = useStudioStore((s) => s.acceptCopilotSuggestion);
+  const acceptAllCopilotSuggestions = useStudioStore((s) => s.acceptAllCopilotSuggestions);
   const rejectCopilotSuggestion = useStudioStore((s) => s.rejectCopilotSuggestion);
+  const clearCopilotSuggestions = useStudioStore((s) => s.clearCopilotSuggestions);
   const setSettingsModalOpen = useStudioStore((s) => s.setSettingsModalOpen);
 
   const [copilotPrompt, setCopilotPrompt] = useState('');
   const [copilotElapsedSec, setCopilotElapsedSec] = useState(0);
+  const [showRejectedDetails, setShowRejectedDetails] = useState(false);
 
   useEffect(() => {
     if (!isCopilotBusy) {
@@ -1653,6 +1663,95 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               />
             </label>
 
+            {/* Target Measure Range Controls (leave blank for Auto from prompt / full song) */}
+            <div
+              data-testid="copilot-range-controls"
+              className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-2.5 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                  Target Bars
+                </span>
+                {copilotTargetStartMeasure !== null || copilotTargetEndMeasure !== null ? (
+                  <button
+                    type="button"
+                    data-testid="copilot-range-reset-btn"
+                    onClick={() => setCopilotTargetRange(null, null)}
+                    className="text-[10px] font-medium text-[#E5A93C] hover:underline cursor-pointer"
+                  >
+                    Reset to Auto
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-[#3DB8A8]">Auto (prompt / full song)</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <label className="flex flex-1 items-center gap-1.5 rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1">
+                  <span className="text-[10px] text-[#7D8599]">From</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={totalMeasures}
+                    placeholder="1"
+                    aria-label="Target start bar"
+                    data-testid="copilot-start-measure-input"
+                    value={copilotTargetStartMeasure ?? ''}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      setCopilotTargetRange(
+                        raw === '' ? null : Math.max(1, Math.min(totalMeasures, Number(raw))),
+                        copilotTargetEndMeasure,
+                      );
+                    }}
+                    className="w-full bg-transparent text-right font-mono-tabular text-xs text-[#FCFBF7] placeholder:text-[#4E566A] focus:outline-none"
+                  />
+                </label>
+                <span className="text-[#666F84]">to</span>
+                <label className="flex flex-1 items-center gap-1.5 rounded border border-[#2A2F3D] bg-[#171A21] px-2 py-1">
+                  <span className="text-[10px] text-[#7D8599]">To</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={totalMeasures}
+                    placeholder={String(totalMeasures)}
+                    aria-label="Target end bar"
+                    data-testid="copilot-end-measure-input"
+                    value={copilotTargetEndMeasure ?? ''}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      setCopilotTargetRange(
+                        copilotTargetStartMeasure,
+                        raw === '' ? null : Math.max(1, Math.min(totalMeasures, Number(raw))),
+                      );
+                    }}
+                    className="w-full bg-transparent text-right font-mono-tabular text-xs text-[#FCFBF7] placeholder:text-[#4E566A] focus:outline-none"
+                  />
+                </label>
+              </div>
+              {totalMeasures > 20 && (
+                <div className="flex items-center gap-1 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCopilotTargetRange(Math.max(1, totalMeasures - 99), totalMeasures)
+                    }
+                    className="rounded border border-[#2A2F3D] bg-[#171A21] px-1.5 py-0.5 text-[#8E96AA] hover:border-[#E5A93C]/50 hover:text-[#FCFBF7] cursor-pointer"
+                  >
+                    Last {Math.min(100, totalMeasures)} bars
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCopilotTargetRange(Math.floor(totalMeasures / 2) + 1, totalMeasures)
+                    }
+                    className="rounded border border-[#2A2F3D] bg-[#171A21] px-1.5 py-0.5 text-[#8E96AA] hover:border-[#E5A93C]/50 hover:text-[#FCFBF7] cursor-pointer"
+                  >
+                    2nd Half
+                  </button>
+                </div>
+              )}
+            </div>
+
             {copilotError && (
               <div
                 data-testid="copilot-error-banner"
@@ -1774,56 +1873,118 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               )}
             </form>
 
-            {/* Reviewable Diff Suggestion Cards */}
-            {copilotSuggestions.length > 0 && (
-              <div className="space-y-2">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
-                  Proposed Score Diffs ({copilotSuggestions.length})
-                </div>
-                {copilotSuggestions.map((sug) => (
-                  <div
-                    key={sug.suggestionId}
-                    data-testid={`copilot-suggestion-${sug.status}`}
-                    className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="text-xs font-semibold text-[#FCFBF7]">{sug.title}</div>
-                      <span className="rounded bg-[#212530] px-1.5 py-0.5 font-mono-tabular text-[10px] text-[#E5A93C]">
-                        Bars {sug.startMeasure}–{sug.endMeasure}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#8E96AA]">{sug.rationale}</p>
-
-                    {sug.status === 'pending' ? (
-                      <div className="flex items-center gap-1.5 pt-1">
-                        <button
-                          type="button"
-                          data-testid="copilot-accept-btn"
-                          onClick={() => acceptCopilotSuggestion(sug.suggestionId)}
-                          className="flex flex-1 items-center justify-center gap-1 rounded bg-[#3DB8A8] py-1 text-[11px] font-semibold text-[#101217] cursor-pointer"
-                        >
-                          <Check className="h-3 w-3" />
-                          <span>Accept</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="copilot-reject-btn"
-                          onClick={() => rejectCopilotSuggestion(sug.suggestionId)}
-                          className="flex flex-1 items-center justify-center gap-1 rounded border border-[#2A2F3D] bg-[#212530] py-1 text-[11px] text-[#D5D9E4] cursor-pointer"
-                        >
-                          <X className="h-3 w-3" />
-                          <span>Reject</span>
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#3DB8A8]">
-                        {sug.status}
-                      </div>
-                    )}
-                  </div>
-                ))}
+            {/* Safety Validator Skipped-Suggestions Transparency Line */}
+            {copilotRejectedReasons.length > 0 && (
+              <div
+                data-testid="copilot-rejected-info"
+                className="rounded-lg border border-[#F0A84B]/30 bg-[#F0A84B]/8 px-2.5 py-2 text-[11px] text-[#E6C78A]"
+              >
+                <button
+                  type="button"
+                  onClick={() => setShowRejectedDetails((v) => !v)}
+                  className="flex w-full items-center justify-between gap-1.5 text-left cursor-pointer"
+                >
+                  <span>
+                    {copilotSuggestions.length} suggestion
+                    {copilotSuggestions.length === 1 ? '' : 's'} ready ({copilotRejectedReasons.length}{' '}
+                    skipped by safety validator)
+                  </span>
+                  {showRejectedDetails ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                </button>
+                {showRejectedDetails && (
+                  <ul className="mt-1.5 space-y-1 border-t border-[#F0A84B]/20 pt-1.5 font-mono-tabular text-[10px] text-[#C8CDD9]">
+                    {copilotRejectedReasons.map((reason, idx) => (
+                      <li key={`rej-${idx}`} className="break-words">
+                        • {reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
+
+            {/* Reviewable Diff Suggestion Cards */}
+            {copilotSuggestions.length > 0 && (() => {
+              const pendingCount = copilotSuggestions.filter((s) => s.status === 'pending').length;
+              return (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                      Proposed Score Diffs ({copilotSuggestions.length})
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {pendingCount > 1 && (
+                        <button
+                          type="button"
+                          data-testid="copilot-accept-all-btn"
+                          onClick={acceptAllCopilotSuggestions}
+                          title={`Apply all ${pendingCount} pending suggestions in one reversible Undo step`}
+                          className="flex items-center gap-1 rounded bg-[#3DB8A8] px-2 py-0.5 text-[10px] font-semibold text-[#101217] hover:bg-[#49C8B7] cursor-pointer"
+                        >
+                          <CheckCheck className="h-3 w-3" />
+                          <span>Accept All ({pendingCount})</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="copilot-clear-all-btn"
+                        onClick={clearCopilotSuggestions}
+                        title="Clear Copilot suggestions list"
+                        className="rounded border border-[#2A2F3D] bg-[#212530] px-2 py-0.5 text-[10px] font-medium text-[#C8CDD9] hover:border-[#E05263]/50 hover:text-[#FCFBF7] cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  {copilotSuggestions.map((sug) => (
+                    <div
+                      key={sug.suggestionId}
+                      data-testid={`copilot-suggestion-${sug.status}`}
+                      className="rounded-lg border border-[#2A2F3D] bg-[#101217] p-3 space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-xs font-semibold text-[#FCFBF7]">{sug.title}</div>
+                        <span className="shrink-0 rounded bg-[#212530] px-1.5 py-0.5 font-mono-tabular text-[10px] text-[#E5A93C]">
+                          Bars {sug.startMeasure}–{sug.endMeasure}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#8E96AA]">{sug.rationale}</p>
+
+                      {sug.status === 'pending' ? (
+                        <div className="flex items-center gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            data-testid="copilot-accept-btn"
+                            onClick={() => acceptCopilotSuggestion(sug.suggestionId)}
+                            className="flex flex-1 items-center justify-center gap-1 rounded bg-[#3DB8A8] py-1 text-[11px] font-semibold text-[#101217] cursor-pointer"
+                          >
+                            <Check className="h-3 w-3" />
+                            <span>Accept</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="copilot-reject-btn"
+                            onClick={() => rejectCopilotSuggestion(sug.suggestionId)}
+                            className="flex flex-1 items-center justify-center gap-1 rounded border border-[#2A2F3D] bg-[#212530] py-1 text-[11px] text-[#D5D9E4] cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                            <span>Reject</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#3DB8A8]">
+                          {sug.status}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

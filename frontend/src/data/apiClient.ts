@@ -860,6 +860,8 @@ export async function importAudioFileApi(file: File): Promise<ImportedAudioRespo
 export interface CopilotRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  startMeasure?: number | null;
+  endMeasure?: number | null;
 }
 
 const DEFAULT_COPILOT_TIMEOUT_MS = 125_000;
@@ -970,11 +972,21 @@ export async function copilotPolishApi(
   preservePlayedPitches = true,
   options?: CopilotRequestOptions,
 ): Promise<{ suggestions: CopilotSuggestion[]; rejectedReasons?: string[] }> {
+  const payload: Record<string, unknown> = {
+    includeAudioExcerpt,
+    preservePlayedPitches,
+  };
+  if (typeof options?.startMeasure === 'number' && Number.isFinite(options.startMeasure)) {
+    payload.startMeasure = Math.max(1, Math.round(options.startMeasure));
+  }
+  if (typeof options?.endMeasure === 'number' && Number.isFinite(options.endMeasure)) {
+    payload.endMeasure = Math.max(1, Math.round(options.endMeasure));
+  }
   return copilotJsonWithTimeout(
     `/api/projects/${encodeURIComponent(projectId)}/copilot/polish`,
     {
       method: 'POST',
-      body: JSON.stringify({ includeAudioExcerpt, preservePlayedPitches }),
+      body: JSON.stringify(payload),
     },
     options,
   );
@@ -987,11 +999,22 @@ export async function copilotAskApi(
   preservePlayedPitches = true,
   options?: CopilotRequestOptions,
 ): Promise<{ suggestions: CopilotSuggestion[]; rejectedReasons?: string[] }> {
+  const payload: Record<string, unknown> = {
+    prompt,
+    includeAudioExcerpt,
+    preservePlayedPitches,
+  };
+  if (typeof options?.startMeasure === 'number' && Number.isFinite(options.startMeasure)) {
+    payload.startMeasure = Math.max(1, Math.round(options.startMeasure));
+  }
+  if (typeof options?.endMeasure === 'number' && Number.isFinite(options.endMeasure)) {
+    payload.endMeasure = Math.max(1, Math.round(options.endMeasure));
+  }
   return copilotJsonWithTimeout(
     `/api/projects/${encodeURIComponent(projectId)}/copilot/ask`,
     {
       method: 'POST',
-      body: JSON.stringify({ prompt, includeAudioExcerpt, preservePlayedPitches }),
+      body: JSON.stringify(payload),
     },
     options,
   );

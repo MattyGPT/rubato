@@ -27,6 +27,28 @@ from rubato.schema import (
 ALLOWED_SCOPES: frozenset[str] = frozenset(
     {"expression", "chords", "slurs", "hand_split", "cleanup", "tempo_text", "meter_key"}
 )
+SCOPE_ALIASES: dict[str, str] = {
+    "dynamics": "expression",
+    "dynamic": "expression",
+    "articulation": "expression",
+    "articulations": "expression",
+    "pedal": "expression",
+    "pedals": "expression",
+    "pedaling": "expression",
+    "phrasing": "expression",
+    "tempo": "tempo_text",
+    "character": "tempo_text",
+    "harmony": "chords",
+    "chord": "chords",
+    "slur": "slurs",
+    "hands": "hand_split",
+    "staff": "hand_split",
+    "voicing": "hand_split",
+    "key": "meter_key",
+    "meter": "meter_key",
+    "time_signature": "meter_key",
+    "key_signature": "meter_key",
+}
 ALLOWED_COMMAND_TYPES: frozenset[str] = frozenset(
     {
         "update_metadata",
@@ -117,14 +139,24 @@ def _spelled_to_midi(step: str, alter: int, octave: int) -> int:
     return (octave + 1) * 12 + STEP_TO_SEMITONE[step] + alter
 
 
+def normalize_scope(raw_scope: Any) -> str | None:
+    """Normalize common benign LLM scope aliases onto canonical ``ALLOWED_SCOPES``."""
+    if not isinstance(raw_scope, str):
+        return None
+    cleaned = raw_scope.strip().lower().replace("-", "_").replace(" ", "_")
+    return SCOPE_ALIASES.get(cleaned, cleaned)
+
+
 def _validate_command(
     raw_cmd: Any,
     *,
     valid_note_ids: set[str],
     note_midi_by_id: dict[str, int],
+    note_measure_by_id: dict[str, int],
     max_measure: int,
     cmd_index: int,
     preserve_played_pitches: bool = True,
+    target_measure_range: tuple[int, int] | None = None,
 ) -> tuple[ProjectCommand | None, str | None]:
     """Validate a single candidate command against strict non-destructive rules."""
     if not isinstance(raw_cmd, dict):
@@ -137,6 +169,13 @@ def _validate_command(
     payload = raw_cmd.get("payload")
     if not isinstance(payload, dict):
         return None, f"Command {cmd_type!r} missing dict payload."
+
+    def _in_target_range(sm_val: int, em_val: int | None = None) -> bool:
+        if target_measure_range is None:
+            return True
+        t_lo, t_hi = target_measure_range
+        end_val = sm_val if em_val is None else em_val
+        return t_lo <= sm_val and end_val <= t_hi
 
     # Per-command-type semantic validation
     if cmd_type == "update_metadata":
@@ -151,12 +190,28 @@ def _validate_command(
             return None, f"move_note_staff references non-existent note_id {note_id!r}"
         if target_staff not in (1, 2):
             return None, f"move_note_staff invalid staff {target_staff!r} (must be 1 or 2)"
+        note_m = note_measure_by_id.get(note_id)
+        if note_m is not None and not _in_target_range(note_m):
+            assert target_measure_range is not None
+            return (
+                None,
+                f"move_note_staff note {note_id!r} in Bar {note_m} outside requested range "
+                f"{target_measure_range[0]}..{target_measure_range[1]}",
+            )
 
     elif cmd_type == "modify_note_pitch":
         note_id = payload.get("noteId") or payload.get("note_id")
         pitch = payload.get("pitch")
         if note_id not in valid_note_ids:
             return None, f"modify_note_pitch references non-existent note_id {note_id!r}"
+        note_m = note_measure_by_id.get(note_id)
+        if note_m is not None and not _in_target_range(note_m):
+            assert target_measure_range is not None
+            return (
+                None,
+                f"modify_note_pitch note {note_id!r} in Bar {note_m} outside requested range "
+                f"{target_measure_range[0]}..{target_measure_range[1]}",
+            )
         if not isinstance(pitch, dict):
             return None, "modify_note_pitch missing pitch object."
         step = pitch.get("step")
@@ -187,6 +242,13 @@ def _validate_command(
             return (
                 None,
                 f"set_measure_key_signature measure {m!r} out of bounds 1..{max_measure}",
+            )
+        if not _in_target_range(m):
+            assert target_measure_range is not None
+            return (
+                None,
+                f"set_measure_key_signature measure {m} outside requested range "
+                f"{target_measure_range[0]}..{target_measure_range[1]}",
             )
         has_ks_key = "keySignature" in payload or "key_signature" in payload
         raw_ks = (
@@ -222,6 +284,13 @@ def _validate_command(
             return (
                 None,
                 f"set_measure_time_signature measure {m!r} out of bounds 1..{max_measure}",
+            )
+        if not _in_target_range(m):
+            assert target_measure_range is not None
+            return (
+                None,
+                f"set_measure_time_signature measure {m} outside requested range "
+                f"{target_measure_range[0]}..{target_measure_range[1]}",
             )
         has_ts_key = "timeSignature" in payload or "time_signature" in payload
         raw_ts = (
@@ -268,8 +337,8 @@ def _validate_command(
         if kind not in ALLOWED_SPANNER_KINDS:
             return None, f"{cmd_type} invalid spanner kind {kind!r}"
         if (
-            not isinstance(sm, int)
-            or not isinstance(em, int)
+            not _is_strict_int(sm)
+            or not _is_strict_int(em)
             or sm < 1
             or em < sm
             or em > max_measure
@@ -278,14 +347,29 @@ def _validate_command(
                 None,
                 f"{cmd_type} measure range [{sm}, {em}] out of score bounds 1..{max_measure}",
             )
+        if not _in_target_range(sm, em):
+            assert target_measure_range is not None
+            return (
+                None,
+                f"{cmd_type} measure range [{sm}, {em}] outside requested range "
+                f"{target_measure_range[0]}..{target_measure_range[1]}",
+            )
 
     elif cmd_type == "apply_copilot_patch":
         op = payload.get("op")
         if op not in ALLOWED_PATCH_OPS:
             return None, f"apply_copilot_patch disallowed op {op!r}"
         m = payload.get("measure", payload.get("measureNumber"))
-        if m is not None and (not isinstance(m, int) or m < 1 or m > max_measure):
-            return None, f"apply_copilot_patch measure {m!r} out of bounds 1..{max_measure}"
+        if m is not None:
+            if not _is_strict_int(m) or m < 1 or m > max_measure:
+                return None, f"apply_copilot_patch measure {m!r} out of bounds 1..{max_measure}"
+            if not _in_target_range(m):
+                assert target_measure_range is not None
+                return (
+                    None,
+                    f"apply_copilot_patch measure {m} outside requested range "
+                    f"{target_measure_range[0]}..{target_measure_range[1]}",
+                )
         if op == "add_dynamic":
             marking = payload.get("marking") or payload.get("value") or payload.get("dynamic")
             if marking not in ALLOWED_DYNAMICS:
@@ -322,6 +406,13 @@ def _validate_command(
                     None,
                     f"add_pedal measure range [{sm}, {em}] out of score bounds 1..{max_measure}",
                 )
+            if not _in_target_range(sm, em):
+                assert target_measure_range is not None
+                return (
+                    None,
+                    f"add_pedal measure range [{sm}, {em}] outside requested range "
+                    f"{target_measure_range[0]}..{target_measure_range[1]}",
+                )
             payload = {
                 **payload,
                 "startMeasure": sm,
@@ -357,6 +448,13 @@ def _validate_command(
                 return (
                     None,
                     f"set_pedal_style endMeasure {em!r} out of score bounds 1..{max_measure}",
+                )
+            if not apply_all and sm is not None and not _in_target_range(sm, em):
+                assert target_measure_range is not None
+                return (
+                    None,
+                    f"set_pedal_style measure range [{sm}, {em}] outside requested range "
+                    f"{target_measure_range[0]}..{target_measure_range[1]}",
                 )
             normalized_ps: dict[str, Any] = {
                 **payload,
@@ -396,6 +494,7 @@ def validate_copilot_response(
     *,
     allowed_scopes: set[str] | None = None,
     preserve_played_pitches: bool = True,
+    target_measure_range: tuple[int, int] | None = None,
 ) -> PatchValidationResult:
     """Parse and strictly validate LLM Copilot JSON into safe ``CopilotSuggestion[]``."""
     result = PatchValidationResult()
@@ -429,28 +528,49 @@ def validate_copilot_response(
         for m in score.measures
         for n in m.notes
     }
+    note_measure_by_id = {
+        n.note_id: m.measure_number for m in score.measures for n in m.notes
+    }
+
+    norm_target_range: tuple[int, int] | None = None
+    if target_measure_range is not None:
+        t_lo = max(1, min(max_measure, int(target_measure_range[0])))
+        t_hi = max(1, min(max_measure, int(target_measure_range[1])))
+        if t_lo > t_hi:
+            t_lo, t_hi = t_hi, t_lo
+        norm_target_range = (t_lo, t_hi)
 
     for idx, item in enumerate(raw_suggestions):
         if not isinstance(item, dict):
             result.rejected_reasons.append(f"Suggestion #{idx} is not a JSON object.")
             continue
 
-        scope = item.get("scope")
+        raw_scope = item.get("scope")
+        scope = normalize_scope(raw_scope)
         if scope not in ALLOWED_SCOPES or scope not in scopes:
-            result.rejected_reasons.append(f"Suggestion #{idx} disallowed scope {scope!r}.")
+            result.rejected_reasons.append(f"Suggestion #{idx} disallowed scope {raw_scope!r}.")
             continue
 
         sm = item.get("startMeasure", item.get("start_measure", 1))
         em = item.get("endMeasure", item.get("end_measure", sm))
         if (
-            not isinstance(sm, int)
-            or not isinstance(em, int)
+            not _is_strict_int(sm)
+            or not _is_strict_int(em)
             or sm < 1
             or em < sm
             or em > max_measure
         ):
             result.rejected_reasons.append(
                 f"Suggestion #{idx} measure bounds [{sm}, {em}] outside 1..{max_measure}."
+            )
+            continue
+
+        if norm_target_range is not None and (
+            sm < norm_target_range[0] or em > norm_target_range[1]
+        ):
+            result.rejected_reasons.append(
+                f"Suggestion #{idx} measure bounds [{sm}, {em}] outside requested target range "
+                f"{norm_target_range[0]}..{norm_target_range[1]}."
             )
             continue
 
@@ -466,9 +586,11 @@ def validate_copilot_response(
                 rc,
                 valid_note_ids=valid_note_ids,
                 note_midi_by_id=note_midi_by_id,
+                note_measure_by_id=note_measure_by_id,
                 max_measure=max_measure,
                 cmd_index=c_idx,
                 preserve_played_pitches=preserve_played_pitches,
+                target_measure_range=norm_target_range,
             )
             if err is not None:
                 cmd_errors.append(err)

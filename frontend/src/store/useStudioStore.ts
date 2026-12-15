@@ -140,6 +140,9 @@ interface StudioState {
   copilotSettings: CopilotSettings;
   copilotRuntimeApiKey: string;
   copilotPreservePlayedPitches: boolean;
+  copilotTargetStartMeasure: number | null;
+  copilotTargetEndMeasure: number | null;
+  copilotRejectedReasons: string[];
   copilotError: string | null;
   transcriptionSettings: TranscriptionProviderSettings;
   copilotSuggestions: CopilotSuggestion[];
@@ -240,6 +243,7 @@ interface StudioState {
   updateCopilotSettings: (patch: Partial<CopilotSettings>) => void;
   setCopilotRuntimeApiKey: (apiKey: string) => void;
   setCopilotPreservePlayedPitches: (preserve: boolean) => void;
+  setCopilotTargetRange: (startMeasure: number | null, endMeasure: number | null) => void;
   clearCopilotError: () => void;
   updateTranscriptionSettings: (patch: Partial<TranscriptionProviderSettings>) => void;
   saveCopilotSettingsToBackend: (apiKeyOverride?: string) => Promise<boolean>;
@@ -248,7 +252,9 @@ interface StudioState {
   runOfflineCopilotCommand: (prompt: string) => void;
   cancelCopilotRequest: () => void;
   acceptCopilotSuggestion: (suggestionId: string) => void;
+  acceptAllCopilotSuggestions: () => void;
   rejectCopilotSuggestion: (suggestionId: string) => void;
+  clearCopilotSuggestions: () => void;
 
   // Library & Backend sync
   fetchProjectsFromBackend: () => Promise<void>;
@@ -380,6 +386,9 @@ export const useStudioStore = create<StudioState>()(
     copilotSettings: DEFAULT_COPILOT_SETTINGS,
     copilotRuntimeApiKey: '',
     copilotPreservePlayedPitches: true,
+    copilotTargetStartMeasure: null,
+    copilotTargetEndMeasure: null,
+    copilotRejectedReasons: [],
     copilotError: null,
     transcriptionSettings: DEFAULT_TRANSCRIPTION_SETTINGS,
     copilotSuggestions: [],
@@ -1403,6 +1412,20 @@ export const useStudioStore = create<StudioState>()(
         s.copilotPreservePlayedPitches = preserve;
       }),
 
+    setCopilotTargetRange: (startMeasure, endMeasure) =>
+      set((s) => {
+        const cleanStart =
+          typeof startMeasure === 'number' && Number.isFinite(startMeasure) && startMeasure >= 1
+            ? Math.round(startMeasure)
+            : null;
+        const cleanEnd =
+          typeof endMeasure === 'number' && Number.isFinite(endMeasure) && endMeasure >= 1
+            ? Math.round(endMeasure)
+            : null;
+        s.copilotTargetStartMeasure = cleanStart;
+        s.copilotTargetEndMeasure = cleanEnd;
+      }),
+
     clearCopilotError: () =>
       set((s) => {
         s.copilotError = null;
@@ -1506,11 +1529,24 @@ export const useStudioStore = create<StudioState>()(
       }
       const controller = new AbortController();
       activeCopilotAbortController = controller;
-      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 120) + 5) * 1000);
+      const timeoutMs = Math.max(95_000, ((state.copilotSettings.timeoutSeconds || 120) + 15) * 1000);
+      const totalMeasures = Math.max(1, state.activeProject.score.measures.length);
+      let reqStart =
+        state.copilotTargetStartMeasure !== null
+          ? Math.max(1, Math.min(totalMeasures, state.copilotTargetStartMeasure))
+          : null;
+      let reqEnd =
+        state.copilotTargetEndMeasure !== null
+          ? Math.max(1, Math.min(totalMeasures, state.copilotTargetEndMeasure))
+          : null;
+      if (reqStart !== null && reqEnd !== null && reqStart > reqEnd) {
+        [reqStart, reqEnd] = [reqEnd, reqStart];
+      }
 
       set((s) => {
         s.isCopilotBusy = true;
         s.copilotError = null;
+        s.copilotRejectedReasons = [];
       });
 
       const projectId = state.activeProject.manifest.projectId;
@@ -1525,12 +1561,19 @@ export const useStudioStore = create<StudioState>()(
             projectId,
             state.copilotSettings.allowAudioExcerpts,
             state.copilotPreservePlayedPitches,
-            { signal: controller.signal, timeoutMs },
+            {
+              signal: controller.signal,
+              timeoutMs,
+              startMeasure: reqStart,
+              endMeasure: reqEnd,
+            },
           );
           if (controller.signal.aborted) return;
           const suggestions = data.suggestions ?? [];
+          const rejectedReasons = data.rejectedReasons ?? [];
           set((s) => {
             s.copilotSuggestions = suggestions;
+            s.copilotRejectedReasons = rejectedReasons;
             s.isCopilotBusy = false;
             s.copilotError = null;
           });
@@ -1538,7 +1581,9 @@ export const useStudioStore = create<StudioState>()(
             state.pushToast(
               'info',
               'No polish patches suggested',
-              'Your score already looks clean to the active Copilot model.',
+              rejectedReasons.length > 0
+                ? `${rejectedReasons.length} suggestion(s) skipped by safety validator.`
+                : 'Your score already looks clean to the active Copilot model.',
             );
           }
           return;
@@ -1633,11 +1678,24 @@ export const useStudioStore = create<StudioState>()(
       }
       const controller = new AbortController();
       activeCopilotAbortController = controller;
-      const timeoutMs = Math.max(15_000, ((state.copilotSettings.timeoutSeconds || 120) + 5) * 1000);
+      const timeoutMs = Math.max(95_000, ((state.copilotSettings.timeoutSeconds || 120) + 15) * 1000);
+      const totalMeasures = Math.max(1, state.activeProject.score.measures.length);
+      let reqStart =
+        state.copilotTargetStartMeasure !== null
+          ? Math.max(1, Math.min(totalMeasures, state.copilotTargetStartMeasure))
+          : null;
+      let reqEnd =
+        state.copilotTargetEndMeasure !== null
+          ? Math.max(1, Math.min(totalMeasures, state.copilotTargetEndMeasure))
+          : null;
+      if (reqStart !== null && reqEnd !== null && reqStart > reqEnd) {
+        [reqStart, reqEnd] = [reqEnd, reqStart];
+      }
 
       set((s) => {
         s.isCopilotBusy = true;
         s.copilotError = null;
+        s.copilotRejectedReasons = [];
       });
 
       const projectId = state.activeProject.manifest.projectId;
@@ -1653,17 +1711,30 @@ export const useStudioStore = create<StudioState>()(
             prompt,
             state.copilotSettings.allowAudioExcerpts,
             state.copilotPreservePlayedPitches,
-            { signal: controller.signal, timeoutMs },
+            {
+              signal: controller.signal,
+              timeoutMs,
+              startMeasure: reqStart,
+              endMeasure: reqEnd,
+            },
           );
           if (controller.signal.aborted) return;
           const incoming = data.suggestions ?? [];
+          const rejectedReasons = data.rejectedReasons ?? [];
           set((s) => {
             s.copilotSuggestions = [...incoming, ...s.copilotSuggestions];
+            s.copilotRejectedReasons = rejectedReasons;
             s.isCopilotBusy = false;
             s.copilotError = null;
           });
           if (incoming.length === 0) {
-            state.pushToast('info', 'Copilot returned no editable patches for that prompt');
+            state.pushToast(
+              'info',
+              'Copilot returned no editable patches for that prompt',
+              rejectedReasons.length > 0
+                ? `${rejectedReasons.length} suggestion(s) skipped by safety validator.`
+                : undefined,
+            );
           }
           return;
         } catch (err) {
@@ -1759,10 +1830,46 @@ export const useStudioStore = create<StudioState>()(
       state.pushToast('success', `Accepted: ${sug.title}`, 'Undoable via Ctrl/Cmd+Z');
     },
 
+    acceptAllCopilotSuggestions: () => {
+      const state = get();
+      const pending = state.copilotSuggestions.filter((x) => x.status === 'pending');
+      if (pending.length === 0) return;
+
+      const allCommands = pending.flatMap((sug) => sug.commands);
+      const pendingIds = new Set(pending.map((sug) => sug.suggestionId));
+      const cmd = createCopilotPatchCommand(
+        `Copilot: Accept All (${pending.length} suggestions)`,
+        (bundle) => {
+          applyCopilotCommandsToBundle(bundle, allCommands);
+        },
+        state.activeProject,
+      );
+
+      state.executeCommand(cmd);
+      set((s) => {
+        for (const sug of s.copilotSuggestions) {
+          if (pendingIds.has(sug.suggestionId)) {
+            sug.status = 'accepted';
+          }
+        }
+      });
+      state.pushToast(
+        'success',
+        `Accepted all ${pending.length} Copilot suggestions`,
+        'Undoable in 1 step via Ctrl/Cmd+Z',
+      );
+    },
+
     rejectCopilotSuggestion: (suggestionId) =>
       set((s) => {
         const target = s.copilotSuggestions.find((x) => x.suggestionId === suggestionId);
         if (target) target.status = 'rejected';
+      }),
+
+    clearCopilotSuggestions: () =>
+      set((s) => {
+        s.copilotSuggestions = [];
+        s.copilotRejectedReasons = [];
       }),
 
     fetchProjectsFromBackend: async () => {
@@ -1850,6 +1957,9 @@ export const useStudioStore = create<StudioState>()(
             s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
             s.undoStack = [];
             s.redoStack = [];
+            s.copilotTargetStartMeasure = null;
+            s.copilotTargetEndMeasure = null;
+            s.copilotRejectedReasons = [];
             s.lastSavedIso = bundle.manifest.updatedAtIso;
           });
           return;
@@ -1864,6 +1974,9 @@ export const useStudioStore = create<StudioState>()(
           s.selectedNoteId = s.activeProject.score.measures[0]?.notes[0]?.noteId ?? null;
           s.undoStack = [];
           s.redoStack = [];
+          s.copilotTargetStartMeasure = null;
+          s.copilotTargetEndMeasure = null;
+          s.copilotRejectedReasons = [];
         });
       }
     },
@@ -1886,6 +1999,9 @@ export const useStudioStore = create<StudioState>()(
             s.selectedNoteId = created.score.measures[0]?.notes[0]?.noteId ?? null;
             s.undoStack = [];
             s.redoStack = [];
+            s.copilotTargetStartMeasure = null;
+            s.copilotTargetEndMeasure = null;
+            s.copilotRejectedReasons = [];
             s.mode = 'score';
             s.lastSavedIso = created.manifest.updatedAtIso;
           });
@@ -1964,6 +2080,7 @@ export const useStudioStore = create<StudioState>()(
     replaceActiveProject: (bundle) => {
       writeRememberedProjectId(bundle.manifest.projectId);
       set((s) => {
+        const prevId = s.activeProject.manifest.projectId;
         const id = bundle.manifest.projectId;
         s.activeProject = bundle;
         s.projectCache[id] = bundle;
@@ -1974,6 +2091,11 @@ export const useStudioStore = create<StudioState>()(
         s.selectedNoteId = bundle.score.measures[0]?.notes[0]?.noteId ?? null;
         s.undoStack = [];
         s.redoStack = [];
+        if (prevId !== id) {
+          s.copilotTargetStartMeasure = null;
+          s.copilotTargetEndMeasure = null;
+          s.copilotRejectedReasons = [];
+        }
         s.lastSavedIso = bundle.manifest.updatedAtIso;
       });
     },

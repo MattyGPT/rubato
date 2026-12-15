@@ -173,10 +173,20 @@ test.describe('Rubato Studio E2E — Tri-Linked Engraving, Direct Editing, Expor
 
     await page.getByTestId('inspector-tab-copilot').click();
     await expect(page.getByTestId('copilot-inspector-panel')).toBeVisible();
+    await expect(page.getByTestId('copilot-range-controls')).toBeVisible();
+    await page.getByTestId('copilot-start-measure-input').fill('2');
+    await page.getByTestId('copilot-end-measure-input').fill('8');
+    await expect(page.getByTestId('copilot-range-reset-btn')).toBeVisible();
+    await page.getByTestId('copilot-range-reset-btn').click();
+    await expect(page.getByTestId('copilot-start-measure-input')).toHaveValue('');
+
     await page.getByTestId('copilot-polish-btn').click();
-    await expect(page.getByTestId('copilot-accept-btn').first()).toBeVisible();
-    await page.getByTestId('copilot-accept-btn').first().click();
-    await expect(page.getByTestId('copilot-suggestion-accepted').first()).toBeVisible();
+    await expect(page.getByTestId('copilot-accept-all-btn')).toBeVisible();
+    await page.getByTestId('copilot-accept-all-btn').click();
+    await expect(page.getByTestId('copilot-suggestion-accepted')).toHaveCount(2);
+    await expect(page.getByTestId('copilot-clear-all-btn')).toBeVisible();
+    await page.getByTestId('copilot-clear-all-btn').click();
+    await expect(page.getByTestId('copilot-suggestion-accepted')).toHaveCount(0);
 
     // 3. Engrave & Print mode: inline metadata editing & Fit-to-N-Pages
     await page.getByTestId('mode-tab-engrave').click();

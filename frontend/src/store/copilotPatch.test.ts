@@ -519,4 +519,138 @@ describe('Wave 5 Copilot Patch Application, MEI Compilation & Lossless Undo', ()
     expect(useStudioStore.getState().isCopilotBusy).toBe(false);
     expect(useStudioStore.getState().toast?.message).toBe('Copilot request cancelled');
   });
+
+  it('applies a multi-suggestion batch via acceptAllCopilotSuggestions() in ONE single reversible Undo step and supports target range + clearCopilotSuggestions()', () => {
+    const initialBundle = getBundledNocturneBundle();
+    useStudioStore.getState().replaceActiveProject(initialBundle);
+
+    const beforeScoreJson = JSON.stringify(useStudioStore.getState().activeProject.score);
+    const beforeUndoLen = useStudioStore.getState().undoStack.length;
+
+    // Target bar range state setter
+    useStudioStore.getState().setCopilotTargetRange(160, 259);
+    expect(useStudioStore.getState().copilotTargetStartMeasure).toBe(160);
+    expect(useStudioStore.getState().copilotTargetEndMeasure).toBe(259);
+    useStudioStore.getState().setCopilotTargetRange(null, null);
+    expect(useStudioStore.getState().copilotTargetStartMeasure).toBeNull();
+    expect(useStudioStore.getState().copilotTargetEndMeasure).toBeNull();
+
+    const batch: CopilotSuggestion[] = [
+      {
+        suggestionId: 'batch_1',
+        scope: 'expression',
+        title: 'Add mp at Bar 2',
+        rationale: 'Soften Bar 2 entry.',
+        startMeasure: 2,
+        endMeasure: 2,
+        status: 'pending',
+        commands: [
+          makeCommand('apply_copilot_patch', {
+            op: 'add_dynamic',
+            measureNumber: 2,
+            onsetTick: 0,
+            marking: 'mp',
+            staff: 1,
+          }),
+        ],
+      },
+      {
+        suggestionId: 'batch_2',
+        scope: 'chords',
+        title: 'Add Fm7 chord at Bar 3',
+        rationale: 'Clarify subdominant harmony.',
+        startMeasure: 3,
+        endMeasure: 3,
+        status: 'pending',
+        commands: [
+          makeCommand('apply_copilot_patch', {
+            op: 'set_chord_symbol',
+            measureNumber: 3,
+            onsetTick: 0,
+            symbol: 'Fm7',
+          }),
+        ],
+      },
+      {
+        suggestionId: 'batch_3',
+        scope: 'expression',
+        title: 'Add espressivo at Bar 4',
+        rationale: 'Phrase peak direction.',
+        startMeasure: 4,
+        endMeasure: 4,
+        status: 'pending',
+        commands: [
+          makeCommand('apply_copilot_patch', {
+            op: 'set_character_direction',
+            measureNumber: 4,
+            onsetTick: 0,
+            text: 'espressivo',
+            staff: 1,
+          }),
+        ],
+      },
+      {
+        suggestionId: 'batch_rejected',
+        scope: 'expression',
+        title: 'Already rejected dynamic',
+        rationale: 'Should NOT be applied by Accept All.',
+        startMeasure: 5,
+        endMeasure: 5,
+        status: 'rejected',
+        commands: [
+          makeCommand('apply_copilot_patch', {
+            op: 'add_dynamic',
+            measureNumber: 5,
+            onsetTick: 0,
+            marking: 'fff',
+            staff: 1,
+          }),
+        ],
+      },
+    ];
+
+    useStudioStore.setState({
+      copilotSuggestions: batch,
+      copilotRejectedReasons: ['Bar 1 out of target range 160..259'],
+    });
+
+    // Apply all 3 pending suggestions in ONE Undo step
+    useStudioStore.getState().acceptAllCopilotSuggestions();
+
+    const afterState = useStudioStore.getState();
+    expect(afterState.undoStack.length).toBe(beforeUndoLen + 1);
+    expect(afterState.copilotSuggestions.find((s) => s.suggestionId === 'batch_1')?.status).toBe(
+      'accepted',
+    );
+    expect(afterState.copilotSuggestions.find((s) => s.suggestionId === 'batch_2')?.status).toBe(
+      'accepted',
+    );
+    expect(afterState.copilotSuggestions.find((s) => s.suggestionId === 'batch_3')?.status).toBe(
+      'accepted',
+    );
+    expect(
+      afterState.copilotSuggestions.find((s) => s.suggestionId === 'batch_rejected')?.status,
+    ).toBe('rejected');
+
+    const afterScore = afterState.activeProject.score;
+    expect(afterScore.measures[1].dynamics.some((d) => d.marking === 'mp')).toBe(true);
+    expect(afterScore.measures[2].chordSymbols.some((c) => c.text === 'Fm7')).toBe(true);
+    expect(afterScore.measures[3].directions.some((d) => d.text === 'espressivo')).toBe(true);
+    // Rejected suggestion must remain unapplied
+    expect(afterScore.measures[4].dynamics.some((d) => d.marking === 'fff')).toBe(false);
+
+    // Valid MEI 5.1 compilation after batch accept
+    const mei = compileScoreToMei(afterScore).meiXml;
+    expect(mei).toContain('Fm7');
+    expect(mei).toContain('espressivo');
+
+    // ONE single undo() reverts all 3 accepted suggestions cleanly byte-for-byte
+    useStudioStore.getState().undo();
+    expect(JSON.stringify(useStudioStore.getState().activeProject.score)).toBe(beforeScoreJson);
+
+    // clearCopilotSuggestions() clears both suggestions and validator rejectedReasons
+    useStudioStore.getState().clearCopilotSuggestions();
+    expect(useStudioStore.getState().copilotSuggestions).toHaveLength(0);
+    expect(useStudioStore.getState().copilotRejectedReasons).toHaveLength(0);
+  });
 });
