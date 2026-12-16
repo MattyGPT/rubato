@@ -1773,22 +1773,27 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             {isCopilotBusy && (
               <div
                 data-testid="copilot-busy-banner"
-                className="flex items-center justify-between gap-2 rounded-lg border border-[#F0A84B]/45 bg-[#F0A84B]/10 px-3 py-2 text-[11px] text-[#F9D89C]"
+                className="space-y-1 rounded-lg border border-[#F0A84B]/45 bg-[#F0A84B]/10 px-3 py-2 text-[11px] text-[#F9D89C]"
               >
-                <div className="flex items-center gap-2 min-w-0">
-                  <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E5A93C]" />
-                  <span className="truncate font-mono-tabular">
-                    Waiting for {copilotSettings.provider} ({copilotElapsedSec}s)…
-                  </span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E5A93C]" />
+                    <span className="truncate font-mono-tabular">
+                      Streaming from {copilotSettings.provider} ({copilotElapsedSec}s)…
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="copilot-cancel-btn"
+                    onClick={cancelCopilotRequest}
+                    className="shrink-0 rounded border border-[#E05263]/60 bg-[#E05263]/20 px-2.5 py-0.5 text-[10px] font-semibold text-[#FCA5AF] hover:bg-[#E05263]/35 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  data-testid="copilot-cancel-btn"
-                  onClick={cancelCopilotRequest}
-                  className="shrink-0 rounded border border-[#E05263]/60 bg-[#E05263]/20 px-2.5 py-0.5 text-[10px] font-semibold text-[#FCA5AF] hover:bg-[#E05263]/35 cursor-pointer"
-                >
-                  Cancel
-                </button>
+                <p className="text-[10px] leading-snug text-[#D8BE86]">
+                  Local/reasoning models may take a moment on large scores; Cancel works anytime.
+                </p>
               </div>
             )}
 

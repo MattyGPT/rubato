@@ -22,6 +22,7 @@ import io
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -232,7 +233,7 @@ class CopilotRuntimeState:
 def build_symbolic_score_context(
     score: ScoreDocument,
     musicality: MusicalityInterpretation | None = None,
-    max_measures: int = 120,
+    max_measures: int = 80,
     start_measure: int | None = None,
     end_measure: int | None = None,
     user_prompt: str | None = None,
@@ -298,8 +299,18 @@ def build_symbolic_score_context(
             if lo <= hi:
                 pedal_measures.update(range(lo, hi + 1))
 
-    compact_mode = len(selected) > 40
-    max_notes_per_hand = 8 if compact_mode else 12
+    selected_count = len(selected)
+    if selected_count <= 36:
+        max_notes_per_hand = 10
+        compact_notes = False
+    elif selected_count <= 60:
+        max_notes_per_hand = 6
+        compact_notes = True
+    else:
+        max_notes_per_hand = 4
+        compact_notes = True
+
+    note_format = "noteId:pitch/dur" if compact_notes else "noteId:pitch@tick/dur/vVel"
 
     measures_summary: list[dict[str, Any]] = []
     for m in selected:
@@ -310,6 +321,8 @@ def build_symbolic_score_context(
             acc = {-2: "bb", -1: "b", 0: "", 1: "#", 2: "##"}[n.pitch.alter]
             d = dur_short.get(n.notated_duration, n.notated_duration)
             pitch = f"{n.pitch.step}{acc}{n.pitch.octave}"
+            if compact_notes:
+                return f"{n.note_id}:{pitch}/{d}"
             return f"{n.note_id}:{pitch}@{n.onset_tick}/{d}/v{n.playback_velocity}"
 
         entry: dict[str, Any] = {
@@ -343,7 +356,7 @@ def build_symbolic_score_context(
         if first_m and first_m.time_signature
         else None,
         "nominalBpm": musicality.tempo_map.nominal_bpm if musicality else None,
-        "noteFormat": "noteId:pitch@tick/dur/vVel",
+        "noteFormat": note_format,
         "measures": measures_summary,
     }
     if sampled:
@@ -661,6 +674,143 @@ class MusicalityCopilotClient:
                 "detail": f"Failed to fetch models from {provider}: {exc}",
             }
 
+    @staticmethod
+    def _parse_ollama_stream_response(
+        resp: httpx.Response,
+        *,
+        max_total_seconds: float,
+    ) -> str:
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if "application/json" in content_type and "ndjson" not in content_type:
+            raw_text = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw_text:
+                return ""
+            try:
+                data = json.loads(raw_text)
+                if isinstance(data, dict):
+                    return str(data.get("message", {}).get("content", ""))
+            except json.JSONDecodeError:
+                # Some proxies label NDJSON as application/json; fall back to line parsing
+                parts: list[str] = []
+                for line in raw_text.splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        chunk = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk, dict):
+                        content = (chunk.get("message") or {}).get("content")
+                        if isinstance(content, str) and content:
+                            parts.append(content)
+                        if chunk.get("done") is True:
+                            break
+                return "".join(parts)
+
+        deadline = time.monotonic() + max_total_seconds
+        parts = []
+        for line in resp.iter_lines():
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Copilot Ollama stream exceeded overall wall-clock limit "
+                    f"({int(max_total_seconds)}s)."
+                )
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                chunk = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            msg = chunk.get("message")
+            if isinstance(msg, dict):
+                # Ignore hidden thinking tokens while letting them keep the stream alive
+                content = msg.get("content")
+                if isinstance(content, str) and content:
+                    parts.append(content)
+            if chunk.get("done") is True:
+                break
+        return "".join(parts)
+
+    @staticmethod
+    def _parse_openai_stream_response(
+        resp: httpx.Response,
+        *,
+        max_total_seconds: float,
+    ) -> str:
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if (
+            "application/json" in content_type
+            and "text/event-stream" not in content_type
+            and "ndjson" not in content_type
+        ):
+            raw_text = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw_text:
+                return ""
+            data = json.loads(raw_text)
+            choices = data.get("choices", []) if isinstance(data, dict) else []
+            if choices and isinstance(choices[0], dict):
+                return str((choices[0].get("message") or {}).get("content", ""))
+            return ""
+
+        deadline = time.monotonic() + max_total_seconds
+        parts: list[str] = []
+        fallback_json_lines: list[str] = []
+        for line in resp.iter_lines():
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Copilot OpenAI stream exceeded overall wall-clock limit "
+                    f"({int(max_total_seconds)}s)."
+                )
+            stripped = line.strip()
+            if not stripped or stripped.startswith(":"):
+                continue
+            if stripped.startswith("data:"):
+                payload_str = stripped[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                if not payload_str:
+                    continue
+                try:
+                    chunk = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    continue
+                choice0 = choices[0]
+                delta = choice0.get("delta")
+                if isinstance(delta, dict):
+                    # Ignore delta.reasoning_content / delta.reasoning from JSON output while
+                    # letting those chunks reset httpx's per-chunk read timeout.
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        parts.append(content)
+                elif not parts and isinstance(choice0.get("message"), dict):
+                    content = choice0["message"].get("content")
+                    if isinstance(content, str) and content:
+                        parts.append(content)
+            elif not parts:
+                fallback_json_lines.append(stripped)
+
+        if parts:
+            return "".join(parts)
+
+        if fallback_json_lines:
+            try:
+                data = json.loads("\n".join(fallback_json_lines))
+                choices = data.get("choices", []) if isinstance(data, dict) else []
+                if choices and isinstance(choices[0], dict):
+                    return str((choices[0].get("message") or {}).get("content", ""))
+            except json.JSONDecodeError:
+                pass
+        return ""
+
     def _invoke_provider_raw(
         self,
         prompt: str,
@@ -670,119 +820,172 @@ class MusicalityCopilotClient:
         """Execute one provider-specific HTTP request and return raw text response."""
         cfg = self._ensure_enabled()
         api_key = self.state.resolve_api_key()
+        effective_read = float(
+            read_timeout if read_timeout is not None else cfg.timeout_seconds
+        )
+        max_total_seconds = max(300.0, effective_read * 3.0)
 
-        with self._client(timeout=read_timeout) as client:
-            if cfg.provider == "ollama":
-                base = (cfg.endpoint_url or "http://127.0.0.1:11434").rstrip("/")
-                model = cfg.model or "qwen2.5:14b"
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
-                body = {
-                    "model": model,
-                    "stream": False,
-                    "format": "json",
-                    "options": {
-                        "num_predict": COPILOT_MAX_OUTPUT_TOKENS,
-                        "temperature": 0.2,
-                    },
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt},
-                    ],
-                }
-                resp = client.post(f"{base}/api/chat", headers=headers, json=body)
-                resp.raise_for_status()
-                data = resp.json()
-                return str(data.get("message", {}).get("content", ""))
+        try:
+            with self._client(timeout=effective_read) as client:
+                if cfg.provider == "ollama":
+                    base = (cfg.endpoint_url or "http://127.0.0.1:11434").rstrip("/")
+                    model = cfg.model or "qwen2.5:14b"
+                    headers = {"Content-Type": "application/json"}
+                    if api_key:
+                        headers["Authorization"] = f"Bearer {api_key}"
+                    body: dict[str, Any] = {
+                        "model": model,
+                        "stream": True,
+                        "think": False,
+                        "format": "json",
+                        "options": {
+                            "num_predict": COPILOT_MAX_OUTPUT_TOKENS,
+                            "temperature": 0.2,
+                        },
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": prompt},
+                        ],
+                    }
+                    url = f"{base}/api/chat"
+                    retry_without_think = False
+                    with client.stream("POST", url, headers=headers, json=body) as resp:
+                        if resp.status_code == 400 and "think" in body:
+                            retry_without_think = True
+                        else:
+                            resp.raise_for_status()
+                            return self._parse_ollama_stream_response(
+                                resp, max_total_seconds=max_total_seconds
+                            )
+                    if retry_without_think:
+                        fallback_body = {k: v for k, v in body.items() if k != "think"}
+                        with client.stream(
+                            "POST", url, headers=headers, json=fallback_body
+                        ) as resp:
+                            resp.raise_for_status()
+                            return self._parse_ollama_stream_response(
+                                resp, max_total_seconds=max_total_seconds
+                            )
 
-            if cfg.provider in ("openai_compatible", "openai"):
-                base = (
-                    cfg.endpoint_url if cfg.endpoint_url else "https://api.openai.com/v1"
-                ).rstrip("/")
-                model = cfg.model or ("gpt-4o-mini" if cfg.provider == "openai" else "qwen2.5:14b")
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
-                body: dict[str, Any] = {
-                    "model": model,
-                    "temperature": 0.2,
-                    "max_tokens": COPILOT_MAX_OUTPUT_TOKENS,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt},
-                    ],
-                }
-                if cfg.provider == "openai_compatible":
-                    # Avoid unbounded chain-of-thought loops on local reasoning models
-                    # (e.g. Qwen3.5 / Qwen4 on llama.cpp / vLLM).
-                    body["chat_template_kwargs"] = {"enable_thinking": False}
-                resp = client.post(f"{base}/chat/completions", headers=headers, json=body)
-                resp.raise_for_status()
-                choices = resp.json().get("choices", [])
-                return str(choices[0]["message"]["content"]) if choices else ""
-
-            if cfg.provider == "gemini":
-                if not api_key:
-                    raise RuntimeError("Gemini provider requires an API key (GEMINI_API_KEY).")
-                model = cfg.model or "gemini-2.5-flash"
-                base = (
-                    cfg.endpoint_url or "https://generativelanguage.googleapis.com/v1beta"
-                ).rstrip("/")
-                parts: list[dict[str, Any]] = [{"text": prompt}]
-                if cfg.allow_audio_excerpts and audio_excerpt_path is not None:
-                    encoded = _encode_audio_excerpt_b64(audio_excerpt_path)
-                    if encoded is not None:
-                        mime, b64_data = encoded
-                        parts.append({"inlineData": {"mimeType": mime, "data": b64_data}})
-
-                body = {
-                    "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                    "contents": [{"role": "user", "parts": parts}],
-                    "generationConfig": {
-                        "temperature": 0.2,
-                        "maxOutputTokens": COPILOT_MAX_OUTPUT_TOKENS,
-                        "responseMimeType": "application/json",
-                    },
-                }
-                resp = client.post(
-                    f"{base}/models/{model}:generateContent",
-                    params={"key": api_key},
-                    json=body,
-                )
-                resp.raise_for_status()
-                cands = resp.json().get("candidates", [])
-                if not cands:
-                    return ""
-                resp_parts = cands[0].get("content", {}).get("parts", [])
-                return "".join(str(p.get("text", "")) for p in resp_parts if isinstance(p, dict))
-
-            if cfg.provider == "anthropic":
-                if not api_key:
-                    raise RuntimeError(
-                        "Anthropic provider requires an API key (ANTHROPIC_API_KEY)."
+                if cfg.provider in ("openai_compatible", "openai"):
+                    base = (
+                        cfg.endpoint_url if cfg.endpoint_url else "https://api.openai.com/v1"
+                    ).rstrip("/")
+                    model = cfg.model or (
+                        "gpt-4o-mini" if cfg.provider == "openai" else "qwen2.5:14b"
                     )
-                model = cfg.model or "claude-3-5-sonnet-latest"
-                base = (cfg.endpoint_url or "https://api.anthropic.com/v1").rstrip("/")
-                body = {
-                    "model": model,
-                    "max_tokens": COPILOT_MAX_OUTPUT_TOKENS,
-                    "system": SYSTEM_PROMPT,
-                    "messages": [{"role": "user", "content": prompt}],
-                }
-                resp = client.post(
-                    f"{base}/messages",
-                    headers={
-                        "x-api-key": api_key,
-                        "anthropic-version": "2023-06-01",
-                        "Content-Type": "application/json",
-                    },
-                    json=body,
-                )
-                resp.raise_for_status()
-                blocks = resp.json().get("content", [])
-                return "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict))
+                    headers = {"Content-Type": "application/json"}
+                    if api_key:
+                        headers["Authorization"] = f"Bearer {api_key}"
+                    body = {
+                        "model": model,
+                        "stream": True,
+                        "temperature": 0.2,
+                        "max_tokens": COPILOT_MAX_OUTPUT_TOKENS,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": prompt},
+                        ],
+                    }
+                    if cfg.provider == "openai_compatible":
+                        # Avoid unbounded chain-of-thought loops on local reasoning models
+                        # (e.g. Qwen3.5 / Qwen4 on llama.cpp / vLLM / LM Studio).
+                        body["chat_template_kwargs"] = {"enable_thinking": False}
+                    url = f"{base}/chat/completions"
+                    retry_without_kwargs = False
+                    with client.stream("POST", url, headers=headers, json=body) as resp:
+                        if resp.status_code == 400 and "chat_template_kwargs" in body:
+                            retry_without_kwargs = True
+                        else:
+                            resp.raise_for_status()
+                            return self._parse_openai_stream_response(
+                                resp, max_total_seconds=max_total_seconds
+                            )
+                    if retry_without_kwargs:
+                        fallback_body = {
+                            k: v for k, v in body.items() if k != "chat_template_kwargs"
+                        }
+                        with client.stream(
+                            "POST", url, headers=headers, json=fallback_body
+                        ) as resp:
+                            resp.raise_for_status()
+                            return self._parse_openai_stream_response(
+                                resp, max_total_seconds=max_total_seconds
+                            )
+
+                if cfg.provider == "gemini":
+                    if not api_key:
+                        raise RuntimeError(
+                            "Gemini provider requires an API key (GEMINI_API_KEY)."
+                        )
+                    model = cfg.model or "gemini-2.5-flash"
+                    base = (
+                        cfg.endpoint_url or "https://generativelanguage.googleapis.com/v1beta"
+                    ).rstrip("/")
+                    parts: list[dict[str, Any]] = [{"text": prompt}]
+                    if cfg.allow_audio_excerpts and audio_excerpt_path is not None:
+                        encoded = _encode_audio_excerpt_b64(audio_excerpt_path)
+                        if encoded is not None:
+                            mime, b64_data = encoded
+                            parts.append({"inlineData": {"mimeType": mime, "data": b64_data}})
+
+                    body = {
+                        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                        "contents": [{"role": "user", "parts": parts}],
+                        "generationConfig": {
+                            "temperature": 0.2,
+                            "maxOutputTokens": COPILOT_MAX_OUTPUT_TOKENS,
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                    resp = client.post(
+                        f"{base}/models/{model}:generateContent",
+                        params={"key": api_key},
+                        json=body,
+                    )
+                    resp.raise_for_status()
+                    cands = resp.json().get("candidates", [])
+                    if not cands:
+                        return ""
+                    resp_parts = cands[0].get("content", {}).get("parts", [])
+                    return "".join(
+                        str(p.get("text", "")) for p in resp_parts if isinstance(p, dict)
+                    )
+
+                if cfg.provider == "anthropic":
+                    if not api_key:
+                        raise RuntimeError(
+                            "Anthropic provider requires an API key (ANTHROPIC_API_KEY)."
+                        )
+                    model = cfg.model or "claude-3-5-sonnet-latest"
+                    base = (cfg.endpoint_url or "https://api.anthropic.com/v1").rstrip("/")
+                    body = {
+                        "model": model,
+                        "max_tokens": COPILOT_MAX_OUTPUT_TOKENS,
+                        "system": SYSTEM_PROMPT,
+                        "messages": [{"role": "user", "content": prompt}],
+                    }
+                    resp = client.post(
+                        f"{base}/messages",
+                        headers={
+                            "x-api-key": api_key,
+                            "anthropic-version": "2023-06-01",
+                            "Content-Type": "application/json",
+                        },
+                        json=body,
+                    )
+                    resp.raise_for_status()
+                    blocks = resp.json().get("content", [])
+                    return "".join(
+                        str(b.get("text", "")) for b in blocks if isinstance(b, dict)
+                    )
+        except httpx.ReadTimeout as exc:
+            raise RuntimeError(
+                f"No token arrived from {cfg.provider} within {int(effective_read)}s "
+                f"(model may still be loading or prefilling a large prompt — try narrowing "
+                f"Target Bars or checking server load)."
+            ) from exc
 
         raise RuntimeError(f"Unsupported Copilot provider: {cfg.provider!r}")
 

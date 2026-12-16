@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import numpy as np
+import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
@@ -717,21 +718,37 @@ def test_copilot_symbolic_context_slices_last_100_and_samples_full_259_bars() ->
     score = _long_score(259)
     prompt = "tell me at least 20 changes to make in the last 100 measures"
 
-    # Prompt-targeted range: includes ALL 100 measures 160..259 (and NOT bars 1..32!)
+    # Prompt-targeted range: spans 160..259 evenly within 80-bar compact cap (NOT bars 1..32!)
     ctx = build_symbolic_score_context(score, user_prompt=prompt)
     assert ctx["totalMeasures"] == 259
     assert ctx["contextMeasureRange"] == [160, 259]
     measure_nums = [m["m"] for m in ctx["measures"]]
-    assert len(measure_nums) == 100
+    assert len(measure_nums) == 80
     assert measure_nums[0] == 160
     assert measure_nums[-1] == 259
     assert all(m >= 160 for m in measure_nums)
-    assert "contextSampled" not in ctx
-    # Compact mode (>40 bars) caps RH/LH to <= 8 notes each and includes pedal flag
-    assert len(ctx["measures"][0]["rh"]) == 8
-    assert len(ctx["measures"][0]["lh"]) == 8
-    m200 = next(m for m in ctx["measures"] if m["m"] == 200)
-    assert m200["ped"] is True
+    assert ctx["contextSampled"] is True
+    # >60 bars compact mode: <= 4 notes/hand, compact noteId:pitch/dur format, pedal flag preserved
+    assert ctx["noteFormat"] == "noteId:pitch/dur"
+    assert len(ctx["measures"][0]["rh"]) == 4
+    assert len(ctx["measures"][0]["lh"]) == 4
+    assert "@" not in ctx["measures"][0]["rh"][0]
+    assert any(m.get("ped") is True for m in ctx["measures"] if 200 <= m["m"] <= 205)
+
+    # Medium window (37..60 bars): exact 1:1 coverage, 6 notes/hand, compact format
+    med_ctx = build_symbolic_score_context(score, start_measure=200, end_measure=249)
+    assert len(med_ctx["measures"]) == 50
+    assert "contextSampled" not in med_ctx
+    assert med_ctx["noteFormat"] == "noteId:pitch/dur"
+    assert len(med_ctx["measures"][0]["rh"]) == 6
+
+    # Small window (<=36 bars): exact 1:1 coverage, 10 notes/hand, full tick+velocity format
+    small_ctx = build_symbolic_score_context(score, start_measure=1, end_measure=24)
+    assert len(small_ctx["measures"]) == 24
+    assert "contextSampled" not in small_ctx
+    assert small_ctx["noteFormat"] == "noteId:pitch@tick/dur/vVel"
+    assert len(small_ctx["measures"][0]["rh"]) == 10
+    assert "@" in small_ctx["measures"][0]["rh"][0]
 
     # Full-song context with no range prompt: spans 1..259 evenly (never truncated to [:32]!)
     full_ctx = build_symbolic_score_context(score)
@@ -739,7 +756,7 @@ def test_copilot_symbolic_context_slices_last_100_and_samples_full_259_bars() ->
     assert full_ctx["contextMeasureRange"] == [1, 259]
     assert full_ctx["contextSampled"] is True
     full_nums = [m["m"] for m in full_ctx["measures"]]
-    assert len(full_nums) == 120
+    assert len(full_nums) == 80
     assert full_nums[0] == 1
     assert full_nums[-1] == 259
 
@@ -1234,3 +1251,269 @@ def test_copilot_flexible_pitch_formats_and_preserve_played_pitches() -> None:
     )
     assert len(res_strict.rejected_reasons) == 3
     assert any("preservePlayedPitches=True" in r for r in res_strict.rejected_reasons)
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 12: HTTP Streaming (SSE/NDJSON), HTTP 400 Retry & Compact 120-Bar Context
+# ---------------------------------------------------------------------------
+
+
+def test_copilot_openai_compatible_sse_streaming_ignores_reasoning_chunks() -> None:
+    score = _sample_score()
+    final_json = json.dumps(
+        {
+            "suggestions": [
+                {
+                    "scope": "expression",
+                    "title": "Add mf at Bar 1",
+                    "rationale": "Clear dynamic entrance.",
+                    "startMeasure": 1,
+                    "endMeasure": 1,
+                    "commands": [
+                        {
+                            "commandType": "apply_copilot_patch",
+                            "description": "Add mf",
+                            "payload": {"op": "add_dynamic", "measure": 1, "marking": "mf"},
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    mid = len(final_json) // 2
+    c1 = json.dumps({"choices": [{"delta": {"reasoning_content": "Thinking step 1..."}}]})
+    c2 = json.dumps({"choices": [{"delta": {"reasoning": "Thinking step 2..."}}]})
+    c3 = json.dumps({"choices": [{"delta": {"content": final_json[:mid]}}]})
+    c4 = json.dumps({"choices": [{"delta": {"content": final_json[mid:]}}]})
+    sse_lines = [
+        ": keepalive comment",
+        f"data: {c1}",
+        f"data: {c2}",
+        f"data: {c3}",
+        f"data: {c4}",
+        "data: [DONE]",
+        "",
+    ]
+    sse_body = "\n".join(sse_lines).encode("utf-8")
+    captured_bodies: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            content=sse_body,
+        )
+
+    client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(
+                enabled=True,
+                provider="openai_compatible",
+                endpoint_url="http://127.0.0.1:1234/v1",
+                model="qwen/qwen3.5-35b-a3b",
+            )
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    res = client.suggest_refinements(score, user_prompt="Add a dynamic at bar 1")
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["stream"] is True
+    assert captured_bodies[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert res.rejected_reasons == []
+    assert len(res.suggestions) == 1
+    assert res.suggestions[0].commands[0].payload["marking"] == "mf"
+
+
+def test_copilot_ollama_ndjson_streaming_and_think_false() -> None:
+    score = _sample_score()
+    final_json = json.dumps(
+        {
+            "suggestions": [
+                {
+                    "scope": "tempo_text",
+                    "title": "Set Rubato heading",
+                    "rationale": "Expressive tempo header.",
+                    "startMeasure": 1,
+                    "endMeasure": 2,
+                    "commands": [
+                        {
+                            "commandType": "update_metadata",
+                            "description": "Set tempoText",
+                            "payload": {"tempoText": "Andante cantabile"},
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    split_a = len(final_json) // 3
+    split_b = (2 * len(final_json)) // 3
+    ndjson_body = (
+        "\n".join(
+            [
+                json.dumps(
+                    {"message": {"thinking": "analyzing score...", "content": ""}, "done": False}
+                ),
+                json.dumps({"message": {"content": final_json[:split_a]}, "done": False}),
+                json.dumps({"message": {"content": final_json[split_a:split_b]}, "done": False}),
+                json.dumps({"message": {"content": final_json[split_b:]}, "done": False}),
+                json.dumps({"message": {"content": ""}, "done": True}),
+            ]
+        )
+        + "\n"
+    ).encode("utf-8")
+    captured_bodies: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/x-ndjson"},
+            content=ndjson_body,
+        )
+
+    client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(
+                enabled=True,
+                provider="ollama",
+                endpoint_url="http://127.0.0.1:11434",
+                model="qwen3:32b",
+            )
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    res = client.suggest_refinements(score, user_prompt="Suggest a tempo heading")
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["stream"] is True
+    assert captured_bodies[0]["think"] is False
+    assert res.rejected_reasons == []
+    assert len(res.suggestions) == 1
+    assert res.suggestions[0].commands[0].payload["tempoText"] == "Andante cantabile"
+
+
+def test_copilot_http_400_retry_without_thinking_keys_and_read_timeout_message() -> None:
+    score = _sample_score()
+    reply_json = json.dumps(
+        {
+            "suggestions": [
+                {
+                    "scope": "expression",
+                    "title": "Bar 2 piano",
+                    "rationale": "Soft echo",
+                    "startMeasure": 2,
+                    "endMeasure": 2,
+                    "commands": [
+                        {
+                            "commandType": "apply_copilot_patch",
+                            "description": "Add p at Bar 2",
+                            "payload": {"op": "add_dynamic", "measure": 2, "marking": "p"},
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+    # 1. Ollama HTTP 400 with "think" -> retries cleanly without "think"
+    ollama_bodies: list[dict] = []
+
+    def ollama_400_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        ollama_bodies.append(body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": "unknown field: think"})
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/x-ndjson"},
+            content=(json.dumps({"message": {"content": reply_json}, "done": True}) + "\n").encode(
+                "utf-8"
+            ),
+        )
+
+    ol_client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(enabled=True, provider="ollama", model="qwen2.5:14b")
+        ),
+        transport=httpx.MockTransport(ollama_400_handler),
+    )
+    ol_res = ol_client.suggest_refinements(score)
+    assert len(ollama_bodies) == 2
+    assert "think" in ollama_bodies[0]
+    assert "think" not in ollama_bodies[1]
+    assert len(ol_res.suggestions) == 1
+
+    # 2. OpenAI-compatible HTTP 400 with "chat_template_kwargs" -> retries cleanly without it
+    oai_bodies: list[dict] = []
+
+    def oai_400_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        oai_bodies.append(body)
+        if "chat_template_kwargs" in body:
+            return httpx.Response(400, json={"error": "unsupported chat_template_kwargs"})
+        delta_chunk = json.dumps({"choices": [{"delta": {"content": reply_json}}]})
+        sse = f"data: {delta_chunk}\ndata: [DONE]\n"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse.encode("utf-8"),
+        )
+
+    oai_client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(
+                enabled=True,
+                provider="openai_compatible",
+                endpoint_url="http://127.0.0.1:1234/v1",
+                model="local-model",
+            )
+        ),
+        transport=httpx.MockTransport(oai_400_handler),
+    )
+    oai_res = oai_client.suggest_refinements(score)
+    assert len(oai_bodies) == 2
+    assert "chat_template_kwargs" in oai_bodies[0]
+    assert "chat_template_kwargs" not in oai_bodies[1]
+    assert len(oai_res.suggestions) == 1
+
+    # 3. httpx.ReadTimeout surfaces a clear actionable message mentioning read_timeout seconds
+    def timeout_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("The read operation timed out", request=req)
+
+    timeout_client = MusicalityCopilotClient(
+        state=CopilotRuntimeState(
+            settings=CopilotSettings(
+                enabled=True,
+                provider="openai_compatible",
+                endpoint_url="http://127.0.0.1:1234/v1",
+                timeout_seconds=45.0,
+            )
+        ),
+        transport=httpx.MockTransport(timeout_handler),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        timeout_client.suggest_refinements(score)
+    msg = str(exc_info.value)
+    assert "No token arrived" in msg
+    assert "45s" in msg
+    assert "Target Bars" in msg
+
+
+def test_copilot_compact_context_shrinks_120_bar_score_prompt() -> None:
+    score_120 = _long_score(120)
+    ctx = build_symbolic_score_context(score_120)
+    assert ctx["totalMeasures"] == 120
+    assert ctx["contextMeasureRange"] == [1, 120]
+    assert len(ctx["measures"]) <= 80
+    assert ctx["noteFormat"] == "noteId:pitch/dur"
+    for entry in ctx["measures"]:
+        assert len(entry["rh"]) <= 4
+        assert len(entry["lh"]) <= 4
+        for note_str in entry["rh"] + entry["lh"]:
+            assert "@" not in note_str
+            assert "/v" not in note_str
+
+    serialized = json.dumps(ctx, separators=(",", ":"))
+    # 80 sampled bars * <=8 compact notes/bar stays well under 18 KB (~4.5K tokens)
+    assert len(serialized) < 18_000

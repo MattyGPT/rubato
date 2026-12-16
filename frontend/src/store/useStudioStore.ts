@@ -1529,7 +1529,7 @@ export const useStudioStore = create<StudioState>()(
       }
       const controller = new AbortController();
       activeCopilotAbortController = controller;
-      const timeoutMs = Math.max(95_000, ((state.copilotSettings.timeoutSeconds || 120) + 15) * 1000);
+      const timeoutMs = Math.max(360_000, (state.copilotSettings.timeoutSeconds || 120) * 3000);
       const totalMeasures = Math.max(1, state.activeProject.score.measures.length);
       let reqStart =
         state.copilotTargetStartMeasure !== null
@@ -1678,7 +1678,7 @@ export const useStudioStore = create<StudioState>()(
       }
       const controller = new AbortController();
       activeCopilotAbortController = controller;
-      const timeoutMs = Math.max(95_000, ((state.copilotSettings.timeoutSeconds || 120) + 15) * 1000);
+      const timeoutMs = Math.max(360_000, (state.copilotSettings.timeoutSeconds || 120) * 3000);
       const totalMeasures = Math.max(1, state.activeProject.score.measures.length);
       let reqStart =
         state.copilotTargetStartMeasure !== null

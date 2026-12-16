@@ -920,7 +920,7 @@ export interface CopilotRequestOptions {
   endMeasure?: number | null;
 }
 
-const DEFAULT_COPILOT_TIMEOUT_MS = 125_000;
+const DEFAULT_COPILOT_TIMEOUT_MS = 360_000;
 
 async function copilotJsonWithTimeout<T>(
   path: string,
