@@ -87,11 +87,48 @@ ALLOWED_PATCH_OPS: frozenset[str] = frozenset(
         "add_articulation",
         "add_slur",
         "add_pedal",
+        "remove_pedal",
+        "clear_pedal",
         "set_pedal_style",
         "set_character_direction",
     }
 )
 ALLOWED_PEDAL_STYLES: frozenset[str] = frozenset({"pedstar", "line", "altpedstar"})
+PEDAL_REMOVE_SYNONYMS: frozenset[str] = frozenset(
+    {
+        "none",
+        "off",
+        "clear",
+        "remove",
+        "dry",
+        "senza",
+        "senza_ped",
+        "senza ped",
+        "no_pedal",
+        "no pedal",
+        "senza_pedale",
+        "senza pedale",
+    }
+)
+PEDAL_STYLE_ALIASES: dict[str, str] = {
+    "": "pedstar",
+    "pedstar": "pedstar",
+    "ped": "pedstar",
+    "star": "pedstar",
+    "ped_star": "pedstar",
+    "ped*": "pedstar",
+    "ped.*": "pedstar",
+    "default": "pedstar",
+    "line": "line",
+    "bracket": "line",
+    "pedal_line": "line",
+    "ped_line": "line",
+    "hook": "line",
+    "altpedstar": "altpedstar",
+    "alt": "altpedstar",
+    "alt_ped_star": "altpedstar",
+    "ped_bracket": "altpedstar",
+}
 ALLOWED_PITCH_STEPS: frozenset[str] = frozenset({"A", "B", "C", "D", "E", "F", "G"})
 
 _ALTER_STRING_MAP: dict[str, int] = {
@@ -332,6 +369,29 @@ def normalize_scope(raw_scope: Any) -> str | None:
     return SCOPE_ALIASES.get(cleaned, cleaned)
 
 
+def _normalize_pedal_style(raw_style: Any) -> tuple[str | None, bool]:
+    """Normalize LLM pedalStyle aliases.
+
+    Returns ``(canonical_style, is_remove)``:
+      - ``(None, True)`` when ``raw_style`` means remove/clear pedal (e.g. ``"none"``, ``"dry"``).
+      - ``("pedstar" | "line" | "altpedstar", False)`` for valid styles & aliases.
+      - ``(None, False)`` for unrecognized/invalid styles.
+    """
+    if raw_style is None:
+        return "pedstar", False
+    if not isinstance(raw_style, str):
+        return None, False
+    cleaned = " ".join(raw_style.strip().lower().split())
+    underscored = cleaned.replace("-", "_").replace(" ", "_")
+    if cleaned in PEDAL_REMOVE_SYNONYMS or underscored in PEDAL_REMOVE_SYNONYMS:
+        return None, True
+    if cleaned in PEDAL_STYLE_ALIASES:
+        return PEDAL_STYLE_ALIASES[cleaned], False
+    if underscored in PEDAL_STYLE_ALIASES:
+        return PEDAL_STYLE_ALIASES[underscored], False
+    return None, False
+
+
 def _validate_command(
     raw_cmd: Any,
     *,
@@ -565,17 +625,59 @@ def _validate_command(
                 return None, f"add_slur invalid start note {sn!r}"
             if en is not None and en not in valid_note_ids:
                 return None, f"add_slur invalid end note {en!r}"
+        if op in ("remove_pedal", "clear_pedal"):
+            apply_all = payload.get("applyToAll", payload.get("apply_to_all", False))
+            if not isinstance(apply_all, bool):
+                return None, f"{op} applyToAll must be boolean, got {apply_all!r}"
+            sm = payload.get(
+                "startMeasure",
+                payload.get("start_measure", payload.get("measure", payload.get("measureNumber"))),
+            )
+            em = payload.get("endMeasure", payload.get("end_measure", sm))
+            if not apply_all and sm is None:
+                return None, f"{op} requires startMeasure or applyToAll=True"
+            if sm is not None and (not _is_strict_int(sm) or sm < 1 or sm > max_measure):
+                return (
+                    None,
+                    f"{op} startMeasure {sm!r} out of score bounds 1..{max_measure}",
+                )
+            if em is not None and (
+                not _is_strict_int(em)
+                or em < (sm if _is_strict_int(sm) else 1)
+                or em > max_measure
+            ):
+                return (
+                    None,
+                    f"{op} endMeasure {em!r} out of score bounds 1..{max_measure}",
+                )
+            if not apply_all and sm is not None and not _in_target_range(sm, em):
+                assert target_measure_range is not None
+                return (
+                    None,
+                    f"{op} measure range [{sm}, {em}] outside requested range "
+                    f"{target_measure_range[0]}..{target_measure_range[1]}",
+                )
+            normalized_rm: dict[str, Any] = {
+                "op": "remove_pedal",
+                "applyToAll": apply_all,
+            }
+            if sm is not None:
+                normalized_rm["startMeasure"] = sm
+            if em is not None:
+                normalized_rm["endMeasure"] = em
+            payload = normalized_rm
         if op == "add_pedal":
             sm = payload.get(
                 "startMeasure",
                 payload.get("start_measure", payload.get("measure", payload.get("measureNumber"))),
             )
             em = payload.get("endMeasure", payload.get("end_measure", sm))
-            pstyle = payload.get("pedalStyle", payload.get("pedal_style", "pedstar"))
-            if pstyle not in ALLOWED_PEDAL_STYLES:
+            raw_pstyle = payload.get("pedalStyle", payload.get("pedal_style", "pedstar"))
+            pstyle, is_remove = _normalize_pedal_style(raw_pstyle)
+            if not is_remove and pstyle is None:
                 return (
                     None,
-                    f"add_pedal invalid pedalStyle {pstyle!r} "
+                    f"add_pedal invalid pedalStyle {raw_pstyle!r} "
                     f"(must be one of pedstar, line, altpedstar)",
                 )
             if (
@@ -596,18 +698,27 @@ def _validate_command(
                     f"add_pedal measure range [{sm}, {em}] outside requested range "
                     f"{target_measure_range[0]}..{target_measure_range[1]}",
                 )
-            payload = {
-                **payload,
-                "startMeasure": sm,
-                "endMeasure": em,
-                "pedalStyle": pstyle,
-            }
+            if is_remove:
+                payload = {
+                    "op": "remove_pedal",
+                    "startMeasure": sm,
+                    "endMeasure": em,
+                    "applyToAll": False,
+                }
+            else:
+                payload = {
+                    **payload,
+                    "startMeasure": sm,
+                    "endMeasure": em,
+                    "pedalStyle": pstyle,
+                }
         if op == "set_pedal_style":
-            pstyle = payload.get("pedalStyle", payload.get("pedal_style"))
-            if pstyle not in ALLOWED_PEDAL_STYLES:
+            raw_pstyle = payload.get("pedalStyle", payload.get("pedal_style"))
+            pstyle, is_remove = _normalize_pedal_style(raw_pstyle)
+            if not is_remove and pstyle is None:
                 return (
                     None,
-                    f"set_pedal_style invalid pedalStyle {pstyle!r} "
+                    f"set_pedal_style invalid pedalStyle {raw_pstyle!r} "
                     f"(must be one of pedstar, line, altpedstar)",
                 )
             apply_all = payload.get("applyToAll", payload.get("apply_to_all", False))
@@ -639,16 +750,32 @@ def _validate_command(
                     f"set_pedal_style measure range [{sm}, {em}] outside requested range "
                     f"{target_measure_range[0]}..{target_measure_range[1]}",
                 )
-            normalized_ps: dict[str, Any] = {
-                **payload,
-                "pedalStyle": pstyle,
-                "applyToAll": apply_all,
-            }
-            if sm is not None:
-                normalized_ps["startMeasure"] = sm
-            if em is not None:
-                normalized_ps["endMeasure"] = em
-            payload = normalized_ps
+            if is_remove:
+                if not apply_all and sm is None:
+                    return (
+                        None,
+                        "set_pedal_style clear/none requires startMeasure or applyToAll=True",
+                    )
+                normalized_rm_ps: dict[str, Any] = {
+                    "op": "remove_pedal",
+                    "applyToAll": apply_all,
+                }
+                if sm is not None:
+                    normalized_rm_ps["startMeasure"] = sm
+                if em is not None:
+                    normalized_rm_ps["endMeasure"] = em
+                payload = normalized_rm_ps
+            else:
+                normalized_ps: dict[str, Any] = {
+                    **payload,
+                    "pedalStyle": pstyle,
+                    "applyToAll": apply_all,
+                }
+                if sm is not None:
+                    normalized_ps["startMeasure"] = sm
+                if em is not None:
+                    normalized_ps["endMeasure"] = em
+                payload = normalized_ps
 
     description = str(raw_cmd.get("description") or f"Copilot {cmd_type}").strip()[:200]
     cmd_id = str(

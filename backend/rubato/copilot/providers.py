@@ -83,9 +83,11 @@ Rules:
     {"measureNumber":int,"timeSignature":{"numerator":1..32,"denominator":1|2|4|8|16|32}}
   - update_metadata: {"tempoText":"Andante espressivo"}
   - apply_copilot_patch (payload.op in set_tempo_text, set_chord_symbol, refine_chord_symbol,
-    add_dynamic, add_articulation, add_slur, add_pedal, set_pedal_style, set_character_direction):
+    add_dynamic, add_articulation, add_slur, add_pedal, remove_pedal, set_pedal_style,
+    set_character_direction):
     - add_dynamic: {"op":"add_dynamic","measure":int,"marking":"p"|"mp"|"mf"|"f"|...}
     - add_pedal: {"op":"add_pedal","startMeasure":int,"endMeasure":int,"pedalStyle":"pedstar"}
+    - remove_pedal: {"op":"remove_pedal","startMeasure":int,"endMeasure":int,"applyToAll":bool}
     - set_pedal_style: {"op":"set_pedal_style","pedalStyle":"pedstar"|"line","applyToAll":bool}
     - set_chord_symbol: {"op":"set_chord_symbol","measure":int,"beat":1.0,"symbol":"Cm9"}
 - Unless the user requests a specific number of changes, return 3 to 6 high-impact suggestions.

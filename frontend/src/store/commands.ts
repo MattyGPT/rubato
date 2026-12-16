@@ -2178,16 +2178,21 @@ export function applyCopilotCommandsToBundle(
 
       if (op === 'remove_pedal' || op === 'clear_pedal') {
         const applyToAll = Boolean(payload.applyToAll ?? payload.apply_to_all ?? false);
-        const targetBar = readNumber(
-          payload.measureNumber ?? payload.measure ?? payload.startMeasure ?? payload.start_measure,
+        const startRaw = readNumber(
+          payload.startMeasure ?? payload.start_measure ?? payload.measureNumber ?? payload.measure,
         );
+        const endRaw = readNumber(payload.endMeasure ?? payload.end_measure);
         const beforeLen = bundle.score.spanners.length;
         if (applyToAll) {
           bundle.score.spanners = bundle.score.spanners.filter((sp) => sp.kind !== 'pedal');
-        } else if (targetBar !== null) {
-          const b = Math.round(targetBar);
+        } else if (startRaw !== null) {
+          let startBar = Math.round(startRaw);
+          let endBar = endRaw !== null ? Math.round(endRaw) : startBar;
+          if (startBar > endBar) {
+            [startBar, endBar] = [endBar, startBar];
+          }
           bundle.score.spanners = bundle.score.spanners.filter(
-            (sp) => !(sp.kind === 'pedal' && sp.startMeasure === b),
+            (sp) => !(sp.kind === 'pedal' && sp.startMeasure <= endBar && sp.endMeasure >= startBar),
           );
         }
         if (bundle.score.spanners.length !== beforeLen) {

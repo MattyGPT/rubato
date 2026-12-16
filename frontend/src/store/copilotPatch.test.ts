@@ -653,4 +653,94 @@ describe('Wave 5 Copilot Patch Application, MEI Compilation & Lossless Undo', ()
     expect(useStudioStore.getState().copilotSuggestions).toHaveLength(0);
     expect(useStudioStore.getState().copilotRejectedReasons).toHaveLength(0);
   });
+
+  it('removes overlapping sustain pedals across a range via remove_pedal(startMeasure: 2, endMeasure: 4) and reverts cleanly on undo()', () => {
+    const bundle = getBundledNocturneBundle();
+    bundle.score.spanners = [
+      {
+        spannerId: 'ped_bar1',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 1,
+        startTick: 0,
+        endMeasure: 1,
+        endTick: 3600,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'pedstar',
+      },
+      {
+        spannerId: 'ped_bar2_3',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 2,
+        startTick: 0,
+        endMeasure: 3,
+        endTick: 3600,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'pedstar',
+      },
+      {
+        spannerId: 'ped_bar4_5',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 4,
+        startTick: 0,
+        endMeasure: 5,
+        endTick: 3600,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'line',
+      },
+      {
+        spannerId: 'ped_bar6',
+        kind: 'pedal',
+        staff: 2,
+        voice: null,
+        startMeasure: 6,
+        startTick: 0,
+        endMeasure: 6,
+        endTick: 3600,
+        startNoteId: null,
+        endNoteId: null,
+        pedalStyle: 'pedstar',
+      },
+    ];
+    useStudioStore.getState().replaceActiveProject(bundle);
+    const beforeScoreJson = JSON.stringify(useStudioStore.getState().activeProject.score);
+
+    const removeSug: CopilotSuggestion = {
+      suggestionId: 'sug_remove_ped_2_4',
+      scope: 'expression',
+      title: 'Play dry in Bars 2–4',
+      rationale: 'Clear sustain pedal across Bars 2–4.',
+      startMeasure: 2,
+      endMeasure: 4,
+      status: 'pending',
+      commands: [
+        makeCommand('apply_copilot_patch', {
+          op: 'remove_pedal',
+          startMeasure: 2,
+          endMeasure: 4,
+        }),
+      ],
+    };
+
+    useStudioStore.setState({ copilotSuggestions: [removeSug] });
+    useStudioStore.getState().acceptCopilotSuggestion('sug_remove_ped_2_4');
+
+    const remainingIds = useStudioStore
+      .getState()
+      .activeProject.score.spanners.filter((s) => s.kind === 'pedal')
+      .map((s) => s.spannerId);
+    // Removes ped_bar2_3 and ped_bar4_5 (both overlap [2, 4]), keeps ped_bar1 and ped_bar6 untouched
+    expect(remainingIds).toEqual(['ped_bar1', 'ped_bar6']);
+
+    useStudioStore.getState().undo();
+    expect(JSON.stringify(useStudioStore.getState().activeProject.score)).toBe(beforeScoreJson);
+  });
 });

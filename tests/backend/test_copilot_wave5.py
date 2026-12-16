@@ -1517,3 +1517,182 @@ def test_copilot_compact_context_shrinks_120_bar_score_prompt() -> None:
     serialized = json.dumps(ctx, separators=(",", ":"))
     # 80 sampled bars * <=8 compact notes/bar stays well under 18 KB (~4.5K tokens)
     assert len(serialized) < 18_000
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 13: Flexible Pedal Style Aliases & remove_pedal / clear_pedal
+# ---------------------------------------------------------------------------
+
+
+def test_copilot_pedal_style_normalization_and_remove_pedal() -> None:
+    score = _sample_score()
+    payload = {
+        "suggestions": [
+            {
+                "scope": "expression",
+                "title": "Flexible pedal styles and dry/remove conversions",
+                "rationale": "Test pedalStyle normalization and remove_pedal/clear_pedal.",
+                "startMeasure": 1,
+                "endMeasure": 4,
+                "commands": [
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "add_pedal none -> remove_pedal",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 2,
+                            "endMeasure": 3,
+                            "pedalStyle": "none",
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "add_pedal dry -> remove_pedal",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 3,
+                            "endMeasure": 4,
+                            "pedalStyle": "DRY",
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "add_pedal bracket -> line",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 1,
+                            "endMeasure": 2,
+                            "pedalStyle": "bracket",
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "add_pedal ped* -> pedstar",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 1,
+                            "endMeasure": 2,
+                            "pedalStyle": "ped*",
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "set_pedal_style none applyToAll -> remove_pedal",
+                        "payload": {
+                            "op": "set_pedal_style",
+                            "pedalStyle": "none",
+                            "applyToAll": True,
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "set_pedal_style bracket -> line",
+                        "payload": {
+                            "op": "set_pedal_style",
+                            "pedalStyle": "bracket",
+                            "applyToAll": False,
+                            "startMeasure": 2,
+                            "endMeasure": 4,
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Explicit remove_pedal range",
+                        "payload": {
+                            "op": "remove_pedal",
+                            "startMeasure": 2,
+                            "endMeasure": 4,
+                            "applyToAll": False,
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "clear_pedal normalizes to remove_pedal",
+                        "payload": {
+                            "op": "clear_pedal",
+                            "startMeasure": 1,
+                            "endMeasure": 3,
+                        },
+                    },
+                    {
+                        "commandType": "apply_copilot_patch",
+                        "description": "Genuinely invalid pedalStyle 'banana' must reject",
+                        "payload": {
+                            "op": "add_pedal",
+                            "startMeasure": 1,
+                            "endMeasure": 2,
+                            "pedalStyle": "banana",
+                        },
+                    },
+                ],
+            }
+        ]
+    }
+
+    res = validate_copilot_response(payload, score)
+    assert len(res.suggestions) == 1
+    cmds = res.suggestions[0].commands
+    assert len(cmds) == 8
+    assert cmds[0].payload == {
+        "op": "remove_pedal",
+        "startMeasure": 2,
+        "endMeasure": 3,
+        "applyToAll": False,
+    }
+    assert cmds[1].payload == {
+        "op": "remove_pedal",
+        "startMeasure": 3,
+        "endMeasure": 4,
+        "applyToAll": False,
+    }
+    assert cmds[2].payload["op"] == "add_pedal"
+    assert cmds[2].payload["pedalStyle"] == "line"
+    assert cmds[3].payload["op"] == "add_pedal"
+    assert cmds[3].payload["pedalStyle"] == "pedstar"
+    assert cmds[4].payload == {"op": "remove_pedal", "applyToAll": True}
+    assert cmds[5].payload["op"] == "set_pedal_style"
+    assert cmds[5].payload["pedalStyle"] == "line"
+    assert cmds[6].payload == {
+        "op": "remove_pedal",
+        "startMeasure": 2,
+        "endMeasure": 4,
+        "applyToAll": False,
+    }
+    assert cmds[7].payload == {
+        "op": "remove_pedal",
+        "startMeasure": 1,
+        "endMeasure": 3,
+        "applyToAll": False,
+    }
+    assert len(res.rejected_reasons) == 1
+    assert "banana" in res.rejected_reasons[0]
+
+    # Verify target_measure_range enforcement on remove_pedal
+    off_range = validate_copilot_response(
+        {
+            "suggestions": [
+                {
+                    "scope": "expression",
+                    "title": "Out of target range remove_pedal",
+                    "rationale": "Should be rejected when target_measure_range=(3, 4).",
+                    "startMeasure": 3,
+                    "endMeasure": 4,
+                    "commands": [
+                        {
+                            "commandType": "apply_copilot_patch",
+                            "description": "Remove pedal in Bar 1",
+                            "payload": {
+                                "op": "remove_pedal",
+                                "startMeasure": 1,
+                                "endMeasure": 2,
+                            },
+                        }
+                    ],
+                }
+            ]
+        },
+        score,
+        target_measure_range=(3, 4),
+    )
+    assert off_range.suggestions == []
+    assert any("outside requested range 3..4" in r for r in off_range.rejected_reasons)
