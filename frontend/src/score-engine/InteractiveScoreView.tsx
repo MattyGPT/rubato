@@ -7,6 +7,7 @@ import {
   buildMeasurePlayheadAnchors,
   buildMeasureTimeSpans,
   findActiveMeasureForTimeMs,
+  findMeasureBoxAtPoint,
   interpolateMeasurePlayheadX,
   resolveNoteOnsetMs,
   type MeasurePlayheadAnchor,
@@ -80,6 +81,7 @@ export interface InteractiveScoreViewProps {
   timeMap?: TimeMap;
   isPlaying?: boolean;
   followPlayhead?: boolean;
+  scrollToMeasureRequest?: { measureNumber: number; seq: number } | null;
   noteLookup: Map<string, ScoreNote>;
   perfNoteLookup: Map<string, PerformanceNote>;
   linkedPartnerNoteIds: Set<string>;
@@ -174,13 +176,13 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
   }) => {
     const svgHostRef = useRef<HTMLDivElement | null>(null);
     const pageBoxRef = useRef<HTMLDivElement | null>(null);
-    const playheadGroupRef = useRef<SVGGElement | null>(null);
-    const playheadLineRef = useRef<SVGLineElement | null>(null);
-    const playheadCapRef = useRef<SVGPolygonElement | null>(null);
+    const playheadDivRef = useRef<HTMLDivElement | null>(null);
+    const pageCssSizeRef = useRef<{ width: number; height: number }>({ width: 760, height: 983 });
     const activeGlowRectRefs = useRef<Array<SVGRectElement | null>>([]);
     const [overlayHeight, setOverlayHeight] = useState<number>(1294);
     const [hitBoxes, setHitBoxes] = useState<NoteHitBox[]>([]);
     const [measureBoxes, setMeasureBoxes] = useState<MeasureBox[]>([]);
+    const [hoveredMeasureId, setHoveredMeasureId] = useState<string | null>(null);
     const [dragState, setDragState] = useState<DragPitchState | null>(null);
     const [editingField, setEditingField] = useState<'title' | 'subtitle' | 'composer' | null>(
       null,
@@ -207,6 +209,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         if (svgRect.width <= 0 || svgRect.height <= 0) return;
 
         const aspectHeight = (svgRect.height / svgRect.width) * OVERLAY_WIDTH;
+        pageCssSizeRef.current = { width: svgRect.width, height: svgRect.height };
         setOverlayHeight(aspectHeight);
 
         const scaleX = OVERLAY_WIDTH / svgRect.width;
@@ -343,6 +346,33 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       [hitBoxMap, onSelectNote, onAuditionPitch],
     );
 
+    const resolveMeasureAtClientPoint = useCallback(
+      (clientX: number, clientY: number): MeasureBox | null => {
+        if (measureBoxes.length === 0) return null;
+        const outerSvg = svgHostRef.current?.querySelector('svg');
+        const svgRect = outerSvg?.getBoundingClientRect();
+        if (!svgRect || svgRect.width <= 0 || svgRect.height <= 0) return null;
+        const overlayX = ((clientX - svgRect.left) / svgRect.width) * OVERLAY_WIDTH;
+        const overlayY = ((clientY - svgRect.top) / svgRect.height) * overlayHeight;
+        return findMeasureBoxAtPoint(overlayX, overlayY, measureBoxes);
+      },
+      [measureBoxes, overlayHeight],
+    );
+
+    const resolveMeasureStartMs = useCallback(
+      (measureNumber: number): number | null => {
+        const span = measureTimeSpans?.get(measureNumber);
+        if (span && Number.isFinite(span.startMs)) {
+          return span.startMs;
+        }
+        if (timeMap) {
+          return timeMap.measureBeatToAudioMs(measureNumber, 1);
+        }
+        return null;
+      },
+      [measureTimeSpans, timeMap],
+    );
+
     const handlePointerMove = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
         if (dragState) {
@@ -377,8 +407,26 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         if (id !== hoveredNoteId) {
           onHoverNote(id);
         }
+
+        if (id || (e.target instanceof Element && e.target.closest('[data-inline-meta]'))) {
+          if (hoveredMeasureId !== null) setHoveredMeasureId(null);
+        } else {
+          const mBox = resolveMeasureAtClientPoint(e.clientX, e.clientY);
+          const nextMeasId = mBox?.measureId ?? null;
+          if (nextMeasId !== hoveredMeasureId) {
+            setHoveredMeasureId(nextMeasId);
+          }
+        }
       },
-      [dragState, hoveredNoteId, onHoverNote, onAuditionPitch, overlayHeight],
+      [
+        dragState,
+        hoveredNoteId,
+        hoveredMeasureId,
+        onHoverNote,
+        onAuditionPitch,
+        overlayHeight,
+        resolveMeasureAtClientPoint,
+      ],
     );
 
     const handlePointerUp = useCallback(() => {
@@ -391,6 +439,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
 
     const handlePointerLeave = useCallback(() => {
       onHoverNote(null);
+      setHoveredMeasureId(null);
       if (dragState) {
         if (dragState.hasMoved && dragState.currentMidi !== dragState.baseMidi) {
           onCommitNotePitch?.(dragState.noteId, dragState.currentMidi);
@@ -402,6 +451,8 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     const handleClick = useCallback(
       (e: React.MouseEvent<HTMLDivElement>) => {
         if (dragState?.hasMoved) return;
+        if (e.target instanceof Element && e.target.closest('[data-inline-meta]')) return;
+
         const id = resolveNoteIdFromTarget(e.target);
         if (id) {
           onSelectNote(id);
@@ -423,8 +474,23 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
               }
             }
           }
-        } else if (!(e.target instanceof Element && e.target.closest('[data-inline-meta]'))) {
-          onSelectNote(null);
+          return;
+        }
+
+        // Clicking anywhere inside a measure box seeks playback cleanly to Bar N, Beat 1
+        onSelectNote(null);
+        if (onSeekMs || onPlayFromMs) {
+          const mBox = resolveMeasureAtClientPoint(e.clientX, e.clientY);
+          if (mBox) {
+            const startMs = resolveMeasureStartMs(mBox.measureNumber);
+            if (startMs !== null) {
+              if (e.altKey && onPlayFromMs) {
+                onPlayFromMs(startMs);
+              } else {
+                onSeekMs?.(startMs);
+              }
+            }
+          }
         }
       },
       [
@@ -437,6 +503,50 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         noteLookup,
         hitBoxMap,
         perfNoteLookup,
+        resolveMeasureAtClientPoint,
+        resolveMeasureStartMs,
+      ],
+    );
+
+    const handleDoubleClick = useCallback(
+      (e: React.MouseEvent<HTMLDivElement>) => {
+        if (!onPlayFromMs) return;
+        if (e.target instanceof Element && e.target.closest('[data-inline-meta]')) return;
+
+        const id = resolveNoteIdFromTarget(e.target);
+        if (id && timeMap) {
+          const note = noteLookup.get(id);
+          const hb = hitBoxMap.get(id);
+          if (note && hb) {
+            const span = measureTimeSpans?.get(hb.measureNumber);
+            const onsetMs = resolveNoteOnsetMs(
+              note,
+              span?.startTick ?? 0,
+              perfNoteLookup,
+              timeMap,
+            );
+            onPlayFromMs(onsetMs);
+            return;
+          }
+        }
+
+        const mBox = resolveMeasureAtClientPoint(e.clientX, e.clientY);
+        if (mBox) {
+          const startMs = resolveMeasureStartMs(mBox.measureNumber);
+          if (startMs !== null) {
+            onPlayFromMs(startMs);
+          }
+        }
+      },
+      [
+        onPlayFromMs,
+        timeMap,
+        noteLookup,
+        hitBoxMap,
+        measureTimeSpans,
+        perfNoteLookup,
+        resolveMeasureAtClientPoint,
+        resolveMeasureStartMs,
       ],
     );
 
@@ -556,6 +666,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       showPlayhead,
       followPlayhead,
       pageNumber,
+      overlayHeight,
       measureBoxes,
       measureTimeSpans,
       anchorsByMeasure,
@@ -566,6 +677,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       showPlayhead,
       followPlayhead,
       pageNumber,
+      overlayHeight,
       measureBoxes,
       measureTimeSpans,
       anchorsByMeasure,
@@ -578,7 +690,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     const lastScrolledKeyRef = useRef('');
     const lastScrollAtRef = useRef(0);
 
-    // Sync imperative SVG playhead & clear active glows whenever paused or seeking
+    // Sync GPU-composited HTML playhead & clear active glows whenever paused or seeking
     useEffect(() => {
       if (isPlaying) return;
       lastScrolledKeyRef.current = '';
@@ -589,37 +701,29 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
           if (rect) rect.setAttribute('visibility', 'hidden');
         }
       }
-      const grp = playheadGroupRef.current;
-      const line = playheadLineRef.current;
-      const cap = playheadCapRef.current;
-      if (staticPlayheadCoords && grp && line && cap) {
+      const el = playheadDivRef.current;
+      if (staticPlayheadCoords && el) {
         wasVisibleRef.current = true;
-        const xStr = staticPlayheadCoords.x.toFixed(2);
-        const y1Str = staticPlayheadCoords.y1.toFixed(2);
-        const y2Str = staticPlayheadCoords.y2.toFixed(2);
-        grp.setAttribute('opacity', '1');
-        line.setAttribute('x1', xStr);
-        line.setAttribute('x2', xStr);
-        line.setAttribute('y1', y1Str);
-        line.setAttribute('y2', y2Str);
-        line.setAttribute('stroke-width', '1.8');
-        line.setAttribute('opacity', '0.65');
-        cap.setAttribute(
-          'points',
-          `${(staticPlayheadCoords.x - 5).toFixed(2)},${(staticPlayheadCoords.y1 - 4).toFixed(2)} ${(staticPlayheadCoords.x + 5).toFixed(2)},${(staticPlayheadCoords.y1 - 4).toFixed(2)} ${xStr},${(staticPlayheadCoords.y1 + 4).toFixed(2)}`,
-        );
-      } else if (grp) {
+        const cssW = pageCssSizeRef.current.width || scaledWidthPx;
+        const cssH = pageCssSizeRef.current.height || (cssW * overlayHeight) / OVERLAY_WIDTH;
+        const xPx = (staticPlayheadCoords.x / OVERLAY_WIDTH) * cssW;
+        const y1Px = (staticPlayheadCoords.y1 / overlayHeight) * cssH;
+        const hPx = Math.max(8, ((staticPlayheadCoords.y2 - staticPlayheadCoords.y1) / overlayHeight) * cssH);
+        el.style.transform = `translate3d(${(xPx - 1.25).toFixed(1)}px, ${y1Px.toFixed(1)}px, 0)`;
+        el.style.height = `${hPx.toFixed(1)}px`;
+        el.style.opacity = '0.68';
+      } else if (el) {
         wasVisibleRef.current = false;
-        grp.setAttribute('opacity', '0');
+        el.style.opacity = '0';
       }
-    }, [isPlaying, staticPlayheadCoords]);
+    }, [isPlaying, staticPlayheadCoords, scaledWidthPx, overlayHeight]);
 
     // Register O(1) imperative 60fps updater with InteractiveScoreView's single shared rAF loop
     useEffect(() => {
       const updater: PagePlayheadUpdater = (tMs, activeIds, activeKey) => {
         const data = liveDataRef.current;
         const bounds = data.pageTimeBounds;
-        const grp = playheadGroupRef.current;
+        const el = playheadDivRef.current;
 
         // O(1) fast-path skip for off-screen pages
         if (
@@ -631,7 +735,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         ) {
           if (wasVisibleRef.current) {
             wasVisibleRef.current = false;
-            if (grp) grp.setAttribute('opacity', '0');
+            if (el) el.style.opacity = '0';
             if (lastGlowKeyRef.current !== '') {
               lastGlowKeyRef.current = '';
               for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
@@ -652,7 +756,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         if (!mBox) {
           if (wasVisibleRef.current) {
             wasVisibleRef.current = false;
-            if (grp) grp.setAttribute('opacity', '0');
+            if (el) el.style.opacity = '0';
             if (lastGlowKeyRef.current !== '') {
               lastGlowKeyRef.current = '';
               for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
@@ -670,23 +774,16 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         const y2 = mBox.y + mBox.h + 8;
 
         wasVisibleRef.current = true;
-        if (grp) grp.setAttribute('opacity', '1');
-        const line = playheadLineRef.current;
-        if (line) {
-          const xStr = x.toFixed(2);
-          line.setAttribute('x1', xStr);
-          line.setAttribute('x2', xStr);
-          line.setAttribute('y1', y1.toFixed(2));
-          line.setAttribute('y2', y2.toFixed(2));
-          line.setAttribute('stroke-width', '2.6');
-          line.setAttribute('opacity', '0.95');
-        }
-        const cap = playheadCapRef.current;
-        if (cap) {
-          cap.setAttribute(
-            'points',
-            `${(x - 5).toFixed(2)},${(y1 - 4).toFixed(2)} ${(x + 5).toFixed(2)},${(y1 - 4).toFixed(2)} ${x.toFixed(2)},${(y1 + 4).toFixed(2)}`,
-          );
+        if (el) {
+          const cssW = pageCssSizeRef.current.width || 760;
+          const cssH =
+            pageCssSizeRef.current.height || (cssW * data.overlayHeight) / OVERLAY_WIDTH;
+          const xPx = (x / OVERLAY_WIDTH) * cssW;
+          const y1Px = (y1 / data.overlayHeight) * cssH;
+          const hPx = Math.max(8, ((y2 - y1) / data.overlayHeight) * cssH);
+          el.style.transform = `translate3d(${(xPx - 1.25).toFixed(1)}px, ${y1Px.toFixed(1)}px, 0)`;
+          el.style.height = `${hPx.toFixed(1)}px`;
+          el.style.opacity = '0.96';
         }
 
         // Update pre-allocated pool of active-note glow rects ONLY when sounding notes change
@@ -759,6 +856,14 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         )
       : '';
 
+    const hoveredMeasureBox = useMemo(
+      () =>
+        hoveredMeasureId
+          ? measureBoxes.find((m) => m.measureId === hoveredMeasureId) ?? null
+          : null,
+      [hoveredMeasureId, measureBoxes],
+    );
+
     return (
       <div
         className="flex flex-col items-center shrink-0"
@@ -772,6 +877,8 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
             width: `${scaledWidthPx}px`,
             backgroundColor: surface.bg,
             border: `1px solid ${surface.border}`,
+            contain: 'layout style paint',
+            cursor: dragState ? 'ns-resize' : hoveredMeasureBox ? 'pointer' : undefined,
             boxShadow:
               paperSurface === 'midnight'
                 ? '0 22px 50px rgba(0,0,0,0.6), 0 4px 14px rgba(0,0,0,0.4)'
@@ -782,6 +889,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
           onPointerUp={handlePointerUp}
           onPointerLeave={handlePointerLeave}
           onClick={handleClick}
+          onDoubleClick={handleDoubleClick}
         >
           {/* Optional Inline Click-to-Edit Metadata Bar on Page 1 in Engrave & Print Mode */}
           {pageNumber === 1 && inlineMetadataEditing && onUpdateMetadata && (
@@ -838,16 +946,69 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
             </div>
           )}
 
-          {/* Layer A: Engraved Verovio 6.x Semantic SVG */}
-          <div ref={svgHostRef} dangerouslySetInnerHTML={memoizedSvgHtml} />
+          {/* Layer A: Engraved Verovio 6.x Semantic SVG (GPU-isolated static bitmap layer) */}
+          <div
+            ref={svgHostRef}
+            style={{ contain: 'layout style paint', transform: 'translateZ(0)' }}
+            dangerouslySetInnerHTML={memoizedSvgHtml}
+          />
 
-          {/* Layer B: 60fps Interactive Studio Overlay (<g class="studio-overlay">) */}
+          {/* Layer B1: Standalone GPU-Composited 60fps Playhead (zero SVG re-rasterization!) */}
+          <div
+            ref={playheadDivRef}
+            className="playback-playhead pointer-events-none absolute top-0 left-0 z-10"
+            data-testid="score-playhead"
+            style={{
+              width: '2.5px',
+              height: '0px',
+              backgroundColor: '#E5A93C',
+              willChange: 'transform',
+              transform: 'translate3d(-9999px, 0, 0)',
+              opacity: 0,
+            }}
+          >
+            <div
+              style={{
+                position: 'absolute',
+                top: '-5px',
+                left: '-3.75px',
+                width: 0,
+                height: 0,
+                borderLeft: '5px solid transparent',
+                borderRight: '5px solid transparent',
+                borderTop: '7px solid #E5A93C',
+              }}
+            />
+          </div>
+
+          {/* Layer B2: Interactive Studio Overlay (<g class="studio-overlay">) */}
           <svg
             className="pointer-events-none absolute inset-0 h-full w-full"
+            style={{ transform: 'translateZ(0)' }}
             viewBox={`0 0 ${OVERLAY_WIDTH} ${overlayHeight}`}
             preserveAspectRatio="none"
           >
             <g className="studio-overlay">
+              {/* Subtle Click-to-Seek Measure Hover Tint */}
+              {hoveredMeasureBox && !dragState && showPlayhead && (
+                <rect
+                  className="measure-hover-tint"
+                  data-hovered-measure={hoveredMeasureBox.measureNumber}
+                  x={hoveredMeasureBox.x}
+                  y={hoveredMeasureBox.y - 4}
+                  width={hoveredMeasureBox.w}
+                  height={hoveredMeasureBox.h + 8}
+                  rx={4}
+                  fill={
+                    paperSurface === 'midnight'
+                      ? 'rgba(229, 169, 60, 0.10)'
+                      : 'rgba(229, 169, 60, 0.08)'
+                  }
+                  stroke="rgba(229, 169, 60, 0.28)"
+                  strokeWidth={1}
+                />
+              )}
+
               {/* Pinned Measure Indicators (subtle top-left brass dot on locked bars) */}
               {measureBoxes
                 .filter((m) => m.userPinned || m.hasBreak)
@@ -875,34 +1036,6 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                     )}
                   </g>
                 ))}
-
-              {/* 60fps Audio-Synced Playback Playhead (updated imperatively via refs, zero React renders) */}
-              <g
-                ref={playheadGroupRef}
-                className="playback-playhead"
-                data-testid="score-playhead"
-                opacity={staticPlayheadCoords ? 1 : 0}
-              >
-                <line
-                  ref={playheadLineRef}
-                  x1={staticPlayheadCoords?.x ?? 0}
-                  y1={staticPlayheadCoords?.y1 ?? 0}
-                  x2={staticPlayheadCoords?.x ?? 0}
-                  y2={staticPlayheadCoords?.y2 ?? 0}
-                  stroke="#E5A93C"
-                  strokeWidth={isPlaying ? 2.6 : 1.8}
-                  opacity={isPlaying ? 0.95 : 0.65}
-                />
-                <polygon
-                  ref={playheadCapRef}
-                  points={
-                    staticPlayheadCoords
-                      ? `${staticPlayheadCoords.x - 5},${staticPlayheadCoords.y1 - 4} ${staticPlayheadCoords.x + 5},${staticPlayheadCoords.y1 - 4} ${staticPlayheadCoords.x},${staticPlayheadCoords.y1 + 4}`
-                      : '0,0 0,0 0,0'
-                  }
-                  fill="#E5A93C"
-                />
-              </g>
 
               {/* Pre-allocated Real-Time Sounding Note Glow Pool (zero DOM churn / zero React renders) */}
               <g className="active-playing-notes-pool">
@@ -1092,6 +1225,7 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = React.m
   timeMap,
   isPlaying = false,
   followPlayhead = true,
+  scrollToMeasureRequest = null,
   noteLookup,
   perfNoteLookup,
   linkedPartnerNoteIds,
@@ -1103,6 +1237,25 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = React.m
   onAuditionPitch,
   onUpdateMetadata,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Smoothly scroll requested measure into view (e.g. from Transport "Jump to Bar #" input)
+  useEffect(() => {
+    if (!scrollToMeasureRequest) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const targetMeasure = score.measures.find(
+      (m) => m.measureNumber === scrollToMeasureRequest.measureNumber,
+    );
+    if (!targetMeasure) return;
+    const measEl = container.querySelector<Element>(
+      `g.measure[id="${CSS.escape(targetMeasure.measureId)}"]`,
+    );
+    if (measEl && typeof measEl.scrollIntoView === 'function') {
+      measEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [scrollToMeasureRequest, score.measures]);
+
   // Compute measure time spans ONCE across the whole score instead of once per page
   const measureTimeSpans = useMemo(
     () => (timeMap ? buildMeasureTimeSpans(score, timeMap) : null),
@@ -1166,6 +1319,7 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = React.m
 
   return (
     <div
+      ref={containerRef}
       className="relative flex flex-col items-center gap-8 px-6 py-6"
       data-testid="interactive-score-canvas"
     >

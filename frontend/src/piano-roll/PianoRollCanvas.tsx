@@ -338,10 +338,23 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     );
   }, [notes, canvasHeight, laneHeight, rowHeight]);
 
+  // Precompute onset-sorted note index + prefix-max offsetMs for O(log N + K) 60fps active-key lookup
+  const noteSearchIndex = useMemo(() => {
+    const sorted = [...notes].sort((a, b) => a.onsetMs - b.onsetMs);
+    const prefixMaxOffset = new Float64Array(sorted.length);
+    let maxOff = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].offsetMs > maxOff) maxOff = sorted[i].offsetMs;
+      prefixMaxOffset[i] = maxOff;
+    }
+    return { sorted, prefixMaxOffset };
+  }, [notes]);
+
   // Keep latest render parameters in a ref for smooth 60fps rAF loop
   const renderParamsRef = useRef({
     viewport,
     notes,
+    noteSearchIndex,
     pedalEvents,
     timeMap,
     totalDurationMs,
@@ -364,6 +377,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
   renderParamsRef.current = {
     viewport,
     notes,
+    noteSearchIndex,
     pedalEvents,
     timeMap,
     totalDurationMs,
@@ -383,26 +397,31 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     isPlaying,
   };
 
-  const drawFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  // Offscreen static background canvas cache so 60fps playback only blits bgCanvas + active keys + playhead (~0.1 ms)
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgDirtyRef = useRef(true);
 
+  const rebuildStaticBackground = useCallback((dpr: number) => {
+    if (typeof document === 'undefined') return null;
     const p = renderParamsRef.current;
     const vp = p.viewport;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    let bg = bgCanvasRef.current;
+    if (!bg) {
+      bg = document.createElement('canvas');
+      bgCanvasRef.current = bg;
+    }
     const targetW = Math.floor(vp.width * dpr);
     const targetH = Math.floor(vp.height * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
+    if (bg.width !== targetW || bg.height !== targetH) {
+      bg.width = targetW;
+      bg.height = targetH;
     }
+    const ctx = bg.getContext('2d');
+    if (!ctx) return null;
 
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
     const gridTop = vp.rulerHeight;
     const gridBottom = vp.height - vp.laneHeight;
     const gridHeight = Math.max(0, gridBottom - gridTop);
@@ -483,21 +502,12 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       ctx.stroke();
     }
 
-    // 6. Active note detection for keyboard & glow
-    const activePitchHands = new Map<number, Hand>();
-
-    // 7. Render Note Bars
+    // 6. Render Note Bars (cached into static offscreen layer)
     for (const note of p.notes) {
       const displayMidi =
         p.dragPreview && p.dragPreview.noteId === note.id
           ? p.dragPreview.pitchMidi
           : note.pitchMidi;
-
-      const isActiveAtPlayhead =
-        playheadMs >= note.onsetMs && playheadMs <= note.offsetMs && (p.isPlaying || playheadMs > 0);
-      if (isActiveAtPlayhead) {
-        activePitchHands.set(displayMidi, note.hand);
-      }
 
       const rect = getNoteRect({ ...note, pitchMidi: displayMidi }, vp);
       if (rect.x + rect.width < gridLeft - 10 || rect.x > vp.width + 10) continue;
@@ -541,15 +551,11 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       let stroke: string;
       if (note.hand === 'RH') {
         const light = Math.round(42 + velNorm * 24);
-        fill = isActiveAtPlayhead
-          ? `hsl(41, 96%, ${Math.min(76, light + 14)}%)`
-          : `hsl(38, 82%, ${light}%)`;
+        fill = `hsl(38, 82%, ${light}%)`;
         stroke = 'rgba(255, 240, 198, 0.55)';
       } else {
         const light = Math.round(44 + velNorm * 22);
-        fill = isActiveAtPlayhead
-          ? `hsl(214, 92%, ${Math.min(76, light + 14)}%)`
-          : `hsl(218, 72%, ${light}%)`;
+        fill = `hsl(218, 72%, ${light}%)`;
         stroke = 'rgba(204, 224, 255, 0.52)';
       }
 
@@ -583,7 +589,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
 
     ctx.restore(); // End grid clip
 
-    // 8. Top Timeline Ruler (measures + timecode)
+    // 7. Top Timeline Ruler (measures + timecode)
     ctx.fillStyle = '#171A21';
     ctx.fillRect(0, 0, vp.width, gridTop);
     ctx.strokeStyle = '#2A2F3D';
@@ -629,7 +635,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     }
     ctx.restore();
 
-    // 9. Left 88-key Piano Keyboard Gutter
+    // 8. Static Left 88-key Piano Keyboard Gutter
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, gridTop, gridLeft, gridHeight);
@@ -638,38 +644,21 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     for (let midi = visibleBottomMidi; midi <= visibleTopMidi; midi++) {
       const y = midiToY(midi, vp);
       const black = isBlackKey(midi);
-      const activeHand = activePitchHands.get(midi);
       const isHoveredKey = p.hoveredKeyMidi === midi;
-
-      if (activeHand) {
-        ctx.fillStyle = activeHand === 'RH' ? '#E5A93C' : '#5B8DEF';
-      } else if (isHoveredKey) {
-        ctx.fillStyle = black ? '#3D4456' : '#DCE0E8';
-      } else {
-        ctx.fillStyle = black ? '#1E222D' : '#CFD4DF';
-      }
-
       const keyW = black ? gridLeft * 0.64 : gridLeft - 1;
       if (black) {
-        // Draw ivory backdrop behind black key slot
         ctx.fillStyle = '#C5CBD7';
         ctx.fillRect(0, y, gridLeft - 1, vp.rowHeight);
-        ctx.fillStyle = activeHand
-          ? activeHand === 'RH'
-            ? '#E5A93C'
-            : '#5B8DEF'
-          : isHoveredKey
-            ? '#434C61'
-            : '#1B1F29';
+        ctx.fillStyle = isHoveredKey ? '#434C61' : '#1B1F29';
         ctx.fillRect(0, y + 0.5, keyW, vp.rowHeight - 1);
       } else {
+        ctx.fillStyle = isHoveredKey ? '#DCE0E8' : '#CFD4DF';
         ctx.fillRect(0, y, keyW, vp.rowHeight - 0.5);
       }
 
-      // Label every C octave (C1..C8)
       const pc = ((midi % 12) + 12) % 12;
       if (pc === 0 && vp.rowHeight >= 7) {
-        ctx.fillStyle = activeHand ? '#101217' : '#3A4050';
+        ctx.fillStyle = '#3A4050';
         ctx.font = '600 8px "JetBrains Mono", monospace';
         ctx.fillText(midiToNoteName(midi), gridLeft - 18, y + vp.rowHeight - 1.5);
       }
@@ -683,7 +672,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     ctx.stroke();
     ctx.restore();
 
-    // 10. Bottom Velocity Stem + CC64 Sustain Pedal Lane
+    // 9. Bottom Velocity Stem + CC64 Sustain Pedal Lane
     if (p.showVelocityLane && vp.laneHeight > 0) {
       const laneTop = gridBottom;
       ctx.fillStyle = '#13161E';
@@ -779,7 +768,107 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
       ctx.restore();
     }
 
-    // 11. Playhead vertical cursor + top triangular handle
+    ctx.restore();
+    bgDirtyRef.current = false;
+    return bg;
+  }, []);
+
+  const drawFrame = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const p = renderParamsRef.current;
+    const vp = p.viewport;
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const targetW = Math.floor(vp.width * dpr);
+    const targetH = Math.floor(vp.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      bgDirtyRef.current = true;
+    }
+
+    let bg = bgCanvasRef.current;
+    if (bgDirtyRef.current || !bg || bg.width !== targetW || bg.height !== targetH) {
+      bg = rebuildStaticBackground(dpr);
+    }
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 1. O(1) GPU blit of cached static grid + spectrogram + notes + velocity lane (~0.1 ms)
+    if (bg) {
+      ctx.drawImage(bg, 0, 0, vp.width, vp.height);
+    } else {
+      ctx.fillStyle = '#101217';
+      ctx.fillRect(0, 0, vp.width, vp.height);
+    }
+
+    const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
+    const gridTop = vp.rulerHeight;
+    const gridBottom = vp.height - vp.laneHeight;
+    const gridHeight = Math.max(0, gridBottom - gridTop);
+    const gridLeft = vp.keyboardWidth;
+
+    // 2. Highlight ONLY actively sounding keys on the 44px piano gutter via O(log N + K) search
+    if (p.isPlaying || playheadMs > 0) {
+      const { sorted, prefixMaxOffset } = p.noteSearchIndex;
+      if (sorted.length > 0) {
+        let lo = 0;
+        let hi = sorted.length - 1;
+        let upperIdx = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sorted[mid].onsetMs <= playheadMs) {
+            upperIdx = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (upperIdx >= 0) {
+          const activePitchHands = new Map<number, Hand>();
+          for (let i = upperIdx; i >= 0; i--) {
+            if (prefixMaxOffset[i] < playheadMs) break;
+            const n = sorted[i];
+            if (n.offsetMs >= playheadMs) {
+              activePitchHands.set(n.pitchMidi, n.hand);
+            }
+          }
+          if (activePitchHands.size > 0) {
+            const visibleBottomMidi = Math.max(MIN_MIDI, yToMidi(gridBottom, vp) - 1);
+            const visibleTopMidi = Math.min(MAX_MIDI, vp.topMidi + 1);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, gridTop, gridLeft, gridHeight);
+            ctx.clip();
+            for (const [midi, hand] of activePitchHands.entries()) {
+              if (midi < visibleBottomMidi || midi > visibleTopMidi) continue;
+              const y = midiToY(midi, vp);
+              const black = isBlackKey(midi);
+              const keyW = black ? gridLeft * 0.64 : gridLeft - 1;
+              ctx.fillStyle = hand === 'RH' ? '#E5A93C' : '#5B8DEF';
+              if (black) {
+                ctx.fillRect(0, y + 0.5, keyW, vp.rowHeight - 1);
+              } else {
+                ctx.fillRect(0, y, keyW, vp.rowHeight - 0.5);
+              }
+              const pc = ((midi % 12) + 12) % 12;
+              if (pc === 0 && vp.rowHeight >= 7) {
+                ctx.fillStyle = '#101217';
+                ctx.font = '600 8px "JetBrains Mono", monospace';
+                ctx.fillText(midiToNoteName(midi), gridLeft - 18, y + vp.rowHeight - 1.5);
+              }
+            }
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // 3. Playhead vertical cursor + top triangular handle
     const playX = msToX(playheadMs, vp);
     if (playX >= gridLeft && playX <= vp.width) {
       ctx.strokeStyle = '#E5A93C';
@@ -799,10 +888,11 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     }
 
     ctx.restore();
-  }, []);
+  }, [rebuildStaticBackground]);
 
-  // Redraw on any reactive state change
+  // Mark static offscreen background dirty ONLY when static data/viewport/selection changes
   useEffect(() => {
+    bgDirtyRef.current = true;
     drawFrame();
   }, [
     drawFrame,
@@ -820,8 +910,12 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     loopStartMs,
     loopEndMs,
     dragPreview,
-    currentTimeMs,
   ]);
+
+  // Redraw playhead/key overlay when static currentTimeMs changes (without rebuilding static bg!)
+  useEffect(() => {
+    drawFrame();
+  }, [drawFrame, currentTimeMs]);
 
   // 60 fps rAF animation loop while playing + gentle auto-scroll follow
   useEffect(() => {

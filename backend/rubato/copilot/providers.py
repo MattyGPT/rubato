@@ -71,21 +71,22 @@ Rules:
 - Emit ONLY non-destructive reviewable diff patches.
 - Never invent noteIds not present in the provided score summary.
 - Keep startMeasure and endMeasure strictly within the score's measure range.
-- For set_measure_key_signature: payload is
-  {"measureNumber": int, "keySignature": {"fifths": -7..7, "mode": "major"|"minor"}}.
-- For set_measure_time_signature: payload is
-  {"measureNumber": int, "timeSignature": {"numerator": 1..32, "denominator": 1|2|4|8|16|32}}.
-- For apply_copilot_patch, payload.op must be one of:
-  set_tempo_text, set_chord_symbol, refine_chord_symbol,
-  add_dynamic, add_articulation, add_slur, add_pedal, set_pedal_style,
-  set_character_direction.
-  - add_dynamic: {"op": "add_dynamic", "measure": int,
-    "marking": "ppp"|"pp"|"p"|"mp"|"mf"|"f"|"ff"|"fff"|"sfz"|"fp"|"rfz"}
-  - add_pedal: {"op": "add_pedal", "startMeasure": int, "endMeasure": int,
-    "pedalStyle": "pedstar"|"line"|"altpedstar"}
-  - set_pedal_style: {"op": "set_pedal_style",
-    "pedalStyle": "pedstar"|"line"|"altpedstar", "applyToAll": bool,
-    "startMeasure": int (optional), "endMeasure": int (optional)}
+- Payload schemas (one per commandType):
+  - modify_note_pitch: {"noteId":"n_001","pitch":{"step":"F","alter":1,"octave":4}}
+    (or string "pitch":"F#4")
+  - move_note_staff: {"noteId":"n_001","staff":2} (1=RH treble, 2=LH bass)
+  - add_spanner: {"kind":"slur"|"hairpin"|"pedal"|"octave_shift","startMeasure":1,"endMeasure":4}
+  - set_measure_key_signature:
+    {"measureNumber":int,"keySignature":{"fifths":-7..7,"mode":"major"|"minor"}}
+  - set_measure_time_signature:
+    {"measureNumber":int,"timeSignature":{"numerator":1..32,"denominator":1|2|4|8|16|32}}
+  - update_metadata: {"tempoText":"Andante espressivo"}
+  - apply_copilot_patch (payload.op in set_tempo_text, set_chord_symbol, refine_chord_symbol,
+    add_dynamic, add_articulation, add_slur, add_pedal, set_pedal_style, set_character_direction):
+    - add_dynamic: {"op":"add_dynamic","measure":int,"marking":"p"|"mp"|"mf"|"f"|...}
+    - add_pedal: {"op":"add_pedal","startMeasure":int,"endMeasure":int,"pedalStyle":"pedstar"}
+    - set_pedal_style: {"op":"set_pedal_style","pedalStyle":"pedstar"|"line","applyToAll":bool}
+    - set_chord_symbol: {"op":"set_chord_symbol","measure":int,"beat":1.0,"symbol":"Cm9"}
 - Unless the user requests a specific number of changes, return 3 to 6 high-impact suggestions.
   When the user specifies a requested count (e.g. "at least 20 changes"), honor that count closely
   with distinct, concrete, spread-out suggestions across the target measure range.

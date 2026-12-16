@@ -94,6 +94,69 @@ ALLOWED_PATCH_OPS: frozenset[str] = frozenset(
 ALLOWED_PEDAL_STYLES: frozenset[str] = frozenset({"pedstar", "line", "altpedstar"})
 ALLOWED_PITCH_STEPS: frozenset[str] = frozenset({"A", "B", "C", "D", "E", "F", "G"})
 
+_ALTER_STRING_MAP: dict[str, int] = {
+    "": 0,
+    "0": 0,
+    "n": 0,
+    "♮": 0,
+    "natural": 0,
+    "#": 1,
+    "♯": 1,
+    "+1": 1,
+    "1": 1,
+    "sharp": 1,
+    "##": 2,
+    "♯♯": 2,
+    "x": 2,
+    "𝄪": 2,
+    "+2": 2,
+    "2": 2,
+    "double-sharp": 2,
+    "double_sharp": 2,
+    "doublesharp": 2,
+    "b": -1,
+    "♭": -1,
+    "-1": -1,
+    "flat": -1,
+    "bb": -2,
+    "♭♭": -2,
+    "𝄫": -2,
+    "-2": -2,
+    "double-flat": -2,
+    "double_flat": -2,
+    "doubleflat": -2,
+}
+_SHARP_PC_MAP: tuple[tuple[str, int], ...] = (
+    ("C", 0),
+    ("C", 1),
+    ("D", 0),
+    ("D", 1),
+    ("E", 0),
+    ("F", 0),
+    ("F", 1),
+    ("G", 0),
+    ("G", 1),
+    ("A", 0),
+    ("A", 1),
+    ("B", 0),
+)
+_FLAT_PC_MAP: tuple[tuple[str, int], ...] = (
+    ("C", 0),
+    ("D", -1),
+    ("D", 0),
+    ("E", -1),
+    ("E", 0),
+    ("F", 0),
+    ("G", -1),
+    ("G", 0),
+    ("A", -1),
+    ("A", 0),
+    ("B", -1),
+    ("B", 0),
+)
+_PITCH_STR_RE = re.compile(
+    r"^\s*([A-Ga-g])\s*(##|bb|♯♯|♭♭|x|𝄪|𝄫|#|b|♯|♭|♮|n)?\s*(-?\d+)\s*$"
+)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
@@ -139,6 +202,128 @@ def _spelled_to_midi(step: str, alter: int, octave: int) -> int:
     return (octave + 1) * 12 + STEP_TO_SEMITONE[step] + alter
 
 
+def _parse_alter(raw: Any) -> int | None:
+    if raw is None:
+        return 0
+    if _is_strict_int(raw):
+        return raw if raw in (-2, -1, 0, 1, 2) else None
+    if isinstance(raw, str):
+        return _ALTER_STRING_MAP.get(raw.strip().lower())
+    return None
+
+
+def _parse_octave(raw: Any) -> int | None:
+    if _is_strict_int(raw):
+        return raw if 0 <= raw <= 8 else None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+        return val if 0 <= val <= 8 else None
+    return None
+
+
+def _midi_to_spelled_pitch(midi: Any, score_key_fifths: int = 0) -> dict[str, Any] | None:
+    if not _is_strict_int(midi) or not (21 <= midi <= 108):
+        return None
+    octave = (midi // 12) - 1
+    pc = midi % 12
+    table = _FLAT_PC_MAP if score_key_fifths < 0 else _SHARP_PC_MAP
+    step, alter = table[pc]
+    return {"step": step, "alter": alter, "octave": octave}
+
+
+def _parse_pitch_string(raw: str) -> dict[str, Any] | None:
+    m = _PITCH_STR_RE.match(raw)
+    if not m:
+        return None
+    step = m.group(1).upper()
+    alter = _parse_alter(m.group(2) or "")
+    octave = int(m.group(3))
+    if alter is None or not (0 <= octave <= 8):
+        return None
+    midi = _spelled_to_midi(step, alter, octave)
+    if not (21 <= midi <= 108):
+        return None
+    return {"step": step, "alter": alter, "octave": octave}
+
+
+def _parse_pitch_dict(d: dict[str, Any], score_key_fifths: int = 0) -> dict[str, Any] | None:
+    if "step" in d:
+        raw_step = d.get("step")
+        if not isinstance(raw_step, str):
+            return None
+        step = raw_step.strip().upper()
+        if step not in ALLOWED_PITCH_STEPS:
+            return None
+        raw_alter = d["alter"] if "alter" in d else d.get("accidental", 0)
+        alter = _parse_alter(raw_alter)
+        octave = _parse_octave(d.get("octave"))
+        if alter is None or octave is None:
+            return None
+        midi = _spelled_to_midi(step, alter, octave)
+        if not (21 <= midi <= 108):
+            return None
+        return {"step": step, "alter": alter, "octave": octave}
+
+    for midi_key in ("midi", "pitchMidi", "pitch_midi"):
+        if midi_key in d and d[midi_key] is not None:
+            return _midi_to_spelled_pitch(d[midi_key], score_key_fifths)
+
+    for str_key in ("note", "name", "value", "pitchName", "pitch_name"):
+        val = d.get(str_key)
+        if isinstance(val, str):
+            return _parse_pitch_string(val)
+
+    return None
+
+
+def _parse_pitch_value(
+    payload: dict[str, Any],
+    score_key_fifths: int = 0,
+) -> dict[str, Any] | None:
+    """Normalize flexible LLM pitch representations into ``{step, alter, octave}``."""
+    for key in ("pitch", "newPitch", "new_pitch", "targetPitch", "target_pitch"):
+        if key in payload and payload[key] is not None:
+            val = payload[key]
+            if isinstance(val, dict):
+                return _parse_pitch_dict(val, score_key_fifths)
+            if isinstance(val, str):
+                return _parse_pitch_string(val)
+            if _is_strict_int(val):
+                return _midi_to_spelled_pitch(val, score_key_fifths)
+            return None
+
+    for key in ("value", "note", "pitchName", "pitch_name"):
+        val = payload.get(key)
+        if isinstance(val, str):
+            parsed = _parse_pitch_string(val)
+            if parsed is not None:
+                return parsed
+
+    for key in (
+        "pitchMidi",
+        "newPitchMidi",
+        "pitch_midi",
+        "new_pitch_midi",
+        "targetMidi",
+        "midi",
+    ):
+        if key in payload and payload[key] is not None:
+            return _midi_to_spelled_pitch(payload[key], score_key_fifths)
+
+    if "step" in payload and "octave" in payload:
+        return _parse_pitch_dict(payload, score_key_fifths)
+
+    return None
+
+
+def _extract_note_id(payload: dict[str, Any]) -> Any:
+    for key in ("noteId", "note_id", "targetNoteId", "target_note_id", "id"):
+        val = payload.get(key)
+        if val is not None:
+            return val
+    return None
+
+
 def normalize_scope(raw_scope: Any) -> str | None:
     """Normalize common benign LLM scope aliases onto canonical ``ALLOWED_SCOPES``."""
     if not isinstance(raw_scope, str):
@@ -153,6 +338,7 @@ def _validate_command(
     valid_note_ids: set[str],
     note_midi_by_id: dict[str, int],
     note_measure_by_id: dict[str, int],
+    measure_key_fifths: dict[int, int],
     max_measure: int,
     cmd_index: int,
     preserve_played_pitches: bool = True,
@@ -184,11 +370,13 @@ def _validate_command(
             return None, f"update_metadata contains disallowed or empty keys: {sorted(bad_keys)}"
 
     elif cmd_type == "move_note_staff":
-        note_id = payload.get("noteId") or payload.get("note_id")
-        target_staff = payload.get("staff") or payload.get("targetStaff")
+        note_id = _extract_note_id(payload)
+        target_staff = payload.get(
+            "staff", payload.get("targetStaff", payload.get("target_staff"))
+        )
         if note_id not in valid_note_ids:
             return None, f"move_note_staff references non-existent note_id {note_id!r}"
-        if target_staff not in (1, 2):
+        if not _is_strict_int(target_staff) or target_staff not in (1, 2):
             return None, f"move_note_staff invalid staff {target_staff!r} (must be 1 or 2)"
         note_m = note_measure_by_id.get(note_id)
         if note_m is not None and not _in_target_range(note_m):
@@ -198,10 +386,10 @@ def _validate_command(
                 f"move_note_staff note {note_id!r} in Bar {note_m} outside requested range "
                 f"{target_measure_range[0]}..{target_measure_range[1]}",
             )
+        payload = {"noteId": note_id, "staff": target_staff}
 
     elif cmd_type == "modify_note_pitch":
-        note_id = payload.get("noteId") or payload.get("note_id")
-        pitch = payload.get("pitch")
+        note_id = _extract_note_id(payload)
         if note_id not in valid_note_ids:
             return None, f"modify_note_pitch references non-existent note_id {note_id!r}"
         note_m = note_measure_by_id.get(note_id)
@@ -212,19 +400,13 @@ def _validate_command(
                 f"modify_note_pitch note {note_id!r} in Bar {note_m} outside requested range "
                 f"{target_measure_range[0]}..{target_measure_range[1]}",
             )
-        if not isinstance(pitch, dict):
-            return None, "modify_note_pitch missing pitch object."
-        step = pitch.get("step")
-        alter = pitch.get("alter", 0)
-        octave = pitch.get("octave")
-        if (
-            step not in ALLOWED_PITCH_STEPS
-            or not _is_strict_int(alter)
-            or alter not in (-2, -1, 0, 1, 2)
-            or not _is_strict_int(octave)
-            or not (0 <= octave <= 8)
-        ):
-            return None, f"modify_note_pitch invalid pitch {pitch!r}"
+        score_key_fifths = measure_key_fifths.get(note_m, 0) if note_m is not None else 0
+        normalized_pitch = _parse_pitch_value(payload, score_key_fifths=score_key_fifths)
+        if normalized_pitch is None:
+            return None, f"modify_note_pitch invalid or missing pitch in payload {payload!r}"
+        step = normalized_pitch["step"]
+        alter = normalized_pitch["alter"]
+        octave = normalized_pitch["octave"]
         if preserve_played_pitches:
             orig_midi = note_midi_by_id.get(note_id)
             new_midi = _spelled_to_midi(step, alter, octave)
@@ -235,6 +417,7 @@ def _validate_command(
                     f"sounding MIDI {orig_midi} cannot be altered to {new_midi}; "
                     f"only enharmonic respelling is allowed.",
                 )
+        payload = {"noteId": note_id, "pitch": normalized_pitch}
 
     elif cmd_type == "set_measure_key_signature":
         m = payload.get("measureNumber", payload.get("measure"))
@@ -531,6 +714,12 @@ def validate_copilot_response(
     note_measure_by_id = {
         n.note_id: m.measure_number for m in score.measures for n in m.notes
     }
+    measure_key_fifths: dict[int, int] = {}
+    current_fifths = 0
+    for m in sorted(score.measures, key=lambda item: item.measure_number):
+        if m.key_signature is not None:
+            current_fifths = m.key_signature.fifths
+        measure_key_fifths[m.measure_number] = current_fifths
 
     norm_target_range: tuple[int, int] | None = None
     if target_measure_range is not None:
@@ -587,6 +776,7 @@ def validate_copilot_response(
                 valid_note_ids=valid_note_ids,
                 note_midi_by_id=note_midi_by_id,
                 note_measure_by_id=note_measure_by_id,
+                measure_key_fifths=measure_key_fifths,
                 max_measure=max_measure,
                 cmd_index=c_idx,
                 preserve_played_pitches=preserve_played_pitches,

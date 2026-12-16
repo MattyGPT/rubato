@@ -72,6 +72,29 @@ test.describe('Rubato Studio E2E — Tri-Linked Engraving, Direct Editing, Expor
     await page.getByTestId('undo-btn').click();
     await expect(page.getByTestId('inspected-pitch')).toHaveText(originalPitch);
 
+    // Wait for Verovio post-undo re-engrave to settle before clicking directly on Bar 2
+    await page.waitForTimeout(300);
+
+    // 3b. Click directly inside Bar 2 on the sheet music -> playhead seeks to Bar 2:1.0,
+    //     then use Transport "Jump to Bar #" input (Enter) to jump straight to Bar 4!
+    const bar2El = page1.locator('g.measure[id="m_02"]');
+    await expect(bar2El).toBeVisible();
+    await bar2El.scrollIntoViewIfNeeded();
+    const bar2Box = await bar2El.boundingBox();
+    expect(bar2Box).toBeTruthy();
+    // Click inside empty upper area of Bar 2 (clear of noteheads)
+    await page.mouse.click(bar2Box!.x + bar2Box!.width * 0.25, bar2Box!.y + 12);
+    await expect(page.getByTestId('transport-bar-beat')).toContainText('Bar 2:');
+    await expect(page.getByTestId('transport-timecode')).not.toHaveText('00:00.0');
+
+    // Quick "Jump to Bar #" input in TransportBar
+    await page.getByTestId('transport-bar-beat').click();
+    const jumpInput = page.getByTestId('jump-to-bar-input');
+    await expect(jumpInput).toBeVisible();
+    await jumpInput.fill('4');
+    await jumpInput.press('Enter');
+    await expect(page.getByTestId('transport-bar-beat')).toContainText('Bar 4:');
+
     // 4. Guided Confidence Audit (jump to low-confidence note) & Tri-linked View toggles
     await page.getByTestId('audit-uncertain-button').click();
     const auditedId = await page.getByTestId('inspected-note-id').innerText();

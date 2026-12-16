@@ -244,3 +244,38 @@ export function findActiveMeasureForTimeMs<T extends SpatialMeasureBox>(
 
   return null;
 }
+
+/**
+ * Resolve which rendered MeasureBox contains a pointer coordinate `(overlayX, overlayY)`
+ * in the page's normalized overlay space (`0..1000` x `0..overlayHeight`).
+ * Allows gentle vertical tolerance (`padY`) so clicks on measure numbers or ledger lines
+ * just above/below a grand staff still jump cleanly to that measure.
+ */
+export function findMeasureBoxAtPoint<T extends SpatialMeasureBox>(
+  overlayX: number,
+  overlayY: number,
+  measureBoxes: readonly T[],
+  padY: number = 14,
+): T | null {
+  let best: T | null = null;
+  let bestDistSq = Number.POSITIVE_INFINITY;
+
+  for (const mBox of measureBoxes) {
+    if (
+      overlayX >= mBox.x &&
+      overlayX <= mBox.x + mBox.w &&
+      overlayY >= mBox.y - padY &&
+      overlayY <= mBox.y + mBox.h + padY
+    ) {
+      const cx = mBox.x + mBox.w * 0.5;
+      const cy = mBox.y + mBox.h * 0.5;
+      const distSq = (overlayX - cx) * (overlayX - cx) + (overlayY - cy) * (overlayY - cy);
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq;
+        best = mBox;
+      }
+    }
+  }
+
+  return best;
+}

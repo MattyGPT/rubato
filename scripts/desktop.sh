@@ -66,8 +66,17 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 1
 fi
 
-# 1. Ensure compiled frontend/dist exists (rebuild if missing or --rebuild)
+# 1. Ensure compiled frontend/dist exists and is up to date
+NEEDS_FRONTEND_BUILD=0
 if [[ "${FORCE_REBUILD}" -eq 1 || ! -f "${FRONTEND_DIST_INDEX}" ]]; then
+  NEEDS_FRONTEND_BUILD=1
+elif [[ "${FRONTEND_DIR}/index.html" -nt "${FRONTEND_DIST_INDEX}" || "${FRONTEND_DIR}/package.json" -nt "${FRONTEND_DIST_INDEX}" ]]; then
+  NEEDS_FRONTEND_BUILD=1
+elif find "${FRONTEND_DIR}/src" -type f -newer "${FRONTEND_DIST_INDEX}" -print -quit | grep -q .; then
+  NEEDS_FRONTEND_BUILD=1
+fi
+
+if [[ "${NEEDS_FRONTEND_BUILD}" -eq 1 ]]; then
   echo "Building Rubato frontend bundle (${FRONTEND_DIR}/dist)..."
   VITE_BIN="${FRONTEND_DIR}/node_modules/.bin/vite"
   if [[ -x "${VITE_BIN}" ]]; then

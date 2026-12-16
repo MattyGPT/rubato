@@ -26,6 +26,7 @@ from rubato.copilot.providers import (
 from rubato.copilot.router import get_copilot_client
 from rubato.schema import (
     CopilotSettings,
+    KeySignature,
     ScoreDocument,
     ScoreMeasure,
     ScoreNote,
@@ -1041,3 +1042,195 @@ def test_copilot_validator_scope_aliases_and_off_range_filtering(tmp_path: Path)
     finally:
         singleton.state.settings = prev_settings
         singleton._transport = prev_transport
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 11: Flexible modify_note_pitch Normalization & Note-ID Aliases
+# ---------------------------------------------------------------------------
+
+
+def test_copilot_flexible_pitch_formats_and_preserve_played_pitches() -> None:
+    score = _sample_score()
+    # Add a flat key signature on Bar 1 to verify flat-key MIDI spelling (fifths=-3 -> Gb4)
+    flat_score = score.model_copy(deep=True)
+    flat_score.measures[0].key_signature = KeySignature(fifths=-3, mode="minor")
+
+    # 1. With preserve_played_pitches=False: all flexible pitch formats normalize cleanly
+    #    to canonical {"noteId": ..., "pitch": {"step": ..., "alter": ..., "octave": ...}}
+    flexible_payload = {
+        "suggestions": [
+            {
+                "scope": "cleanup",
+                "title": "Flexible pitch formats batch",
+                "rationale": "Test all natural LLM pitch representations.",
+                "startMeasure": 1,
+                "endMeasure": 2,
+                "commands": [
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "String pitch F#4",
+                        "payload": {"noteId": "n_c4", "pitch": "F#4"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "newPitch string Eb5 with targetNoteId alias",
+                        "payload": {"targetNoteId": "n_c4", "newPitch": "Eb5"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Unicode sharp C♯4 with id alias",
+                        "payload": {"id": "n_c4", "pitch": "C♯4"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Unicode flat D♭5",
+                        "payload": {"note_id": "n_c4", "new_pitch": "D♭5"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Double sharp F##4",
+                        "payload": {"noteId": "n_c4", "pitch": "F##4"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Double flat Bbb3",
+                        "payload": {"noteId": "n_c4", "pitch": "Bbb3"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Natural An4",
+                        "payload": {"noteId": "n_c4", "pitch": "An4"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "MIDI integer 66 in sharp/neutral key -> F#4",
+                        "payload": {"noteId": "n_c4", "pitchMidi": 66},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Flat top-level fields -> Gb4",
+                        "payload": {
+                            "noteId": "n_fsharp",
+                            "step": "G",
+                            "alter": -1,
+                            "octave": 4,
+                        },
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Nested dict with string accidental '#'",
+                        "payload": {
+                            "noteId": "n_fsharp",
+                            "pitch": {"step": "f", "accidental": "#", "octave": 4},
+                        },
+                    },
+                    {
+                        "commandType": "move_note_staff",
+                        "description": "Move note with targetNoteId alias",
+                        "payload": {"targetNoteId": "n_c4", "targetStaff": 2},
+                    },
+                ],
+            }
+        ]
+    }
+
+    res_free = validate_copilot_response(flexible_payload, score, preserve_played_pitches=False)
+    assert res_free.rejected_reasons == []
+    assert len(res_free.suggestions) == 1
+    cmds = res_free.suggestions[0].commands
+    assert len(cmds) == 11
+
+    expected_pitches = [
+        ("n_c4", {"step": "F", "alter": 1, "octave": 4}),
+        ("n_c4", {"step": "E", "alter": -1, "octave": 5}),
+        ("n_c4", {"step": "C", "alter": 1, "octave": 4}),
+        ("n_c4", {"step": "D", "alter": -1, "octave": 5}),
+        ("n_c4", {"step": "F", "alter": 2, "octave": 4}),
+        ("n_c4", {"step": "B", "alter": -2, "octave": 3}),
+        ("n_c4", {"step": "A", "alter": 0, "octave": 4}),
+        ("n_c4", {"step": "F", "alter": 1, "octave": 4}),  # MIDI 66 in fifths=0
+        ("n_fsharp", {"step": "G", "alter": -1, "octave": 4}),
+        ("n_fsharp", {"step": "F", "alter": 1, "octave": 4}),
+    ]
+    for idx, (exp_nid, exp_pitch) in enumerate(expected_pitches):
+        assert cmds[idx].payload == {"noteId": exp_nid, "pitch": exp_pitch}
+    assert cmds[10].payload == {"noteId": "n_c4", "staff": 2}
+
+    # 2. Flat key signature spells MIDI 66 as Gb4
+    midi_flat_res = validate_copilot_response(
+        {
+            "suggestions": [
+                {
+                    "scope": "cleanup",
+                    "title": "MIDI 66 in C minor spells Gb4",
+                    "rationale": "Flat key preference",
+                    "startMeasure": 1,
+                    "endMeasure": 1,
+                    "commands": [
+                        {
+                            "commandType": "modify_note_pitch",
+                            "description": "MIDI 66 -> Gb4",
+                            "payload": {"noteId": "n_fsharp", "pitchMidi": 66},
+                        }
+                    ],
+                }
+            ]
+        },
+        flat_score,
+        preserve_played_pitches=True,
+    )
+    assert midi_flat_res.rejected_reasons == []
+    assert midi_flat_res.suggestions[0].commands[0].payload == {
+        "noteId": "n_fsharp",
+        "pitch": {"step": "G", "alter": -1, "octave": 4},
+    }
+
+    # 3. With preserve_played_pitches=True: enharmonic F#4 <-> Gb4 passes across
+    #    string, flat, MIDI, and dict formats; semitone changes & invalid pitches rejected!
+    strict_payload = {
+        "suggestions": [
+            {
+                "scope": "cleanup",
+                "title": "Enharmonic vs semitone under preserve_played_pitches=True",
+                "rationale": "Protect played piano keys.",
+                "startMeasure": 1,
+                "endMeasure": 1,
+                "commands": [
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Enharmonic string Gb4 (MIDI 66 == 66)",
+                        "payload": {"noteId": "n_fsharp", "pitch": "Gb4"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Enharmonic flat Gb4 (MIDI 66 == 66)",
+                        "payload": {"noteId": "n_fsharp", "step": "G", "alter": "b", "octave": 4},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Semitone change string G4 (MIDI 67 != 66)",
+                        "payload": {"noteId": "n_fsharp", "pitch": "G4"},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Out-of-piano MIDI 12",
+                        "payload": {"noteId": "n_fsharp", "pitchMidi": 12},
+                    },
+                    {
+                        "commandType": "modify_note_pitch",
+                        "description": "Bogus pitch string H#4",
+                        "payload": {"noteId": "n_fsharp", "pitch": "H#4"},
+                    },
+                ],
+            }
+        ]
+    }
+    res_strict = validate_copilot_response(strict_payload, score, preserve_played_pitches=True)
+    assert len(res_strict.suggestions) == 1
+    assert len(res_strict.suggestions[0].commands) == 2
+    assert all(
+        c.payload == {"noteId": "n_fsharp", "pitch": {"step": "G", "alter": -1, "octave": 4}}
+        for c in res_strict.suggestions[0].commands
+    )
+    assert len(res_strict.rejected_reasons) == 3
+    assert any("preservePlayedPitches=True" in r for r in res_strict.rejected_reasons)

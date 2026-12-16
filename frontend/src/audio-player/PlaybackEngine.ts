@@ -140,8 +140,8 @@ export interface PlaybackState {
 
 export type PlaybackStateListener = (state: PlaybackState) => void;
 
-const SCHEDULER_INTERVAL_MS = 20;
-const LOOKAHEAD_SEC = 0.25;
+const SCHEDULER_INTERVAL_MS = 25;
+const LOOKAHEAD_SEC = 0.35;
 
 /**
  * Single-AudioContext master clock synchronizing Layer 0 Original Audio (TimeStretchPlayer)

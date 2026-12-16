@@ -124,6 +124,18 @@ let mainWindow: BrowserWindow | null = null;
 let rendererReady = false;
 const pendingOpenFiles: string[] = [];
 let shuttingDown = false;
+let isReloading = false;
+
+function getFileMtimeMs(filePath: string): number {
+  try {
+    return fsSync.statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+const startupMainMtimeMs = getFileMtimeMs(path.join(__dirname, "main.js"));
+const startupPreloadMtimeMs = getFileMtimeMs(path.join(__dirname, "preload.js"));
 
 function appendSidecarLog(chunk: string): void {
   const lines = chunk.split(/\r?\n/).filter((line) => line.trim().length > 0);
@@ -417,6 +429,240 @@ async function stopBackendSidecarAndWait(): Promise<void> {
   });
 }
 
+function resolveDesktopDir(): string {
+  return path.resolve(__dirname, "..");
+}
+
+function resolveFrontendDir(): string {
+  return path.resolve(__dirname, "..", "..", "frontend");
+}
+
+function findNewestMtimeMsSync(targetPath: string): number {
+  let newest = 0;
+  const stack: string[] = [targetPath];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fsSync.Dirent[];
+    try {
+      entries = fsSync.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") {
+        continue;
+      }
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile()) {
+        const mtime = getFileMtimeMs(fullPath);
+        if (mtime > newest) {
+          newest = mtime;
+        }
+      }
+    }
+  }
+  return newest;
+}
+
+function isFrontendBundleStale(frontendDir: string, distIndexPath: string): boolean {
+  const distMtime = getFileMtimeMs(distIndexPath);
+  if (distMtime <= 0) {
+    return true;
+  }
+  const srcNewest = findNewestMtimeMsSync(path.join(frontendDir, "src"));
+  const indexHtmlMtime = getFileMtimeMs(path.join(frontendDir, "index.html"));
+  const pkgJsonMtime = getFileMtimeMs(path.join(frontendDir, "package.json"));
+  return Math.max(srcNewest, indexHtmlMtime, pkgJsonMtime) > distMtime;
+}
+
+function isDesktopBuildStale(desktopDir: string): boolean {
+  const mainDistMtime = getFileMtimeMs(path.join(desktopDir, "dist", "main.js"));
+  const preloadDistMtime = getFileMtimeMs(path.join(desktopDir, "dist", "preload.js"));
+  if (mainDistMtime <= 0 || preloadDistMtime <= 0) {
+    return true;
+  }
+  const mainSrcMtime = getFileMtimeMs(path.join(desktopDir, "src", "main.ts"));
+  const preloadSrcMtime = getFileMtimeMs(path.join(desktopDir, "src", "preload.ts"));
+  return mainSrcMtime > mainDistMtime || preloadSrcMtime > preloadDistMtime;
+}
+
+function runBuildCommand(
+  cmd: string,
+  args: string[],
+  cwd: string,
+): Promise<{ ok: boolean; output: string }> {
+  return new Promise((resolve) => {
+    const chunks: string[] = [];
+    const child = spawn(cmd, args, {
+      cwd,
+      env: {
+        ...process.env,
+        PATH: `${path.join(os.homedir(), ".local", "bin")}${path.delimiter}${process.env.PATH ?? ""}`,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const capture = (buf: Buffer) => {
+      chunks.push(buf.toString("utf-8"));
+      if (chunks.length > 64) {
+        chunks.shift();
+      }
+    };
+    child.stdout?.on("data", capture);
+    child.stderr?.on("data", capture);
+    child.on("error", (err) => {
+      resolve({ ok: false, output: err.message });
+    });
+    child.on("exit", (code) => {
+      resolve({ ok: code === 0, output: chunks.join("").trim() });
+    });
+  });
+}
+
+async function rebuildFrontendIfNeeded(forceRebuild: boolean): Promise<void> {
+  const frontendDir = resolveFrontendDir();
+  const distIndexPath = path.join(resolveFrontendDistDir(), "index.html");
+  if (!forceRebuild && !isFrontendBundleStale(frontendDir, distIndexPath)) {
+    return;
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setTitle("Rubato — Rebuilding UI…");
+  }
+
+  const viteBin = path.join(
+    frontendDir,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "vite.cmd" : "vite",
+  );
+  const res = fsSync.existsSync(viteBin)
+    ? await runBuildCommand(viteBin, ["build"], frontendDir)
+    : await runBuildCommand("pnpm", ["--dir", frontendDir, "build"], frontendDir);
+
+  if (!res.ok) {
+    process.stderr.write(
+      `[rubato-desktop] Warning: frontend rebuild failed; continuing with existing bundle.\n${res.output}\n`,
+    );
+  }
+}
+
+async function rebuildDesktopIfNeeded(forceRebuild: boolean): Promise<void> {
+  const desktopDir = resolveDesktopDir();
+  if (!forceRebuild && !isDesktopBuildStale(desktopDir)) {
+    return;
+  }
+
+  const tscBin = path.join(
+    desktopDir,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "tsc.cmd" : "tsc",
+  );
+  const tsconfigPath = path.join(desktopDir, "tsconfig.json");
+  const res = fsSync.existsSync(tscBin)
+    ? await runBuildCommand(tscBin, ["-p", tsconfigPath], desktopDir)
+    : await runBuildCommand("pnpm", ["--dir", desktopDir, "run", "build"], desktopDir);
+
+  if (!res.ok) {
+    process.stderr.write(
+      `[rubato-desktop] Warning: desktop shell rebuild failed; continuing with current dist.\n${res.output}\n`,
+    );
+  }
+}
+
+async function reloadAppAndBackend(forceRebuild = false): Promise<void> {
+  if (isReloading || shuttingDown) return;
+  isReloading = true;
+
+  try {
+    if (!app.isPackaged && !IS_SMOKE_TEST && !process.env.RUBATO_DEV_UI_URL) {
+      await rebuildFrontendIfNeeded(forceRebuild);
+      await rebuildDesktopIfNeeded(forceRebuild);
+    }
+
+    const currentMainMtimeMs = getFileMtimeMs(path.join(__dirname, "main.js"));
+    const currentPreloadMtimeMs = getFileMtimeMs(path.join(__dirname, "preload.js"));
+    const desktopCodeChanged =
+      (startupMainMtimeMs > 0 && currentMainMtimeMs > startupMainMtimeMs) ||
+      (startupPreloadMtimeMs > 0 && currentPreloadMtimeMs > startupPreloadMtimeMs);
+
+    if (desktopCodeChanged && !IS_SMOKE_TEST) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setTitle("Rubato — Restarting Desktop App…");
+      }
+      await stopBackendSidecarAndWait();
+      app.releaseSingleInstanceLock();
+      app.relaunch({ args: process.argv.slice(1) });
+      app.exit(0);
+      return;
+    }
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setTitle("Rubato — Reloading Backend & UI…");
+    }
+
+    rendererReady = false;
+    await stopBackendSidecarAndWait();
+    await startBackendSidecar();
+    configureSessionPermissions();
+    await session.defaultSession.clearCache();
+
+    const targetUrl = process.env.RUBATO_DEV_UI_URL || sidecar.baseUrl;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadURL(targetUrl);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setTitle(WINDOW_TITLE);
+      }
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[rubato-desktop] Reload failed:\n${err instanceof Error ? err.stack || message : message}\n`);
+
+    if (!IS_SMOKE_TEST) {
+      const opts: Electron.MessageBoxOptions = {
+        type: "error",
+        title: "Reload Failed",
+        message: "Rubato could not complete the full reload.",
+        detail: `${message}\n\nRubato will attempt to recover the session.`,
+      };
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await dialog.showMessageBox(mainWindow, opts);
+      } else {
+        await dialog.showMessageBox(opts);
+      }
+    }
+
+    try {
+      if (!sidecar.process || sidecar.exited) {
+        await startBackendSidecar();
+        configureSessionPermissions();
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        const recoveryUrl = process.env.RUBATO_DEV_UI_URL || sidecar.baseUrl;
+        if (recoveryUrl) {
+          await mainWindow.loadURL(recoveryUrl);
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setTitle(WINDOW_TITLE);
+        }
+      }
+    } catch (recoveryErr) {
+      process.stderr.write(
+        `[rubato-desktop] Reload recovery failed: ${recoveryErr instanceof Error ? recoveryErr.message : String(recoveryErr)}\n`,
+      );
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setTitle(WINDOW_TITLE);
+      }
+    }
+  } finally {
+    isReloading = false;
+  }
+}
+
 function cleanupSmokeTempDirs(): void {
   if (smokeTempRoot && fsSync.existsSync(smokeTempRoot)) {
     try {
@@ -625,7 +871,24 @@ function buildAppMenu(): Menu {
         { role: "zoomOut" },
         { role: "resetZoom" },
         { type: "separator" },
-        { role: "reload" },
+        {
+          label: "Reload App & Backend",
+          accelerator: "CmdOrCtrl+R",
+          click: () => {
+            void reloadAppAndBackend(false);
+          },
+        },
+        ...(!app.isPackaged
+          ? [
+              {
+                label: "Force Rebuild & Reload",
+                accelerator: "CmdOrCtrl+Alt+R",
+                click: () => {
+                  void reloadAppAndBackend(true);
+                },
+              } as MenuItemConstructorOptions,
+            ]
+          : []),
         { role: "toggleDevTools" },
         { type: "separator" },
         { role: "togglefullscreen" },
@@ -819,8 +1082,11 @@ function registerIpcHandlers(): void {
   });
 }
 
+function getAllowedOrigin(): string {
+  return new URL(process.env.RUBATO_DEV_UI_URL || sidecar.baseUrl).origin;
+}
+
 function configureSessionPermissions(): void {
-  const allowedOrigin = new URL(process.env.RUBATO_DEV_UI_URL || sidecar.baseUrl).origin;
   const allowedPermissions = new Set([
     "media",
     "audioCapture",
@@ -834,7 +1100,7 @@ function configureSessionPermissions(): void {
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     try {
       const origin = new URL(webContents.getURL()).origin;
-      callback(origin === allowedOrigin && allowedPermissions.has(permission));
+      callback(origin === getAllowedOrigin() && allowedPermissions.has(permission));
     } catch {
       callback(false);
     }
@@ -871,7 +1137,6 @@ async function createMainWindow(): Promise<void> {
   Menu.setApplicationMenu(buildAppMenu());
 
   const targetUrl = process.env.RUBATO_DEV_UI_URL || sidecar.baseUrl;
-  const allowedOrigin = new URL(targetUrl).origin;
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://")) {
@@ -882,7 +1147,7 @@ async function createMainWindow(): Promise<void> {
 
   mainWindow.webContents.on("will-navigate", (event, navUrl) => {
     try {
-      if (new URL(navUrl).origin !== allowedOrigin) {
+      if (new URL(navUrl).origin !== getAllowedOrigin()) {
         event.preventDefault();
         if (navUrl.startsWith("https://") || navUrl.startsWith("http://")) {
           void shell.openExternal(navUrl);
@@ -890,6 +1155,14 @@ async function createMainWindow(): Promise<void> {
       }
     } catch {
       event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    if (input.key === "F5" && !input.control && !input.meta && !input.alt && !input.shift) {
+      event.preventDefault();
+      void reloadAppAndBackend(false);
     }
   });
 

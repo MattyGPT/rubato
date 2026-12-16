@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, X } from 'lucide-react';
 import type { NotatedDuration, PitchStep } from '@rubato/schema';
-import { PlaybackEngine, TimeMap } from '@/audio-player';
+import { PlaybackEngine, TimeMap, buildMeasureStartTickMap } from '@/audio-player';
 import {
   buildProjectAudioUrl,
   fetchProjectPeaksApi,
@@ -134,6 +134,10 @@ export const RubatoStudioApp: React.FC = () => {
     scrollMs: 0,
     pxPerSec: 96,
   });
+  const [scrollToMeasureRequest, setScrollToMeasureRequest] = useState<{
+    measureNumber: number;
+    seq: number;
+  } | null>(null);
 
   // Single hardware-clock PlaybackEngine synchronizing Original Audio + Grand Piano Synth.
   // Created & disposed inside useEffect (before dependent effects) so React 19 <StrictMode>
@@ -348,6 +352,25 @@ export const RubatoStudioApp: React.FC = () => {
       setCurrentTimeMs(ms);
     },
     [setCurrentTimeMs],
+  );
+
+  const handleJumpToMeasure = useCallback(
+    (measureNumber: number) => {
+      const total = Math.max(1, activeProject.score.measures.length);
+      const clampedBar = Math.max(1, Math.min(total, Math.round(measureNumber)));
+      const startTicks = buildMeasureStartTickMap(activeProject.score);
+      const startTick = startTicks.get(clampedBar);
+      const targetMs =
+        startTick !== undefined
+          ? timeMap.tickToAudioMs(startTick)
+          : timeMap.measureBeatToAudioMs(clampedBar, 1);
+      handleSeekMs(targetMs);
+      setScrollToMeasureRequest((prev) => ({
+        measureNumber: clampedBar,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    [activeProject.score, timeMap, handleSeekMs],
   );
 
   const handlePlayFromMs = useCallback(
@@ -784,10 +807,12 @@ export const RubatoStudioApp: React.FC = () => {
           {mode === 'score' && (
             <TransportBar
               timeMap={timeMap}
+              totalMeasures={activeProject.score.measures.length}
               detectedA4Hz={detectedA4Hz}
               getPlayheadMs={getPlayheadMs}
               onTogglePlay={handleTogglePlay}
               onStop={handleStop}
+              onJumpToMeasure={handleJumpToMeasure}
             />
           )}
 
@@ -864,6 +889,7 @@ export const RubatoStudioApp: React.FC = () => {
                   timeMap={timeMap}
                   isPlaying={isPlaying}
                   followPlayhead={followPlayhead}
+                  scrollToMeasureRequest={scrollToMeasureRequest}
                   noteLookup={linkageIndex.noteById}
                   perfNoteLookup={linkageIndex.perfById}
                   linkedPartnerNoteIds={linkedPartnerNoteIds}

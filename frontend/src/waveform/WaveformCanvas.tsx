@@ -310,27 +310,30 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     xToMs,
   };
 
-  const drawFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  // Offscreen static background canvas cache so 60fps playback only blits bgCanvas + playhead (~0.1 ms)
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgDirtyRef = useRef(true);
 
-    const p = renderRef.current;
-    const w = p.canvasWidth;
-    const h = p.height;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const rebuildStaticBackground = useCallback((w: number, h: number, dpr: number) => {
+    if (typeof document === 'undefined') return null;
+    let bg = bgCanvasRef.current;
+    if (!bg) {
+      bg = document.createElement('canvas');
+      bgCanvasRef.current = bg;
+    }
     const targetW = Math.floor(w * dpr);
     const targetH = Math.floor(h * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
+    if (bg.width !== targetW || bg.height !== targetH) {
+      bg.width = targetW;
+      bg.height = targetH;
     }
+    const ctx = bg.getContext('2d');
+    if (!ctx) return null;
 
+    const p = renderRef.current;
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
     const waveTop = RULER_HEIGHT;
     const waveHeight = Math.max(24, h - waveTop);
     const centerY = waveTop + waveHeight * 0.5;
@@ -370,7 +373,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     ctx.lineTo(w, centerY);
     ctx.stroke();
 
-    // 4. Multi-Resolution Symmetric Waveform Silhouette (strictly aligned to peaksDurationMs)
+    // 4. Multi-Resolution Symmetric Waveform Silhouette (cached static layer)
     const peaks = p.normalizedPeaks;
     const numPeaks = peaks.length;
     if (numPeaks > 0 && p.peaksDurationMs > 0) {
@@ -384,18 +387,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
         const barHalfH = Math.max(1, amp * halfAmp);
 
         const inLoop = p.loopEnabled && ms >= p.loopStartMs && ms <= p.loopEndMs;
-        const beforePlayhead = ms <= playheadMs;
-
-        if (inLoop) {
-          ctx.fillStyle = beforePlayhead
-            ? 'rgba(61, 184, 168, 0.88)'
-            : 'rgba(61, 184, 168, 0.56)';
-        } else if (beforePlayhead) {
-          ctx.fillStyle = 'rgba(229, 169, 60, 0.72)';
-        } else {
-          ctx.fillStyle = 'rgba(126, 152, 198, 0.52)';
-        }
-
+        ctx.fillStyle = inLoop ? 'rgba(61, 184, 168, 0.68)' : 'rgba(126, 152, 198, 0.54)';
         ctx.fillRect(x, centerY - barHalfH, Math.max(1, barStep - 0.5), barHalfH * 2);
       }
     }
@@ -493,8 +485,52 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
       ctx.fillRect(lx1 - 7, 0, 7, 10);
     }
 
-    // 7. 60fps Playhead Line + Scrubber Cap
+    ctx.restore();
+    bgDirtyRef.current = false;
+    return bg;
+  }, []);
+
+  const drawFrame = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const p = renderRef.current;
+    const w = p.canvasWidth;
+    const h = p.height;
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const targetW = Math.floor(w * dpr);
+    const targetH = Math.floor(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      bgDirtyRef.current = true;
+    }
+
+    let bg = bgCanvasRef.current;
+    if (bgDirtyRef.current || !bg || bg.width !== targetW || bg.height !== targetH) {
+      bg = rebuildStaticBackground(w, h, dpr);
+    }
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 1. O(1) GPU blit of cached static waveform + ruler + beat grid (~0.08 ms)
+    if (bg) {
+      ctx.drawImage(bg, 0, 0, w, h);
+    } else {
+      ctx.fillStyle = '#12151C';
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    // 2. Subtle played-region tint + 60fps Playhead Line + Scrubber Cap
+    const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
     const playX = p.msToX(playheadMs);
+    if (playX > 0) {
+      ctx.fillStyle = 'rgba(229, 169, 60, 0.11)';
+      ctx.fillRect(0, RULER_HEIGHT, Math.min(w, playX), Math.max(0, h - RULER_HEIGHT));
+    }
     if (playX >= 0 && playX <= w) {
       ctx.strokeStyle = '#E5A93C';
       ctx.lineWidth = 1.8;
@@ -513,10 +549,11 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     }
 
     ctx.restore();
-  }, []);
+  }, [rebuildStaticBackground]);
 
-  // Redraw when props change
+  // Mark static offscreen background dirty ONLY when static data/viewport/controls change
   useEffect(() => {
+    bgDirtyRef.current = true;
     drawFrame();
   }, [
     drawFrame,
@@ -524,7 +561,6 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     height,
     normalizedPeaks,
     anchors,
-    currentTimeMs,
     beatWarpMode,
     loopEnabled,
     loopStartMs,
@@ -533,6 +569,11 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     effectivePxPerSec,
     effectiveScrollMs,
   ]);
+
+  // Redraw playhead overlay when static currentTimeMs changes (without rebuilding static bg!)
+  useEffect(() => {
+    drawFrame();
+  }, [drawFrame, currentTimeMs]);
 
   // Smooth 60 fps rAF loop during playback
   useEffect(() => {

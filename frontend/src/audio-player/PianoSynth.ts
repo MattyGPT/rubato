@@ -29,9 +29,11 @@ interface ActiveVoice {
   cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
-export const MAX_POLYPHONY = 48;
+export const MAX_POLYPHONY = 32;
 const VOICE_STEAL_FADE_SEC = 0.025;
 const SUSTAIN_THRESHOLD = 64;
+const HAMMER_NOISE_VOICE_LIMIT = 10;
+const SUB_OSC_VOICE_LIMIT = 16;
 
 /**
  * High-musicality pure Web Audio polyphonic grand piano synthesizer:
@@ -162,17 +164,35 @@ export class PianoSynth {
     airShelf.connect(dryGain);
     dryGain.connect(compressor);
 
-    // Sympathetic body warmth / subtle concert-room ambience (procedural stereo impulse)
+    // Lightweight dual-tap early-reflection warmth bus (0.01x CPU cost of stereo FFT ConvolverNode,
+    // preventing PipeWire/PulseAudio real-time audio-thread xruns on dense 250+ bar pieces).
     try {
-      const convolver = ctx.createConvolver();
-      convolver.buffer = this.createRoomImpulse(ctx, 0.85, 3.2);
-      const wetGain = ctx.createGain();
-      wetGain.gain.value = 0.16;
-      airShelf.connect(convolver);
-      convolver.connect(wetGain);
-      wetGain.connect(compressor);
+      if (typeof ctx.createDelay === 'function') {
+        const tapA = ctx.createDelay(0.1);
+        tapA.delayTime.value = 0.023;
+        const tapB = ctx.createDelay(0.1);
+        tapB.delayTime.value = 0.037;
+
+        const warmthFilter = ctx.createBiquadFilter();
+        warmthFilter.type = 'lowpass';
+        warmthFilter.frequency.value = 1850;
+        warmthFilter.Q.value = 0.7;
+
+        const tapAGain = ctx.createGain();
+        tapAGain.gain.value = 0.09;
+        const tapBGain = ctx.createGain();
+        tapBGain.gain.value = 0.07;
+
+        airShelf.connect(tapA);
+        airShelf.connect(tapB);
+        tapA.connect(tapAGain);
+        tapB.connect(tapBGain);
+        tapAGain.connect(warmthFilter);
+        tapBGain.connect(warmthFilter);
+        warmthFilter.connect(compressor);
+      }
     } catch {
-      // Fallback cleanly without convolver if unsupported in mock AudioContext
+      // Fallback cleanly without delay warmth bus if unsupported in mock AudioContext
     }
 
     compressor.connect(this.outputNode);
@@ -199,26 +219,6 @@ export class PianoSynth {
       data[i] = white * env;
     }
     return buffer;
-  }
-
-  private createRoomImpulse(ctx: AudioContext, durationSec: number, decay: number): AudioBuffer {
-    const length = Math.max(512, Math.floor(ctx.sampleRate * durationSec));
-    const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
-    let seed = 0x51a97f3b;
-    for (let ch = 0; ch < 2; ch++) {
-      const data = impulse.getChannelData(ch);
-      let lp = 0;
-      for (let i = 0; i < length; i++) {
-        seed = (seed * 1664525 + 1013904223) >>> 0;
-        const white = (seed / 0xffffffff) * 2 - 1;
-        // One-pole lowpass so room tail sounds warm like wood & felt, not metallic
-        lp = lp * 0.72 + white * 0.28;
-        const t = i / length;
-        const env = Math.pow(1 - t, decay) * (1 - Math.exp(-i / 180));
-        data[i] = lp * env;
-      }
-    }
-    return impulse;
   }
 
   /**
@@ -491,18 +491,26 @@ export class PianoSynth {
     oscA.detune.setValueAtTime(this.centsOffset - detuneSpreadCents, startSec);
     oscB.detune.setValueAtTime(this.centsOffset + detuneSpreadCents, startSec);
 
-    // Subtle warm pure fundamental sine reinforcement for singing piano core
-    const oscSub = ctx.createOscillator();
-    oscSub.type = 'sine';
-    oscSub.frequency.setValueAtTime(baseFreq, startSec);
-    oscSub.detune.setValueAtTime(this.centsOffset, startSec);
+    const currentVoiceCount = this.voices.size;
+    const includeSubOsc = currentVoiceCount < SUB_OSC_VOICE_LIMIT;
+    const includeHammerNoise = currentVoiceCount < HAMMER_NOISE_VOICE_LIMIT;
+
+    // Subtle warm pure fundamental sine reinforcement (folded when >= 16 voices active to keep node budget lean)
+    let oscSub: OscillatorNode | undefined;
+    let subGain: GainNode | undefined;
+    if (includeSubOsc) {
+      oscSub = ctx.createOscillator();
+      oscSub.type = 'sine';
+      oscSub.frequency.setValueAtTime(baseFreq, startSec);
+      oscSub.detune.setValueAtTime(this.centsOffset, startSec);
+      subGain = ctx.createGain();
+      subGain.gain.value = clampedMidi < 48 ? 0.28 : 0.18;
+    }
 
     const oscAGain = ctx.createGain();
     const oscBGain = ctx.createGain();
-    const subGain = ctx.createGain();
-    oscAGain.gain.value = 0.44;
-    oscBGain.gain.value = 0.42;
-    subGain.gain.value = clampedMidi < 48 ? 0.28 : 0.18;
+    oscAGain.gain.value = includeSubOsc ? 0.44 : 0.52;
+    oscBGain.gain.value = includeSubOsc ? 0.42 : 0.5;
 
     // Velocity-mapped low-pass filter (bright hammer attack -> warm sustained string)
     const filter = ctx.createBiquadFilter();
@@ -557,17 +565,19 @@ export class PianoSynth {
     // Connect oscillators -> filter -> ampGain -> hand bus
     oscA.connect(oscAGain);
     oscB.connect(oscBGain);
-    oscSub.connect(subGain);
     oscAGain.connect(filter);
     oscBGain.connect(filter);
-    subGain.connect(filter);
+    if (oscSub && subGain) {
+      oscSub.connect(subGain);
+      subGain.connect(filter);
+    }
     filter.connect(ampGain);
 
     const targetBus = hand === 'RH' ? this.rhGainNode : this.lhGainNode;
     ampGain.connect(targetBus);
 
-    // Soft hammer felt transient burst
-    if (this.noiseBuffer) {
+    // Soft hammer felt transient burst (skipped under dense >= 10-voice load to prevent audio xruns)
+    if (this.noiseBuffer && includeHammerNoise) {
       const hammerSrc = ctx.createBufferSource();
       hammerSrc.buffer = this.noiseBuffer;
 
@@ -589,12 +599,12 @@ export class PianoSynth {
 
     oscA.start(startSec);
     oscB.start(startSec);
-    oscSub.start(startSec);
+    oscSub?.start(startSec);
 
     const naturalStopSec = startSec + ringDecaySec + 0.08;
     oscA.stop(naturalStopSec);
     oscB.stop(naturalStopSec);
-    oscSub.stop(naturalStopSec);
+    oscSub?.stop(naturalStopSec);
 
     const voice: ActiveVoice = {
       voiceKey,

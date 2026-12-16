@@ -419,6 +419,7 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
         release: makeParam(0.14),
       }),
       createStereoPanner: () => ({ ...makeNode(), pan: makeParam(0) }),
+      createDelay: () => ({ ...makeNode(), delayTime: makeParam(0) }),
       createConvolver: () => ({ ...makeNode(), buffer: null }),
       createPeriodicWave: () => ({}),
       createBuffer: (ch: number, len: number, sr: number) => ({
@@ -645,7 +646,7 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     engine.dispose();
   });
 
-  it('handles a 260-measure / 2,600-note dense pedaled score in < 50 ms across 200 scheduler ticks and enforces <= 48 active voices', () => {
+  it('handles a 260-measure / 2,600-note dense pedaled score in < 50 ms across 200 scheduler ticks and enforces <= 32 active voices', () => {
     // Reusable running mock AudioContext with controllable hardware clock
     let ctxTime = 0;
     const makeParam = (initial = 1) => ({
@@ -686,6 +687,7 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
         release: makeParam(0.12),
       }),
       createStereoPanner: () => ({ ...makeNode(), pan: makeParam(0) }),
+      createDelay: () => ({ ...makeNode(), delayTime: makeParam(0) }),
       createConvolver: () => ({ ...makeNode(), buffer: null }),
       createPeriodicWave: () => ({}),
       createBuffer: (ch: number, len: number, sr: number) => ({
@@ -730,7 +732,7 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
       maxObservedVoices = Math.max(maxObservedVoices, synth.getActiveVoiceCount());
     }
     expect(maxObservedVoices).toBeLessThanOrEqual(MAX_POLYPHONY);
-    expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(48);
+    expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(32);
 
     // Also test PlaybackEngine's exact scheduling pattern: noteOn + future ignoreSustain=true noteOff
     synth.allNotesOff(true);
@@ -740,7 +742,7 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
       const startSec = 10 + i * 0.01;
       synth.noteOn(key, 36 + (i % 60), 90, i % 2 === 0 ? 'RH' : 'LH', startSec, 6.0);
       synth.noteOff(key, startSec + 6.0, true);
-      expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(48);
+      expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(32);
     }
     synth.dispose();
 
@@ -904,8 +906,8 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
 
     // Prove O(1) cursor scheduler & O(N log P) loadProject stay well under 50 ms total
     expect(elapsedMs).toBeLessThan(50);
-    // Prove PianoSynth voice count never exceeds MAX_POLYPHONY (48) during dense pedaled playback
-    expect(maxEngineVoices).toBeLessThanOrEqual(48);
+    // Prove PianoSynth voice count never exceeds MAX_POLYPHONY (32) during dense pedaled playback
+    expect(maxEngineVoices).toBeLessThanOrEqual(32);
 
     // Verify O(log N + K) getActiveNotes() returns accurate sounding notes mid-song
     const midSongMs = engine.getScheduledNotes()[1300].onsetMs + 10;

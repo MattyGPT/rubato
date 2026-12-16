@@ -6,6 +6,7 @@ import {
   buildMeasurePlayheadAnchors,
   buildMeasureTimeSpans,
   findActiveMeasureForTimeMs,
+  findMeasureBoxAtPoint,
   interpolateMeasurePlayheadX,
   type SpatialMeasureBox,
   type SpatialNoteBox,
@@ -260,5 +261,27 @@ describe('Spatial-Temporal Score Playhead Sync', () => {
     const anchorsByMeasure = new Map([[1, m1Anchors], [2, []]]);
     expect(findActiveMeasureForTimeMs(1580, [m1Box, m2Box], spans, anchorsByMeasure)?.measureNumber).toBe(1);
     expect(findActiveMeasureForTimeMs(5200, [m1Box, m2Box], spans, anchorsByMeasure)?.measureNumber).toBe(2);
+  });
+
+  it('resolves clicked MeasureBox coordinates cleanly across systems and margins', () => {
+    const boxes: SpatialMeasureBox[] = [
+      { measureNumber: 1, x: 60, y: 120, w: 300, h: 110, beatsPerMeasure: 4 },
+      { measureNumber: 2, x: 360, y: 120, w: 280, h: 110, beatsPerMeasure: 4 },
+      { measureNumber: 3, x: 640, y: 120, w: 300, h: 110, beatsPerMeasure: 4 },
+      { measureNumber: 4, x: 60, y: 310, w: 300, h: 110, beatsPerMeasure: 4 },
+    ];
+
+    // Direct interior clicks
+    expect(findMeasureBoxAtPoint(200, 175, boxes)?.measureNumber).toBe(1);
+    expect(findMeasureBoxAtPoint(500, 150, boxes)?.measureNumber).toBe(2);
+    expect(findMeasureBoxAtPoint(780, 210, boxes)?.measureNumber).toBe(3);
+    expect(findMeasureBoxAtPoint(180, 360, boxes)?.measureNumber).toBe(4);
+
+    // Clicking slightly above staff on measure number / ledger line (within 14px padY)
+    expect(findMeasureBoxAtPoint(420, 110, boxes)?.measureNumber).toBe(2);
+
+    // Clicking outside page margins or in empty whitespace between systems returns null
+    expect(findMeasureBoxAtPoint(20, 175, boxes)).toBeNull();
+    expect(findMeasureBoxAtPoint(200, 270, boxes)).toBeNull();
   });
 });

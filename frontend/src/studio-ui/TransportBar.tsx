@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AudioWaveform,
@@ -19,10 +19,12 @@ import { useStudioStore } from '@/store/useStudioStore';
 
 export interface TransportBarProps {
   timeMap: TimeMap;
+  totalMeasures: number;
   detectedA4Hz: number;
   getPlayheadMs?: () => number;
   onTogglePlay: () => void;
   onStop: () => void;
+  onJumpToMeasure?: (measureNumber: number) => void;
 }
 
 const SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5];
@@ -38,16 +40,21 @@ function formatTimecode(ms: number): string {
 /**
  * Self-contained timecode LCD: updates DOM textContent via ref at ~15 Hz during playback
  * so TransportBar and RubatoStudioApp trigger ZERO React re-renders while playing.
+ * Clicking the Bar readout opens a quick "Jump to Bar #" input (Enter to jump & scroll).
  */
 const TransportTimecodeDisplay: React.FC<{
   isPlaying: boolean;
   timeMap: TimeMap;
+  totalMeasures: number;
   getPlayheadMs?: () => number;
-}> = React.memo(({ isPlaying, timeMap, getPlayheadMs }) => {
+  onJumpToMeasure?: (measureNumber: number) => void;
+}> = React.memo(({ isPlaying, timeMap, totalMeasures, getPlayheadMs, onJumpToMeasure }) => {
   const staticTimeMs = useStudioStore((s) => s.currentTimeMs);
   const timecodeRef = useRef<HTMLSpanElement | null>(null);
   const barBeatRef = useRef<HTMLSpanElement | null>(null);
   const bpmRef = useRef<HTMLSpanElement | null>(null);
+  const [isEditingBar, setIsEditingBar] = useState(false);
+  const [barDraft, setBarDraft] = useState('');
 
   const staticMb = timeMap.audioMsToMeasureBeat(staticTimeMs);
   const staticTcText = formatTimecode(staticTimeMs);
@@ -66,35 +73,29 @@ const TransportTimecodeDisplay: React.FC<{
     if (bpmRef.current && bpmRef.current.textContent !== staticBpmText) {
       bpmRef.current.textContent = staticBpmText;
     }
-  }, [isPlaying, staticTcText, staticBarText, staticBpmText]);
+  }, [isPlaying, isEditingBar, staticTcText, staticBarText, staticBpmText]);
 
   // Imperative ~15 Hz rAF readout while playing — zero React state updates
   useEffect(() => {
     if (!isPlaying || !getPlayheadMs) return;
     let rafId = 0;
     let lastDrawAt = -100;
-    let lastTc = '';
-    let lastBar = '';
-    let lastBpm = '';
 
     const updateReadout = (now: number) => {
       if (now - lastDrawAt >= 66) {
         lastDrawAt = now;
         const ms = getPlayheadMs();
         const tc = formatTimecode(ms);
-        if (tc !== lastTc && timecodeRef.current) {
-          lastTc = tc;
+        if (timecodeRef.current && timecodeRef.current.textContent !== tc) {
           timecodeRef.current.textContent = tc;
         }
         const mb = timeMap.audioMsToMeasureBeat(ms);
         const bar = `Bar ${mb.measureNumber}:${mb.beat.toFixed(1)}`;
-        if (bar !== lastBar && barBeatRef.current) {
-          lastBar = bar;
+        if (barBeatRef.current && barBeatRef.current.textContent !== bar) {
           barBeatRef.current.textContent = bar;
         }
         const bpm = `♩=${Math.round(timeMap.getTempoAtMs(ms))}`;
-        if (bpm !== lastBpm && bpmRef.current) {
-          lastBpm = bpm;
+        if (bpmRef.current && bpmRef.current.textContent !== bpm) {
           bpmRef.current.textContent = bpm;
         }
       }
@@ -105,6 +106,15 @@ const TransportTimecodeDisplay: React.FC<{
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, timeMap, getPlayheadMs]);
 
+  const commitBarJump = () => {
+    const parsed = Math.round(Number(barDraft));
+    setIsEditingBar(false);
+    if (Number.isFinite(parsed) && parsed >= 1 && onJumpToMeasure) {
+      const clamped = Math.max(1, Math.min(Math.max(1, totalMeasures), parsed));
+      onJumpToMeasure(clamped);
+    }
+  };
+
   return (
     <div
       className="flex items-center gap-2 rounded-md border border-[#2A2F3D] bg-[#0B0D11] px-2.5 py-1 font-mono-tabular text-[11px]"
@@ -114,9 +124,50 @@ const TransportTimecodeDisplay: React.FC<{
         {staticTcText}
       </span>
       <span className="text-[#2A2F3D]">|</span>
-      <span ref={barBeatRef} className="text-[#E5A93C]">
-        {staticBarText}
-      </span>
+      {isEditingBar ? (
+        <form
+          className="inline-flex items-center gap-1"
+          onSubmit={(e) => {
+            e.preventDefault();
+            commitBarJump();
+          }}
+        >
+          <span className="text-[#E5A93C]">Bar</span>
+          <input
+            autoFocus
+            type="number"
+            min={1}
+            max={Math.max(1, totalMeasures)}
+            data-testid="jump-to-bar-input"
+            aria-label="Jump to bar number"
+            value={barDraft}
+            onChange={(e) => setBarDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                setIsEditingBar(false);
+              }
+            }}
+            onBlur={() => setIsEditingBar(false)}
+            className="w-12 rounded border border-[#E5A93C] bg-[#171A21] px-1 py-0 text-center font-mono-tabular text-[11px] text-[#FCFBF7] focus:outline-none"
+          />
+        </form>
+      ) : (
+        <button
+          type="button"
+          data-testid="transport-bar-beat"
+          title={`Click to jump to any bar (1–${Math.max(1, totalMeasures)})`}
+          onClick={() => {
+            const curMs = getPlayheadMs ? getPlayheadMs() : staticTimeMs;
+            const curBar = timeMap.audioMsToMeasureBeat(curMs).measureNumber;
+            setBarDraft(String(curBar));
+            setIsEditingBar(true);
+          }}
+          className="text-[#E5A93C] hover:underline cursor-pointer"
+        >
+          <span ref={barBeatRef}>{staticBarText}</span>
+        </button>
+      )}
       <span className="hidden xl:inline text-[#2A2F3D]">|</span>
       <span ref={bpmRef} className="hidden xl:inline text-[#8E96AA]">
         {staticBpmText}
@@ -129,10 +180,12 @@ TransportTimecodeDisplay.displayName = 'TransportTimecodeDisplay';
 
 export const TransportBar: React.FC<TransportBarProps> = React.memo(({
   timeMap,
+  totalMeasures,
   detectedA4Hz,
   getPlayheadMs,
   onTogglePlay,
   onStop,
+  onJumpToMeasure,
 }) => {
   const isPlaying = useStudioStore((s) => s.isPlaying);
   const playbackRate = useStudioStore((s) => s.playbackRate);
@@ -231,11 +284,13 @@ export const TransportBar: React.FC<TransportBarProps> = React.memo(({
           </button>
         </div>
 
-        {/* Tabular Timecode & Bar:Beat LCD (isolated imperative 15 Hz updater) */}
+        {/* Tabular Timecode & Bar:Beat LCD (isolated imperative 15 Hz updater + Jump to Bar #) */}
         <TransportTimecodeDisplay
           isPlaying={isPlaying}
           timeMap={timeMap}
+          totalMeasures={totalMeasures}
           getPlayheadMs={getPlayheadMs}
+          onJumpToMeasure={onJumpToMeasure}
         />
 
         {/* Speed Selector */}

@@ -160,12 +160,68 @@ export function buildWebSocketUrl(path: string): string {
   return `ws://127.0.0.1:8765${normalized}${qs}`;
 }
 
+/**
+ * Format FastAPI / Pydantic error `detail` payloads cleanly for users
+ * (handles plain strings, HTTP 422 `[{ loc, msg }]` arrays, and object errors).
+ */
+export function formatApiErrorDetail(detail: unknown): string | null {
+  if (typeof detail === 'string') {
+    const trimmed = detail.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          const obj = item as { loc?: unknown; msg?: unknown; message?: unknown };
+          const msg =
+            typeof obj.msg === 'string'
+              ? obj.msg
+              : typeof obj.message === 'string'
+                ? obj.message
+                : null;
+          if (msg) {
+            if (Array.isArray(obj.loc) && obj.loc.length > 0) {
+              const locParts = obj.loc.map((seg) => String(seg));
+              const displayLoc =
+                locParts.length > 1 && locParts[0] === 'body'
+                  ? locParts.slice(1).join('.')
+                  : locParts.join('.');
+              return `${displayLoc}: ${msg}`;
+            }
+            return msg;
+          }
+        }
+        try {
+          return JSON.stringify(item);
+        } catch {
+          return String(item);
+        }
+      })
+      .filter((p) => p.length > 0);
+    return parts.length > 0 ? parts.join('; ') : null;
+  }
+  if (detail && typeof detail === 'object') {
+    const obj = detail as { message?: unknown; error?: unknown };
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return String(detail);
+    }
+  }
+  return null;
+}
+
 async function extractErrorDetail(res: Response): Promise<string> {
   try {
     const text = await res.text();
     try {
-      const parsed = JSON.parse(text) as { detail?: string };
-      if (parsed.detail) return parsed.detail;
+      const parsed = JSON.parse(text) as { detail?: unknown; message?: unknown };
+      const formatted = formatApiErrorDetail(parsed.detail ?? parsed.message);
+      if (formatted) return formatted;
     } catch {
       // Plain text error body
     }
