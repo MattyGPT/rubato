@@ -1,5 +1,6 @@
 """Rubato Stage 1 pluggable polyphonic piano AMT engine & model weight manager."""
 
+from .arrangement import reduce_to_playable_piano, transcribe_band_arrangement
 from .base import (
     PedalControlEvent,
     PerformanceData,
@@ -31,6 +32,7 @@ from .providers import (
     decode_transkun_posteriors,
     export_transkun_to_onnx,
 )
+from .stems import SeparatedStems, is_demucs_available, separate_band_stems
 from .weights import (
     DEFAULT_MODEL_ARTIFACTS,
     ModelArtifactSpec,
@@ -80,6 +82,7 @@ __all__ = [
     "RawBeatDetection",
     "RemoteHttpTranscriptionProvider",
     "RemoteTranscriptionConfig",
+    "SeparatedStems",
     "SpectralBaselineProvider",
     "TimeRangeMs",
     "TranscriptionOptions",
@@ -98,8 +101,12 @@ __all__ = [
     "export_transkun_to_onnx",
     "get_provider_registry",
     "get_weight_manager",
+    "is_demucs_available",
     "make_run_id",
+    "reduce_to_playable_piano",
     "select_onnx_execution_providers",
+    "separate_band_stems",
+    "transcribe_band_arrangement",
     "utc_now_iso",
     "verify_sha256",
 ]

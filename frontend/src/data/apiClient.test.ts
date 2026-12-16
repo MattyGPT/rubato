@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildApiUrl,
   buildAuthHeaders,
   buildWebSocketUrl,
   formatApiErrorDetail,
   getAuthToken,
+  transcribeAndEngraveProjectApi,
 } from './apiClient';
 
 describe('apiClient PlatformBridge, Bearer Auth & FastAPI Error Formatting', () => {
@@ -56,5 +57,42 @@ describe('apiClient PlatformBridge, Bearer Auth & FastAPI Error Formatting', () 
     expect(formatApiErrorDetail({ message: 'Structured object error' })).toBe(
       'Structured object error',
     );
+  });
+
+  it('sends arrangement_mode in FormData uploads and arrangementMode in JSON take transcription calls', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return new Response(JSON.stringify({ project: {}, metrics: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      // 1. Multipart FormData file upload path
+      const fakeFile = new File([new Uint8Array([1, 2, 3])], 'ost.wav', { type: 'audio/wav' });
+      await transcribeAndEngraveProjectApi('proj_ost', {
+        file: fakeFile,
+        arrangementMode: 'band_piano_reduction',
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].init?.body).toBeInstanceOf(FormData);
+      const fd = calls[0].init?.body as FormData;
+      expect(fd.get('arrangement_mode')).toBe('band_piano_reduction');
+
+      // 2. JSON takeId transcription path
+      await transcribeAndEngraveProjectApi('proj_ost', {
+        takeId: 'take_01',
+        arrangementMode: 'band_piano_reduction',
+      });
+      expect(calls).toHaveLength(2);
+      const parsedBody = JSON.parse(String(calls[1].init?.body)) as Record<string, unknown>;
+      expect(parsedBody.takeId).toBe('take_01');
+      expect(parsedBody.arrangementMode).toBe('band_piano_reduction');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

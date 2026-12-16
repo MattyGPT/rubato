@@ -162,6 +162,8 @@ function parseTelemetryMessage(raw: Record<string, unknown>, prev: LiveTelemetry
 export const StudioRecordView: React.FC = () => {
   const activeProject = useStudioStore((s) => s.activeProject);
   const backendConnected = useStudioStore((s) => s.backendConnected);
+  const arrangementMode = useStudioStore((s) => s.arrangementMode);
+  const setArrangementMode = useStudioStore((s) => s.setArrangementMode);
   const setMode = useStudioStore((s) => s.setMode);
   const pushToast = useStudioStore((s) => s.pushToast);
   const replaceActiveProject = useStudioStore((s) => s.replaceActiveProject);
@@ -519,6 +521,7 @@ export const StudioRecordView: React.FC = () => {
             takeId: opts.takeId ?? null,
             providerId: selectedProviderId === 'auto' ? null : selectedProviderId,
             allowFallback: true,
+            arrangementMode,
           });
           replaceActiveProject(res.project);
           setIsTranscribing(false);
@@ -526,7 +529,7 @@ export const StudioRecordView: React.FC = () => {
           pushToast(
             'success',
             `Transcribed & engraved (${res.metrics.noteCount} notes · ${res.metrics.measureCount} bars)`,
-            `Engine: ${res.metrics.actualProviderId} · A4 ${res.metrics.detectedA4Hz.toFixed(1)} Hz`,
+            `${arrangementMode === 'band_piano_reduction' ? 'Band / OST → Piano · ' : ''}Engine: ${res.metrics.actualProviderId} · A4 ${res.metrics.detectedA4Hz.toFixed(1)} Hz`,
           );
           return;
         }
@@ -552,6 +555,7 @@ export const StudioRecordView: React.FC = () => {
       activeProject.manifest.projectId,
       activeProject.score.measures.length,
       selectedProviderId,
+      arrangementMode,
       replaceActiveProject,
       setMode,
       pushToast,
@@ -1400,6 +1404,43 @@ export const StudioRecordView: React.FC = () => {
                 </option>
               ))}
             </select>
+
+            {/* Compact Source Mode Toggle: Solo Piano vs Band / OST -> Playable Piano */}
+            <div
+              className="flex items-center justify-between gap-2 pt-0.5"
+              title="Strips drums & separates bass/melody into a playable 2-hand piano arrangement (great for rock/game OSTs)"
+            >
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                Source Mode
+              </span>
+              <div className="inline-flex items-center rounded-md border border-[#2A2F3D] bg-[#101217] p-0.5 text-[10px]">
+                <button
+                  type="button"
+                  data-testid="source-mode-solo-btn"
+                  onClick={() => setArrangementMode('solo_piano')}
+                  className={`rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                    arrangementMode === 'solo_piano'
+                      ? 'bg-[#E5A93C] text-[#101217] font-semibold'
+                      : 'text-[#8E96AA] hover:text-[#FCFBF7]'
+                  }`}
+                >
+                  Solo Piano
+                </button>
+                <button
+                  type="button"
+                  data-testid="source-mode-band-btn"
+                  title="Strips drums & separates bass/melody into a playable 2-hand piano arrangement (great for rock/game OSTs)"
+                  onClick={() => setArrangementMode('band_piano_reduction')}
+                  className={`rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                    arrangementMode === 'band_piano_reduction'
+                      ? 'bg-[#3DB8A8] text-[#101217] font-semibold'
+                      : 'text-[#8E96AA] hover:text-[#FCFBF7]'
+                  }`}
+                >
+                  Band / OST → Piano
+                </button>
+              </div>
+            </div>
 
             {!activeProviderSummary?.available && missingArtifacts.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">

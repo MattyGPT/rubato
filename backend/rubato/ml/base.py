@@ -62,6 +62,7 @@ class TranscriptionOptions:
     frame_threshold: float = 0.3
     min_note_duration_ms: float = 40.0
     allow_fallback: bool = False
+    arrangement_mode: str = "solo_piano"
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -98,23 +99,27 @@ class TranscriptionRunResult:
     pitch_normalized: bool
     requested_provider_id: str
     actual_provider_id: str
+    arrangement_metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        metrics: dict[str, Any] = {
+            "audioDurationMs": round(self.audio_duration_ms, 2),
+            "elapsedSec": round(self.elapsed_sec, 4),
+            "realTimeFactor": round(self.real_time_factor, 4),
+            "detectedA4Hz": self.detected_a4_hz,
+            "centsOffsetFrom440": self.cents_offset_from_440,
+            "pitchNormalized": self.pitch_normalized,
+            "requestedProviderId": self.requested_provider_id,
+            "actualProviderId": self.actual_provider_id,
+            "noteCount": len(self.performance.notes),
+            "pedalEventCount": len(self.performance.pedal_events),
+            "beatCount": len(self.performance.raw_beats),
+        }
+        if self.arrangement_metadata:
+            metrics.update(self.arrangement_metadata)
         return {
             "performance": self.performance.model_dump(by_alias=True, exclude_none=True),
-            "metrics": {
-                "audioDurationMs": round(self.audio_duration_ms, 2),
-                "elapsedSec": round(self.elapsed_sec, 4),
-                "realTimeFactor": round(self.real_time_factor, 4),
-                "detectedA4Hz": self.detected_a4_hz,
-                "centsOffsetFrom440": self.cents_offset_from_440,
-                "pitchNormalized": self.pitch_normalized,
-                "requestedProviderId": self.requested_provider_id,
-                "actualProviderId": self.actual_provider_id,
-                "noteCount": len(self.performance.notes),
-                "pedalEventCount": len(self.performance.pedal_events),
-                "beatCount": len(self.performance.raw_beats),
-            },
+            "metrics": metrics,
         }
 
 
@@ -310,6 +315,17 @@ class TranscriptionProviderRegistry:
             else provider_id
         )
         opts = options or TranscriptionOptions()
+        if opts.arrangement_mode == "band_piano_reduction":
+            from .arrangement import transcribe_band_arrangement
+
+            return transcribe_band_arrangement(
+                Path(audio_path),
+                self,
+                opts,
+                requested_provider_id=provider_id,
+                progress_cb=progress_cb,
+            )
+
         provider = self.resolve_provider(requested_id, allow_fallback=opts.allow_fallback)
 
         samples, sr = load_audio_file(Path(audio_path))

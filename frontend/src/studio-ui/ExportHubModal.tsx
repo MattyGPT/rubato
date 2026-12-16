@@ -14,6 +14,7 @@ import {
   apiBlob,
   apiFetch,
   saveBlobViaBridgeOrBrowser,
+  transcribeAndEngraveApi,
   type RubatoFileFilter,
 } from '@/data/apiClient';
 import { compileScoreToMei } from '@/score-engine/meiCompiler';
@@ -42,6 +43,9 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
 }) => {
   const activeProject = useStudioStore((s) => s.activeProject);
   const backendConnected = useStudioStore((s) => s.backendConnected);
+  const arrangementMode = useStudioStore((s) => s.arrangementMode);
+  const setArrangementMode = useStudioStore((s) => s.setArrangementMode);
+  const setMode = useStudioStore((s) => s.setMode);
   const pushToast = useStudioStore((s) => s.pushToast);
   const replaceActiveProject = useStudioStore((s) => s.replaceActiveProject);
 
@@ -51,6 +55,7 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
   const [audioStem, setAudioStem] = useState<'blend' | 'synth' | 'original'>('blend');
   const [audioRate, setAudioRate] = useState<number>(1.0);
   const [busyFormat, setBusyFormat] = useState<string | null>(null);
+  const [isImportingAudio, setIsImportingAudio] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!open) return null;
@@ -97,7 +102,36 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
 
   const handleImportFile = async (file: File) => {
     const ext = file.name.toLowerCase().split('.').pop() ?? '';
+    const isAudioFile = ['wav', 'flac', 'mp3', 'm4a', 'ogg', 'aac', 'opus'].includes(ext);
+
     if (backendConnected) {
+      if (isAudioFile) {
+        setIsImportingAudio(true);
+        try {
+          const res = await transcribeAndEngraveApi(activeProject.manifest.projectId, {
+            file,
+            arrangementMode,
+            allowFallback: true,
+          });
+          replaceActiveProject(res.project);
+          setMode('score');
+          pushToast(
+            'success',
+            `Transcribed "${file.name}" (${res.metrics.noteCount} notes · ${res.metrics.measureCount} bars)`,
+            arrangementMode === 'band_piano_reduction'
+              ? `Band / OST → Piano · Engine: ${res.metrics.actualProviderId}`
+              : `Solo Piano · Engine: ${res.metrics.actualProviderId}`,
+          );
+          onClose();
+          return;
+        } catch (err) {
+          pushToast('error', `Failed to transcribe "${file.name}"`, String(err));
+          return;
+        } finally {
+          setIsImportingAudio(false);
+        }
+      }
+
       const endpoint =
         ext === 'musicxml' || ext === 'mxl' || ext === 'xml'
           ? '/api/projects/import/musicxml'
@@ -461,6 +495,44 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
                 Drop or select `.wav`, `.flac`, `.mp3`, `.musicxml`, `.mxl`, `.mid`, or `.pscribe`
                 files to open directly in Rubato.
               </p>
+
+              {/* Audio Source Mode Toggle (Solo Piano vs Band / Game-OST -> Playable Piano) */}
+              <div
+                className="mt-4 flex flex-col items-center gap-1.5"
+                title="Strips drums & separates bass/melody into a playable 2-hand piano arrangement (great for rock/game OSTs)"
+              >
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8E96AA]">
+                  Audio Source Mode
+                </span>
+                <div className="inline-flex items-center rounded-md border border-[#2A2F3D] bg-[#14171E] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    data-testid="export-hub-source-mode-solo-btn"
+                    onClick={() => setArrangementMode('solo_piano')}
+                    className={`rounded px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+                      arrangementMode === 'solo_piano'
+                        ? 'bg-[#E5A93C] text-[#101217] font-semibold'
+                        : 'text-[#8E96AA] hover:text-[#FCFBF7]'
+                    }`}
+                  >
+                    Solo Piano
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="export-hub-source-mode-band-btn"
+                    title="Strips drums & separates bass/melody into a playable 2-hand piano arrangement (great for rock/game OSTs)"
+                    onClick={() => setArrangementMode('band_piano_reduction')}
+                    className={`rounded px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+                      arrangementMode === 'band_piano_reduction'
+                        ? 'bg-[#3DB8A8] text-[#101217] font-semibold'
+                        : 'text-[#8E96AA] hover:text-[#FCFBF7]'
+                    }`}
+                  >
+                    Band / OST → Piano
+                  </button>
+                </div>
+              </div>
+
               <input
                 ref={fileInputRef}
                 type="file"
@@ -473,10 +545,11 @@ export const ExportHubModal: React.FC<ExportHubModalProps> = ({
               />
               <button
                 type="button"
+                disabled={isImportingAudio}
                 onClick={() => fileInputRef.current?.click()}
-                className="mt-4 rounded-md bg-[#E5A93C] px-4 py-2 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] cursor-pointer"
+                className="mt-4 rounded-md bg-[#E5A93C] px-4 py-2 text-xs font-semibold text-[#101217] hover:bg-[#EEB752] disabled:opacity-50 cursor-pointer"
               >
-                Select File to Import…
+                {isImportingAudio ? 'Transcribing Audio…' : 'Select File to Import…'}
               </button>
             </div>
           )}

@@ -19,7 +19,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import Field
 
 from rubato.audio.importer import import_audio_file
-from rubato.ml import TranscriptionOptions, get_provider_registry
+from rubato.ml import TranscriptionOptions, get_provider_registry, transcribe_band_arrangement
 from rubato.schema import (
     AudioMetadata,
     BeatAnchor,
@@ -139,6 +139,8 @@ async def transcribe_and_engrave_project(
     provider_id: str | None = Form(default=None),
     allow_fallback: bool = Form(default=True),
     a4_hz_override: float | None = Form(default=None),
+    arrangement_mode: str | None = Form(default=None),
+    arrangement_mode_camel: str | None = Form(default=None, alias="arrangementMode"),
 ) -> dict[str, Any]:
     """Chain Stage 0 (audio take) -> Stage 1 (AMT) -> Stage 2 (Musicality) -> Layer 3 Score.
 
@@ -176,6 +178,20 @@ async def transcribe_and_engrave_project(
             if a4_hz_override is None:
                 raw_a4 = body_json.get("a4HzOverride") or body_json.get("a4_hz_override")
                 a4_hz_override = float(raw_a4) if raw_a4 is not None else None
+            if arrangement_mode is None and arrangement_mode_camel is None:
+                raw_mode = body_json.get("arrangementMode") or body_json.get("arrangement_mode")
+                if isinstance(raw_mode, str):
+                    arrangement_mode = raw_mode
+
+    effective_mode = (arrangement_mode or arrangement_mode_camel or "solo_piano").strip().lower()
+    if effective_mode not in ("solo_piano", "band_piano_reduction"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid arrangement_mode {effective_mode!r}. "
+                f"Must be 'solo_piano' or 'band_piano_reduction'."
+            ),
+        )
 
     t0 = time.perf_counter()
     audio_meta = bundle.audio_meta
@@ -242,31 +258,43 @@ async def transcribe_and_engrave_project(
             )
         resolved_take_id = selected.take_id
 
-    # Stage 1: Polyphonic Piano AMT (auto-selecting best available provider when omitted)
+    # Stage 1: Polyphonic Piano AMT (or Band/OST -> Playable Piano Arrangement)
     reg = get_provider_registry()
-    chosen_provider_id = _select_best_provider_id(reg, provider_id)
     opts = TranscriptionOptions(
         a4_hz_override=a4_hz_override,
         allow_fallback=allow_fallback,
+        arrangement_mode=effective_mode,
     )
-    try:
-        run_result = await asyncio.to_thread(reg.transcribe, audio_path, chosen_provider_id, opts)
-    except Exception:
-        if not allow_fallback or chosen_provider_id == "local_spectral_baseline":
-            raise
-        run_result = None
-        last_exc: Exception | None = None
-        for fb_id in ("local_basic_pitch", "local_spectral_baseline"):
-            if fb_id == chosen_provider_id:
-                continue
-            try:
-                run_result = await asyncio.to_thread(reg.transcribe, audio_path, fb_id, opts)
-                break
-            except Exception as fb_exc:
-                last_exc = fb_exc
-        if run_result is None:
-            assert last_exc is not None
-            raise last_exc from None
+    if effective_mode == "band_piano_reduction":
+        run_result = await asyncio.to_thread(
+            transcribe_band_arrangement,
+            audio_path,
+            reg,
+            opts,
+            requested_provider_id=provider_id,
+        )
+    else:
+        chosen_provider_id = _select_best_provider_id(reg, provider_id)
+        try:
+            run_result = await asyncio.to_thread(
+                reg.transcribe, audio_path, chosen_provider_id, opts
+            )
+        except Exception:
+            if not allow_fallback or chosen_provider_id == "local_spectral_baseline":
+                raise
+            run_result = None
+            last_exc: Exception | None = None
+            for fb_id in ("local_basic_pitch", "local_spectral_baseline"):
+                if fb_id == chosen_provider_id:
+                    continue
+                try:
+                    run_result = await asyncio.to_thread(reg.transcribe, audio_path, fb_id, opts)
+                    break
+                except Exception as fb_exc:
+                    last_exc = fb_exc
+            if run_result is None:
+                assert last_exc is not None
+                raise last_exc from None
 
     # Stage 2: Offline Musicality & Quantization -> Layer 2 + Layer 3
     params = bundle.musicality.params if bundle.musicality is not None else MusicalityParams()
@@ -311,19 +339,24 @@ async def transcribe_and_engrave_project(
     audio_url = f"/api/projects/{project_id}/audio/{resolved_take_id}" if resolved_take_id else None
     peaks_url = f"/api/projects/{project_id}/peaks/{resolved_take_id}" if resolved_take_id else None
 
+    metrics: dict[str, Any] = {
+        "stage1ElapsedSec": round(run_result.elapsed_sec, 4),
+        "stage1Rtf": round(run_result.real_time_factor, 4),
+        "stage2ElapsedSec": round(stage2_sec, 4),
+        "totalElapsedSec": round(time.perf_counter() - t0, 4),
+        "actualProviderId": run_result.actual_provider_id,
+        "detectedA4Hz": run_result.detected_a4_hz,
+        "noteCount": len(run_result.performance.notes),
+        "measureCount": len(score.measures),
+        "arrangementMode": effective_mode,
+    }
+    if run_result.arrangement_metadata:
+        metrics.update(run_result.arrangement_metadata)
+
     return {
         "project": updated.model_dump(by_alias=True, exclude_none=True),
         "takeId": resolved_take_id,
         "audioUrl": audio_url,
         "peaksUrl": peaks_url,
-        "metrics": {
-            "stage1ElapsedSec": round(run_result.elapsed_sec, 4),
-            "stage1Rtf": round(run_result.real_time_factor, 4),
-            "stage2ElapsedSec": round(stage2_sec, 4),
-            "totalElapsedSec": round(time.perf_counter() - t0, 4),
-            "actualProviderId": run_result.actual_provider_id,
-            "detectedA4Hz": run_result.detected_a4_hz,
-            "noteCount": len(run_result.performance.notes),
-            "measureCount": len(score.measures),
-        },
+        "metrics": metrics,
     }

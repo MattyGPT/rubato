@@ -45,6 +45,7 @@ def test_dependency_probe_and_strict_allowlist_and_approval_guards(tmp_path: Pat
         http_transport=httpx.MockTransport(ollama_handler),
         transkun_available_fn=lambda: False,
         basic_pitch_available_fn=lambda: True,
+        demucs_available_fn=lambda: False,
         ffmpeg_which_fn=lambda _name: "/usr/bin/ffmpeg",
     )
 
@@ -67,7 +68,16 @@ def test_dependency_probe_and_strict_allowlist_and_approval_guards(tmp_path: Pat
     body = probe.json()
     assert body["allRecommendedReady"] is False
     by_id = {d["id"]: d for d in body["dependencies"]}
-    assert set(by_id.keys()) == {"transkun_v2", "basic_pitch_onnx", "ffmpeg", "ollama_llm"}
+    assert set(by_id.keys()) == {
+        "transkun_v2",
+        "basic_pitch_onnx",
+        "ffmpeg",
+        "demucs_stems",
+        "ollama_llm",
+    }
+    assert by_id["demucs_stems"]["recommended"] is False
+    assert by_id["demucs_stems"]["installed"] is False
+    assert by_id["demucs_stems"]["canAutoInstall"] is True
     assert by_id["transkun_v2"]["installed"] is False
     assert by_id["transkun_v2"]["canAutoInstall"] is True
     assert by_id["basic_pitch_onnx"]["installed"] is True
@@ -109,6 +119,7 @@ def test_dependency_install_jobs_basic_pitch_transkun_and_ollama(tmp_path: Path)
     )
 
     transkun_state = {"installed": False}
+    demucs_state = {"installed": False}
     seen_cmds: list[list[str]] = []
     seen_pulls: list[dict] = []
 
@@ -122,9 +133,13 @@ def test_dependency_install_jobs_basic_pitch_transkun_and_ollama(tmp_path: Path)
 
     def fake_subprocess(cmd: list[str], on_line: Callable[[str], None]) -> int:
         seen_cmds.append(cmd)
-        on_line("Downloading torch-2.15.0+cpu...")
-        on_line("Installed transkun==2.0.1")
-        transkun_state["installed"] = True
+        if "demucs" in cmd:
+            on_line("Installed demucs==4.0.1")
+            demucs_state["installed"] = True
+        else:
+            on_line("Downloading torch-2.15.0+cpu...")
+            on_line("Installed transkun==2.0.1")
+            transkun_state["installed"] = True
         return 0
 
     def fake_ollama(request: httpx.Request) -> httpx.Response:
@@ -148,6 +163,7 @@ def test_dependency_install_jobs_basic_pitch_transkun_and_ollama(tmp_path: Path)
         basic_pitch_downloader=fake_bp_download,
         transkun_available_fn=lambda: transkun_state["installed"],
         basic_pitch_available_fn=lambda: True,
+        demucs_available_fn=lambda: demucs_state["installed"],
         ffmpeg_which_fn=lambda _name: "/usr/bin/ffmpeg",
     )
 
@@ -199,3 +215,18 @@ def test_dependency_install_jobs_basic_pitch_transkun_and_ollama(tmp_path: Path)
     assert ol_done["status"] == "succeeded"
     assert ol_done["progressPct"] == 100.0
     assert seen_pulls == [{"name": "qwen2.5:7b", "stream": True}]
+
+    # 4. demucs_stems venv-isolated optional install job (never passes --upgrade)
+    r_dm = client.post(
+        "/api/system/dependencies/install",
+        headers=headers,
+        json={"dependencyId": "demucs_stems", "approve": True},
+    )
+    assert r_dm.status_code == 202
+    dm_done = _wait_for_job(client, headers, r_dm.json()["jobId"])
+    assert dm_done["status"] == "succeeded"
+    assert dm_done["progressPct"] == 100.0
+    assert len(seen_cmds) == 2
+    assert "demucs" in seen_cmds[1]
+    assert "--upgrade" not in seen_cmds[1]
+    assert "-U" not in seen_cmds[1]

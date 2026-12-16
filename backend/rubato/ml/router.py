@@ -134,8 +134,20 @@ async def transcribe_audio_endpoint(
     frame_threshold: float = Form(default=0.3),
     min_note_duration_ms: float = Form(default=40.0),
     allow_fallback: bool = Form(default=True),
+    arrangement_mode: str | None = Form(default=None),
+    arrangement_mode_camel: str | None = Form(default=None, alias="arrangementMode"),
 ) -> dict[str, Any]:
     """Transcribe an uploaded audio recording into canonical Layer 1 PerformanceTranscription."""
+    effective_mode = (arrangement_mode or arrangement_mode_camel or "solo_piano").strip().lower()
+    if effective_mode not in ("solo_piano", "band_piano_reduction"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid arrangement_mode {effective_mode!r}. "
+                f"Must be 'solo_piano' or 'band_piano_reduction'."
+            ),
+        )
+
     suffix = Path(file.filename or "audio.flac").suffix or ".flac"
     fd, tmp_in = tempfile.mkstemp(prefix="rubato_amt_", suffix=suffix)
     try:
@@ -154,6 +166,7 @@ async def transcribe_audio_endpoint(
             frame_threshold=frame_threshold,
             min_note_duration_ms=min_note_duration_ms,
             allow_fallback=allow_fallback,
+            arrangement_mode=effective_mode,
         )
         reg = get_provider_registry()
         result = await asyncio.to_thread(

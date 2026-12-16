@@ -122,14 +122,16 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = ({
 
   const handleInstallOne = useCallback(
     async (dep: DependencyStatus) => {
-      const installId: 'transkun_v2' | 'basic_pitch_onnx' | 'ollama_model' | null =
+      const installId: 'transkun_v2' | 'basic_pitch_onnx' | 'ollama_model' | 'demucs_stems' | null =
         dep.id === 'transkun_v2'
           ? 'transkun_v2'
           : dep.id === 'basic_pitch_onnx'
             ? 'basic_pitch_onnx'
-            : dep.id === 'ollama_llm' || dep.id === 'ollama_model'
-              ? 'ollama_model'
-              : null;
+            : dep.id === 'demucs_stems'
+              ? 'demucs_stems'
+              : dep.id === 'ollama_llm' || dep.id === 'ollama_model'
+                ? 'ollama_model'
+                : null;
       if (!installId) return;
 
       try {

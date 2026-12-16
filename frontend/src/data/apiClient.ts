@@ -760,10 +760,12 @@ export async function downloadMlWeightApi(artifactId: string): Promise<Record<st
 // Safe Allowlisted System Dependency & Local AI Model Auto-Installer
 // ---------------------------------------------------------------------------
 
+export type ArrangementMode = 'solo_piano' | 'band_piano_reduction';
+
 export interface DependencyStatus {
   id: string;
   name: string;
-  category: 'transcription' | 'audio' | 'llm';
+  category: 'transcription' | 'audio' | 'llm' | 'stems' | string;
   recommended: boolean;
   installed: boolean;
   canAutoInstall: boolean;
@@ -797,7 +799,8 @@ export async function getSystemDependenciesApi(): Promise<SystemDependenciesResp
   const dependencies: DependencyStatus[] = rawDeps.map((d) => ({
     id: String(d.id ?? ''),
     name: String(d.name ?? d.id ?? ''),
-    category: (d.category === 'audio' || d.category === 'llm' ? d.category : 'transcription') as DependencyStatus['category'],
+    category:
+      typeof d.category === 'string' && d.category.trim() ? d.category.trim() : 'transcription',
     recommended: Boolean(d.recommended),
     installed: Boolean(d.installed),
     canAutoInstall: Boolean(d.canAutoInstall ?? d.can_auto_install),
@@ -816,8 +819,14 @@ export async function getSystemDependenciesApi(): Promise<SystemDependenciesResp
   };
 }
 
+export type InstallableDependencyId =
+  | 'transkun_v2'
+  | 'basic_pitch_onnx'
+  | 'ollama_model'
+  | 'demucs_stems';
+
 export async function startDependencyInstallApi(payload: {
-  dependencyId: 'transkun_v2' | 'basic_pitch_onnx' | 'ollama_model';
+  dependencyId: InstallableDependencyId;
   modelName?: string;
   approve: true;
 }): Promise<DependencyInstallJob> {
@@ -855,31 +864,54 @@ export async function transcribeAndEngraveApi(
     audioPath?: string | null;
     providerId?: string | null;
     allowFallback?: boolean;
+    arrangementMode?: ArrangementMode;
   } = {},
 ): Promise<TranscribeAndEngraveResponse> {
-  const form = new FormData();
-  if (options.file) {
-    form.append('file', options.file);
-  }
-  if (options.takeId) {
-    form.append('take_id', options.takeId);
-  }
-  if (options.audioPath) {
-    form.append('audio_path', options.audioPath);
-  }
-  if (options.providerId && options.providerId !== 'auto') {
-    form.append('provider_id', options.providerId);
-  }
-  form.append('allow_fallback', String(options.allowFallback ?? true));
+  const arrangementMode: ArrangementMode = options.arrangementMode ?? 'solo_piano';
+  const endpoint = `/api/projects/${encodeURIComponent(projectId)}/transcribe-and-engrave`;
 
-  return apiJson<TranscribeAndEngraveResponse>(
-    `/api/projects/${encodeURIComponent(projectId)}/transcribe-and-engrave`,
-    {
+  if (options.file) {
+    const form = new FormData();
+    form.append('file', options.file);
+    if (options.takeId) {
+      form.append('take_id', options.takeId);
+    }
+    if (options.audioPath) {
+      form.append('audio_path', options.audioPath);
+    }
+    if (options.providerId && options.providerId !== 'auto') {
+      form.append('provider_id', options.providerId);
+    }
+    form.append('allow_fallback', String(options.allowFallback ?? true));
+    form.append('arrangement_mode', arrangementMode);
+
+    return apiJson<TranscribeAndEngraveResponse>(endpoint, {
       method: 'POST',
       body: form,
-    },
-  );
+    });
+  }
+
+  const body: Record<string, unknown> = {
+    allowFallback: options.allowFallback ?? true,
+    arrangementMode,
+  };
+  if (options.takeId) {
+    body.takeId = options.takeId;
+  }
+  if (options.audioPath) {
+    body.audioPath = options.audioPath;
+  }
+  if (options.providerId && options.providerId !== 'auto') {
+    body.providerId = options.providerId;
+  }
+
+  return apiJson<TranscribeAndEngraveResponse>(endpoint, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
+
+export const transcribeAndEngraveProjectApi = transcribeAndEngraveApi;
 
 export interface ImportedAudioResponse {
   imported: Record<string, unknown>;

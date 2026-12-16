@@ -31,6 +31,7 @@ import {
   requantizeProjectApi,
   updateCopilotConfigApi,
   updateProjectApi,
+  type ArrangementMode,
 } from '@/data/apiClient';
 import { buildSummaryFromBundle, getBundledNocturneBundle } from '@/data/nocturneFixture';
 import { PAPER_PRESETS, type PaperSurfaceTheme } from '@/score-engine/presets';
@@ -145,6 +146,7 @@ interface StudioState {
   copilotRejectedReasons: string[];
   copilotError: string | null;
   transcriptionSettings: TranscriptionProviderSettings;
+  arrangementMode: ArrangementMode;
   copilotSuggestions: CopilotSuggestion[];
   isCopilotBusy: boolean;
   toast: ToastNotice | null;
@@ -246,6 +248,7 @@ interface StudioState {
   setCopilotTargetRange: (startMeasure: number | null, endMeasure: number | null) => void;
   clearCopilotError: () => void;
   updateTranscriptionSettings: (patch: Partial<TranscriptionProviderSettings>) => void;
+  setArrangementMode: (mode: ArrangementMode) => void;
   saveCopilotSettingsToBackend: (apiKeyOverride?: string) => Promise<boolean>;
   runCopilotPolish: () => Promise<void>;
   askCopilot: (prompt: string) => Promise<void>;
@@ -391,6 +394,7 @@ export const useStudioStore = create<StudioState>()(
     copilotRejectedReasons: [],
     copilotError: null,
     transcriptionSettings: DEFAULT_TRANSCRIPTION_SETTINGS,
+    arrangementMode: 'solo_piano',
     copilotSuggestions: [],
     isCopilotBusy: false,
     toast: null,
@@ -1434,6 +1438,11 @@ export const useStudioStore = create<StudioState>()(
     updateTranscriptionSettings: (patch) =>
       set((s) => {
         Object.assign(s.transcriptionSettings, patch);
+      }),
+
+    setArrangementMode: (mode) =>
+      set((s) => {
+        s.arrangementMode = mode;
       }),
 
     saveCopilotSettingsToBackend: async (apiKeyOverride) => {

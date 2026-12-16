@@ -9,6 +9,7 @@ commands and never modifies system Python outside Rubato's own virtual environme
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import platform
 import re
@@ -28,7 +29,7 @@ from rubato.schema import RubatoModel
 from rubato.storage.pscribe import utc_now_iso
 
 ALLOWED_INSTALL_IDS: frozenset[str] = frozenset(
-    {"transkun_v2", "basic_pitch_onnx", "ollama_model"}
+    {"transkun_v2", "basic_pitch_onnx", "demucs_stems", "ollama_model"}
 )
 OLLAMA_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$")
 MAX_LOG_LINES = 200
@@ -141,6 +142,7 @@ class DependencyInstallerManager:
         basic_pitch_downloader: Callable[..., Path | Any] | None = None,
         transkun_available_fn: Callable[[], bool] | None = None,
         basic_pitch_available_fn: Callable[[], bool] | None = None,
+        demucs_available_fn: Callable[[], bool] | None = None,
         ffmpeg_which_fn: Callable[[str], str | None] | None = None,
     ) -> None:
         self._lock = threading.Lock()
@@ -150,6 +152,7 @@ class DependencyInstallerManager:
         self._basic_pitch_downloader = basic_pitch_downloader
         self._transkun_available_fn = transkun_available_fn
         self._basic_pitch_available_fn = basic_pitch_available_fn
+        self._demucs_available_fn = demucs_available_fn
         self._ffmpeg_which_fn = ffmpeg_which_fn or shutil.which
 
     def _is_transkun_available(self) -> bool:
@@ -172,10 +175,21 @@ class DependencyInstallerManager:
         except Exception:
             return False
 
+    def _is_demucs_available(self) -> bool:
+        if self._demucs_available_fn is not None:
+            return self._demucs_available_fn()
+        try:
+            from rubato.ml.stems import is_demucs_available
+
+            return bool(is_demucs_available())
+        except Exception:
+            return False
+
     def probe(self) -> DependencyProbeResponse:
         """Probe current availability of transcription engines, ffmpeg, and optional Ollama."""
         transkun_ok = self._is_transkun_available()
         bp_ok = self._is_basic_pitch_available()
+        demucs_ok = self._is_demucs_available()
         ffmpeg_path = self._ffmpeg_which_fn("ffmpeg")
         ffmpeg_ok = bool(ffmpeg_path)
 
@@ -234,6 +248,29 @@ class DependencyInstallerManager:
                 ),
                 status_text=f"Installed ({ffmpeg_path})" if ffmpeg_ok else "Not found on PATH",
                 manual_hint=_ffmpeg_manual_hint(),
+            ),
+            DependencyStatus(
+                id="demucs_stems",
+                name="Demucs v4 Stem Separation (Band / OST → Piano)",
+                category="audio",
+                recommended=False,
+                installed=demucs_ok,
+                can_auto_install=True,
+                approx_size_mb=95.0,
+                license="MIT (Meta Research Demucs)",
+                description=(
+                    "Optional neural 4-stem separation (htdemucs) that strips drums and isolates "
+                    "bass & lead stems before transcribing rock/game OSTs into playable piano "
+                    "arrangements. Built-in HPSS fallback works without it."
+                ),
+                status_text=(
+                    "Installed & ready"
+                    if demucs_ok
+                    else "Optional — using built-in HPSS fallback"
+                ),
+                manual_hint=(
+                    "uv pip install --extra-index-url https://download.pytorch.org/whl/cpu demucs"
+                ),
             ),
             DependencyStatus(
                 id="ollama_llm",
@@ -367,6 +404,8 @@ class DependencyInstallerManager:
                 self._install_basic_pitch(job_id)
             elif dependency_id == "transkun_v2":
                 self._install_transkun_v2(job_id)
+            elif dependency_id == "demucs_stems":
+                self._install_demucs_stems(job_id)
             elif dependency_id == "ollama_model":
                 self._install_ollama_model(job_id, model_name, endpoint_override)
             else:
@@ -512,6 +551,72 @@ class DependencyInstallerManager:
             raise RuntimeError(
                 "Packages installed, but TranskunV2Provider still reports unavailable."
             )
+
+    def _install_demucs_stems(self, job_id: str) -> None:
+        torch_already_installed = importlib.util.find_spec("torch") is not None
+        uv_bin = shutil.which("uv")
+        pkgs = ["demucs"] if torch_already_installed else ["torch", "torchaudio", "demucs"]
+        if uv_bin:
+            # uv pip install preserves existing CPU torch by default (no --upgrade flag)
+            cmd = [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                sys.executable,
+                "--extra-index-url",
+                PYTORCH_CPU_INDEX_URL,
+                *pkgs,
+            ]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--upgrade-strategy",
+                "only-if-needed",
+                "--extra-index-url",
+                PYTORCH_CPU_INDEX_URL,
+                *pkgs,
+            ]
+
+        self._update_job(
+            job_id,
+            progress_pct=12.0,
+            stage="Installing Demucs v4 stem separator into Rubato venv",
+            log_line=(
+                f"Running venv-isolated install (preserve CPU torch={torch_already_installed}): "
+                f"{' '.join(cmd)}"
+            ),
+        )
+
+        lines_seen = 0
+
+        def _on_line(line: str) -> None:
+            nonlocal lines_seen
+            lines_seen += 1
+            pct = min(88.0, 15.0 + lines_seen * 2.5)
+            stage = "Downloading Demucs packages..."
+            lower = line.lower()
+            if "installed" in lower or "unpacking" in lower:
+                stage = "Installing Demucs into Rubato venv..."
+                pct = max(pct, 75.0)
+            self._update_job(job_id, progress_pct=pct, stage=stage, log_line=line)
+
+        rc = self._run_subprocess(cmd, _on_line)
+        if rc != 0:
+            raise RuntimeError(f"Demucs installer exited with code {rc}")
+
+        self._update_job(
+            job_id,
+            progress_pct=94.0,
+            stage="Verifying Demucs availability",
+            log_line="Refreshing Python import caches & verifying demucs_stems...",
+        )
+        importlib.invalidate_caches()
+        if not self._is_demucs_available():
+            raise RuntimeError("Packages installed, but Demucs still reports unavailable.")
 
     def _install_ollama_model(
         self,
