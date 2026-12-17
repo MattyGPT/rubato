@@ -414,8 +414,16 @@ export const RubatoStudioApp: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      // Only suppress shortcuts inside text-editing controls — never block Space / B
+      // when focus lingers on a range slider (Mic/Synth crossfader, Volume) or checkbox.
+      const isNonTextInput =
+        target?.tagName === 'INPUT' &&
+        ['range', 'checkbox', 'radio', 'button', 'color'].includes(
+          ((target as HTMLInputElement).type || '').toLowerCase(),
+        );
       if (
         target &&
+        !isNonTextInput &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
@@ -494,6 +502,10 @@ export const RubatoStudioApp: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
+        if (noteInputMode) {
+          toggleNoteInputMode();
+          return;
+        }
         setSelectedNoteId(null);
         return;
       }
@@ -537,6 +549,13 @@ export const RubatoStudioApp: React.FC = () => {
       if (e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
         toggleSpectrogram();
+        return;
+      }
+
+      // Ctrl/Cmd + B always flips Mic/Synth A/B blend (even when Note Input Mode is ON)
+      if (mod && !e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        flipAbBlend();
         return;
       }
 
@@ -832,6 +851,30 @@ export const RubatoStudioApp: React.FC = () => {
                   1
                 }
               />
+
+              {/* Clear Amber Status Banner when Note Input Mode is active */}
+              {noteInputMode && (
+                <div
+                  data-testid="note-input-banner"
+                  className="no-print flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/12 px-4 py-1.5 text-[11px] font-medium text-amber-200"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="inline-block h-2 w-2 rounded-full bg-amber-400" />
+                    <span>
+                      Note Input ON — A–G insert notes · Press Esc or N to exit · Ctrl+B flips
+                      Mic/Synth
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={toggleNoteInputMode}
+                    data-testid="note-input-exit-btn"
+                    className="rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-100 transition hover:bg-amber-500/25"
+                  >
+                    Exit (Esc)
+                  </button>
+                </div>
+              )}
 
               {/* Tri-Linked Waveform & Beat-Warp Strip (Score & Edit Mode) */}
               {mode === 'score' && (

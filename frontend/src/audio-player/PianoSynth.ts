@@ -18,6 +18,7 @@ interface ActiveVoice {
   scheduledReleaseSec: number | null;
   released: boolean;
   sustained: boolean;
+  isPedaled: boolean;
   stolen: boolean;
   cleanedUp: boolean;
   oscA: OscillatorNode;
@@ -25,6 +26,9 @@ interface ActiveVoice {
   detuneSpreadCents: number;
   ampGain: GainNode;
   brightGain?: GainNode;
+  duckGain: GainNode;
+  duckLevel: number;
+  lastDuckedAtSec: number;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -32,6 +36,9 @@ export const MAX_POLYPHONY = 24;
 const VOICE_STEAL_FADE_SEC = 0.025;
 const SUSTAIN_THRESHOLD = 64;
 const BRIGHT_OSC_VOICE_LIMIT = 14;
+const DUCK_CHORD_WINDOW_SEC = 0.04;
+const DUCK_GLIDE_TIME_CONSTANT_SEC = 0.065;
+const DUCK_FLOOR = 0.12;
 
 /**
  * High-musicality, ultra-low-CPU pure SIMD Web Audio polyphonic grand piano synthesizer:
@@ -397,6 +404,13 @@ export class PianoSynth {
   }
 
   /**
+   * Current recency wave-ducking gain multiplier (0.12..1.0) for an active voice, or null if inactive.
+   */
+  public getVoiceDuckLevel(voiceKey: string): number | null {
+    return this.voices.get(voiceKey)?.duckLevel ?? null;
+  }
+
+  /**
    * Instant zero-latency audition for score / piano-roll click or vertical pitch drag.
    */
   public auditionNote(
@@ -486,13 +500,47 @@ export class PianoSynth {
       this.stealVoice(victimKey, victimVoice, startSec, VOICE_STEAL_FADE_SEC);
     }
 
+    // Recency-Weighted Wave Ducking: smoothly attenuate older sustaining/pedaled voices so
+    // newly struck notes always sing cleanly out in front while older harmonies recede like a wave.
+    // Simultaneous chord tones (within 40 ms) never duck each other, and an incoming multi-note chord
+    // ducks each older voice at most once per 40 ms beat slice.
+    for (const prevVoice of this.voices.values()) {
+      if (prevVoice.stolen || prevVoice.cleanedUp) continue;
+      if (prevVoice.startedAtSec >= startSec - DUCK_CHORD_WINDOW_SEC) continue;
+      if (startSec - prevVoice.lastDuckedAtSec < DUCK_CHORD_WINDOW_SEC) continue;
+
+      const isPedaledOrSustained = prevVoice.isPedaled || prevVoice.sustained;
+      const isStillSounding =
+        !prevVoice.released ||
+        prevVoice.sustained ||
+        (prevVoice.scheduledReleaseSec !== null && prevVoice.scheduledReleaseSec > startSec + 0.02);
+      if (!isPedaledOrSustained && !isStillSounding) continue;
+
+      const isBassAnchor = prevVoice.pitchMidi < 48;
+      const factor = isBassAnchor
+        ? isPedaledOrSustained
+          ? 0.84
+          : 0.9
+        : isPedaledOrSustained
+          ? 0.76
+          : 0.85;
+      const nextDuck = Math.max(DUCK_FLOOR, prevVoice.duckLevel * factor);
+      prevVoice.duckLevel = nextDuck;
+      prevVoice.lastDuckedAtSec = startSec;
+      try {
+        prevVoice.duckGain.gain.setTargetAtTime(nextDuck, startSec, DUCK_GLIDE_TIME_CONSTANT_SEC);
+      } catch {
+        // Ignore already-stopped AudioParams
+      }
+    }
+
     // Compute exact frequency at A4=440 and apply A4 micro-tuning via detune cents
     const baseFreq = midiToFrequencyHz(clampedMidi, DEFAULT_A4_HZ);
     const detuneSpreadCents = clampedMidi < 40 ? 0.55 : clampedMidi < 76 ? 1.35 : 1.8;
     const includeBrightOsc = this.voices.size < BRIGHT_OSC_VOICE_LIMIT;
     const targetBus = hand === 'RH' ? this.rhGainNode : this.lhGainNode;
 
-    // 1. Warm Body Oscillator (pure SIMD PeriodicWave -> GainNode -> hand bus; ZERO per-voice BiquadFilter!)
+    // 1. Warm Body Oscillator (pure SIMD PeriodicWave -> ampGain -> duckGain -> hand bus; ZERO per-voice BiquadFilter!)
     const oscA = ctx.createOscillator();
     const bodyWave = this.getWaveForPitch(clampedMidi);
     if (bodyWave) {
@@ -508,6 +556,8 @@ export class PianoSynth {
 
     // Piano amplitude envelope: crisp hammer attack + natural two-stage string decay
     const ampGain = ctx.createGain();
+    const duckGain = ctx.createGain();
+    duckGain.gain.value = 1.0;
     const peakGain =
       (0.14 + Math.pow(velNorm, 1.25) * 0.54) *
       (clampedMidi < 44 ? 1.12 : clampedMidi > 80 ? 0.88 : 1.0);
@@ -518,6 +568,7 @@ export class PianoSynth {
       typeof pedaledDurationSec === 'number' &&
       Number.isFinite(pedaledDurationSec) &&
       pedaledDurationSec > 0.15;
+    const isPedaled = hasPedalTail || this.sustainValue >= SUSTAIN_THRESHOLD;
     const ringDecaySec = hasPedalTail
       ? Math.max(baseRingDecaySec, Math.min(3.2, pedaledDurationSec + 0.35))
       : baseRingDecaySec;
@@ -540,7 +591,8 @@ export class PianoSynth {
     ampGain.gain.exponentialRampToValueAtTime(0.0001, startSec + ringDecaySec);
 
     oscA.connect(ampGain);
-    ampGain.connect(targetBus);
+    ampGain.connect(duckGain);
+    duckGain.connect(targetBus);
 
     const naturalStopSec = startSec + ringDecaySec + 0.08;
     oscA.start(startSec);
@@ -571,7 +623,7 @@ export class PianoSynth {
       brightGain.gain.exponentialRampToValueAtTime(0.0001, startSec + attackSec + brightDecaySec);
 
       oscB.connect(brightGain);
-      brightGain.connect(targetBus);
+      brightGain.connect(duckGain);
       oscB.start(startSec);
       oscB.stop(brightStopSec);
     }
@@ -584,6 +636,7 @@ export class PianoSynth {
       scheduledReleaseSec: null,
       released: false,
       sustained: false,
+      isPedaled,
       stolen: false,
       cleanedUp: false,
       oscA,
@@ -591,6 +644,9 @@ export class PianoSynth {
       detuneSpreadCents,
       ampGain,
       brightGain,
+      duckGain,
+      duckLevel: 1.0,
+      lastDuckedAtSec: Number.NEGATIVE_INFINITY,
       cleanupTimer: null,
     };
 
@@ -749,6 +805,7 @@ export class PianoSynth {
       voice.oscB?.disconnect();
       voice.brightGain?.disconnect();
       voice.ampGain.disconnect();
+      voice.duckGain.disconnect();
     } catch {
       // Safe cleanup
     }

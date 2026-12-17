@@ -1062,4 +1062,107 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     engine.stop();
     engine.dispose();
   });
+
+  it('applies recency-weighted wave ducking to older pedaled voices without ducking simultaneous chord tones or double-ducking chords', () => {
+    let ctxTime = 0;
+    const duckTargets: Array<{ target: number; startTime: number; timeConstant: number }> = [];
+    const makeParam = (initial = 1) => ({
+      value: initial,
+      setValueAtTime: () => {},
+      setTargetAtTime: (target: number, startTime: number, timeConstant: number) => {
+        duckTargets.push({ target, startTime, timeConstant });
+      },
+      linearRampToValueAtTime: () => {},
+      exponentialRampToValueAtTime: () => {},
+      cancelScheduledValues: () => {},
+    });
+    const makeNode = () => ({ connect: () => {}, disconnect: () => {} });
+    const mockCtx = {
+      state: 'running' as AudioContextState,
+      get currentTime() {
+        return ctxTime;
+      },
+      sampleRate: 48000,
+      destination: makeNode(),
+      resume: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+      createGain: () => ({ ...makeNode(), gain: makeParam(1) }),
+      createBiquadFilter: () => ({
+        ...makeNode(),
+        type: 'lowpass',
+        frequency: makeParam(1000),
+        Q: makeParam(1),
+        gain: makeParam(0),
+      }),
+      createDynamicsCompressor: () => ({
+        ...makeNode(),
+        threshold: makeParam(-10),
+        knee: makeParam(14),
+        ratio: makeParam(3.5),
+        attack: makeParam(0.004),
+        release: makeParam(0.14),
+      }),
+      createStereoPanner: () => ({ ...makeNode(), pan: makeParam(0) }),
+      createDelay: () => ({ ...makeNode(), delayTime: makeParam(0) }),
+      createPeriodicWave: () => ({}),
+      createOscillator: () => ({
+        ...makeNode(),
+        type: 'sine',
+        frequency: makeParam(440),
+        detune: makeParam(0),
+        onended: null as (() => void) | null,
+        setPeriodicWave: () => {},
+        start: () => {},
+        stop: () => {},
+      }),
+    } as unknown as AudioContext;
+
+    const synth = new PianoSynth(mockCtx);
+
+    // 1. Simultaneous chord tones struck within 40 ms NEVER duck each other
+    ctxTime = 1.0;
+    synth.noteOn('chord1_bass', 36, 84, 'LH', 1.0, 2.4); // bass anchor (< 48)
+    synth.noteOn('chord1_mid', 60, 84, 'RH', 1.015, 2.4); // treble/mid (>= 48)
+    synth.noteOn('chord1_top', 67, 84, 'RH', 1.03, 2.4);
+    expect(synth.getVoiceDuckLevel('chord1_bass')).toBe(1.0);
+    expect(synth.getVoiceDuckLevel('chord1_mid')).toBe(1.0);
+    expect(synth.getVoiceDuckLevel('chord1_top')).toBe(1.0);
+
+    // 2. Subsequent note arriving >40ms later smoothly ducks older voices (0.76 treble/mid, 0.84 bass)
+    //    while the newest note stays at 1.0
+    ctxTime = 1.4;
+    synth.noteOn('melody_1', 72, 88, 'RH', 1.4, 2.0);
+    expect(synth.getVoiceDuckLevel('melody_1')).toBe(1.0);
+    expect(synth.getVoiceDuckLevel('chord1_mid')).toBeCloseTo(0.76, 6);
+    expect(synth.getVoiceDuckLevel('chord1_top')).toBeCloseTo(0.76, 6);
+    expect(synth.getVoiceDuckLevel('chord1_bass')).toBeCloseTo(0.84, 6);
+    // Verify 65ms smooth wave glide time constant was scheduled
+    expect(duckTargets.some((d) => Math.abs(d.target - 0.76) < 1e-6 && d.timeConstant === 0.065)).toBe(
+      true,
+    );
+
+    // 3. A simultaneous 3-note chord arriving at t=1.8s ducks each older voice ONLY ONCE (not 3x!)
+    ctxTime = 1.8;
+    synth.noteOn('chord2_a', 64, 86, 'RH', 1.8, 2.0);
+    synth.noteOn('chord2_b', 68, 86, 'RH', 1.81, 2.0);
+    synth.noteOn('chord2_c', 71, 86, 'RH', 1.825, 2.0);
+    expect(synth.getVoiceDuckLevel('chord2_a')).toBe(1.0);
+    expect(synth.getVoiceDuckLevel('chord2_b')).toBe(1.0);
+    expect(synth.getVoiceDuckLevel('chord2_c')).toBe(1.0);
+    expect(synth.getVoiceDuckLevel('melody_1')).toBeCloseTo(0.76, 6);
+    expect(synth.getVoiceDuckLevel('chord1_mid')).toBeCloseTo(0.76 * 0.76, 6);
+    expect(synth.getVoiceDuckLevel('chord1_bass')).toBeCloseTo(0.84 * 0.84, 6);
+
+    // 4. Many sequential notes monotonically duck older voices down to the 0.12 floor (never below)
+    for (let i = 0; i < 12; i++) {
+      const t = 2.2 + i * 0.15;
+      ctxTime = t;
+      synth.noteOn(`run_${i}`, 60 + (i % 12), 85, 'RH', t, 1.5);
+    }
+    const oldestMidDuck = synth.getVoiceDuckLevel('chord1_mid');
+    expect(oldestMidDuck).toBeCloseTo(0.12, 6);
+    expect(synth.getVoiceDuckLevel('run_11')).toBe(1.0);
+
+    synth.dispose();
+  });
 });
