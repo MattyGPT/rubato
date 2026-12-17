@@ -49,7 +49,11 @@ export async function engraveMei(
   const pageCount = tk.getPageCount();
   const pages: string[] = [];
   for (let p = 1; p <= pageCount; p++) {
-    pages.push(tk.renderToSVG(p));
+    const svg = tk
+      .renderToSVG(p)
+      .replace(/__P__/g, String(p))
+      .replace(/__N__/g, String(pageCount));
+    pages.push(svg);
   }
   const tEnd = performance.now();
 

@@ -113,12 +113,19 @@ async function loadFontBuffers(
  *   if a non-music serif font is active, while keeping all SMuFL <path>/<use> vectors untouched.
  * - Ensures explicit stroke/fill defaults on root if missing.
  */
-function prepareSvgForPdfKit(svg: string): string {
+function prepareSvgForPdfKit(svg: string, pageNumber?: number, totalPages?: number): string {
   // Verovio outputs clean pure-vector <defs>/<path> for all SMuFL music glyphs.
-  // Normalize any stray `currentColor` references to solid black ink for PDF output.
-  return svg
+  // Normalize any stray `currentColor` references to solid black ink for PDF output,
+  // and substitute __P__ / __N__ placeholders as a safety net for direct SVG exports.
+  let out = svg
     .replace(/currentColor/g, '#141414')
     .replace(/♩/g, 'q.');
+  if (typeof pageNumber === 'number' && typeof totalPages === 'number') {
+    out = out
+      .replace(/__P__/g, String(pageNumber))
+      .replace(/__N__/g, String(totalPages));
+  }
+  return out;
 }
 
 async function loadPdfKitConstructor(): Promise<any> {
@@ -215,9 +222,10 @@ export async function exportSvgsToVectorPdf(
     return 'RubatoSerif';
   };
 
-  for (const rawSvg of opts.svgPages) {
+  for (let idx = 0; idx < opts.svgPages.length; idx++) {
+    const rawSvg = opts.svgPages[idx];
     doc.addPage({ size: [widthPt, heightPt], margin: 0 });
-    const preparedSvg = prepareSvgForPdfKit(rawSvg);
+    const preparedSvg = prepareSvgForPdfKit(rawSvg, idx + 1, opts.svgPages.length);
     SVGtoPDF(doc, preparedSvg, 0, 0, {
       width: widthPt,
       height: heightPt,

@@ -143,9 +143,16 @@ body,
   html,
   body,
   #root,
-  main {
+  main,
+  .rubato-print-unclip {
     height: auto !important;
+    max-height: none !important;
+    min-height: 0 !important;
     overflow: visible !important;
+    display: block !important;
+    position: static !important;
+    padding: 0 !important;
+    margin: 0 !important;
     background: #ffffff !important;
   }
   .no-print,
@@ -157,12 +164,23 @@ body,
   .studio-overlay {
     display: none !important;
   }
-  .rubato-score-page {
+  .rubato-score-page-wrapper {
+    display: block !important;
+    content-visibility: visible !important;
+    contain: none !important;
     break-after: page;
     page-break-after: always;
+    margin: 0 auto !important;
+  }
+  .rubato-score-page-group:last-child .rubato-score-page-wrapper:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+  .rubato-score-page {
     box-shadow: none !important;
     border: none !important;
     margin: 0 auto !important;
     content-visibility: visible !important;
+    contain: none !important;
   }
 }
