@@ -20,6 +20,30 @@ export interface RubatoFileFilter {
   extensions: string[];
 }
 
+export interface PrinterInfo {
+  name: string;
+  displayName: string;
+  description: string;
+  status: number;
+  isDefault: boolean;
+}
+
+export interface PrintPdfDocumentOptions {
+  base64Data: string;
+  title?: string;
+  printerName?: string;
+  copies?: number;
+  pageRange?: string;
+  duplex?: 'none' | 'long-edge' | 'short-edge';
+}
+
+export interface PrintPdfDocumentResult {
+  ok: boolean;
+  jobInfo?: string;
+  printerName?: string;
+  error?: string;
+}
+
 export interface RubatoPlatformBridge {
   isDesktop?: boolean | (() => boolean);
   platform?: string;
@@ -27,6 +51,9 @@ export interface RubatoPlatformBridge {
   getAuthToken?: () => string | null | undefined;
   printToPDF?: (options?: Record<string, unknown>) => Promise<unknown>;
   printToPdf?: (options?: Record<string, unknown>) => Promise<unknown>;
+  getPrinters?: () => Promise<PrinterInfo[]>;
+  printPdfDocument?: (opts: PrintPdfDocumentOptions) => Promise<PrintPdfDocumentResult>;
+  printNative?: () => Promise<{ ok: boolean; error?: string }>;
   saveBinaryFile?: (opts: {
     defaultFilename: string;
     filters?: RubatoFileFilter[];
@@ -63,14 +90,18 @@ export function isDesktopApp(): boolean {
   return typeof b.isDesktop === 'function' ? Boolean(b.isDesktop()) : Boolean(b.isDesktop);
 }
 
-export async function blobToBase64(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return uint8ArrayToBase64(bytes);
 }
 
 export async function saveBlobViaBridgeOrBrowser(

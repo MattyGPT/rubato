@@ -38,6 +38,30 @@ export interface PrintToPdfResult {
   byteLength: number;
 }
 
+export interface PrinterInfo {
+  name: string;
+  displayName: string;
+  description: string;
+  status: number;
+  isDefault: boolean;
+}
+
+export interface PrintPdfDocumentOptions {
+  base64Data: string;
+  title?: string;
+  printerName?: string;
+  copies?: number;
+  pageRange?: string;
+  duplex?: "none" | "long-edge" | "short-edge";
+}
+
+export interface PrintPdfDocumentResult {
+  ok: boolean;
+  jobInfo?: string;
+  printerName?: string;
+  error?: string;
+}
+
 export interface SaveBinaryFileOptions {
   defaultFilename?: string;
   defaultPath?: string;
@@ -83,6 +107,9 @@ export interface RubatoPlatformBridge {
   getAuthToken: () => string;
   printToPDF: (opts?: PrintToPdfOptions) => Promise<PrintToPdfResult>;
   printToPdf: (opts?: PrintToPdfOptions) => Promise<PrintToPdfResult>;
+  getPrinters: () => Promise<PrinterInfo[]>;
+  printPdfDocument: (opts: PrintPdfDocumentOptions) => Promise<PrintPdfDocumentResult>;
+  printNative: () => Promise<{ ok: boolean; error?: string }>;
   saveBinaryFile: (opts: SaveBinaryFileOptions) => Promise<SaveBinaryFileResult>;
   openFileDialog: (opts?: {
     title?: string;
@@ -119,6 +146,9 @@ const bridge: RubatoPlatformBridge = {
   getAuthToken: () => initialInfo.authToken,
   printToPDF: invokePrintToPdf,
   printToPdf: invokePrintToPdf,
+  getPrinters: () => ipcRenderer.invoke("rubato:get-printers"),
+  printPdfDocument: (opts) => ipcRenderer.invoke("rubato:print-pdf-document", opts),
+  printNative: () => ipcRenderer.invoke("rubato:print-native"),
   saveBinaryFile: (opts) => ipcRenderer.invoke("rubato:save-binary-file", opts),
   openFileDialog: (opts) => ipcRenderer.invoke("rubato:open-file-dialog", opts),
   saveFileDialog: (opts) => ipcRenderer.invoke("rubato:save-file-dialog", opts),
