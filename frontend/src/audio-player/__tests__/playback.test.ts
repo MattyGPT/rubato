@@ -507,17 +507,18 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
 
   it('sustains synth notes across ScoreSpanner(kind="pedal"), restores dry release on removal, and clamps same-pitch re-strike', () => {
     // 1. Pure computePedalSustainedOffsetMs math
-    const spans = [{ startMs: 0, endMs: 4000 }];
-    // Quarter note 0..500ms sustained to 4000ms lift
-    expect(computePedalSustainedOffsetMs(0, 500, spans)).toBe(4000);
-    // Natural piano string decay cap at onsetMs + 6500ms
+    expect(MAX_PEDAL_SUSTAIN_MS).toBe(2600);
+    const spans = [{ startMs: 0, endMs: 2200 }];
+    // Quarter note 0..500ms sustained to 2200ms lift
+    expect(computePedalSustainedOffsetMs(0, 500, spans)).toBe(2200);
+    // Clean pedal sustain cap at onsetMs + 2600ms prevents muddy harmonies
     expect(
       computePedalSustainedOffsetMs(100, 600, [{ startMs: 0, endMs: 20_000 }]),
     ).toBe(100 + MAX_PEDAL_SUSTAIN_MS);
     // Re-striking the same pitch at 1500ms trims the previous sustained voice to 1485ms
     expect(computePedalSustainedOffsetMs(0, 500, spans, 1500)).toBe(1485);
     // Note releasing outside any pedal span stays crisp dry
-    expect(computePedalSustainedOffsetMs(4100, 4600, spans)).toBe(4600);
+    expect(computePedalSustainedOffsetMs(2300, 2700, spans)).toBe(2700);
 
     // 2. End-to-end PlaybackEngine score-authoritative pedal spans (Bar 1 -> Bar 2 lift)
     const bundle = structuredClone(getBundledNocturneBundle());
@@ -622,14 +623,20 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     const c4First = schedWithPedal.find((n) => n.scoreNoteIds.includes('n_c4_1'))!;
     const c4Second = schedWithPedal.find((n) => n.scoreNoteIds.includes('n_c4_2'))!;
 
-    // G4 (not re-struck) sustains all the way to the Bar 2 pedal lift (*)
-    expect(g4Pedaled.effectiveOffsetMs).toBeCloseTo(liftMs, 1);
+    // G4 (not re-struck) sustains up to min(liftMs, onsetMs + MAX_PEDAL_SUSTAIN_MS)
+    expect(g4Pedaled.effectiveOffsetMs).toBeCloseTo(
+      Math.min(liftMs, g4Pedaled.onsetMs + MAX_PEDAL_SUSTAIN_MS),
+      1,
+    );
     expect(g4Pedaled.effectiveOffsetMs).toBeGreaterThan(g4Pedaled.offsetMs + 1000);
 
     // First C4 is cleanly trimmed 15 ms before the second C4 re-strike while pedal is down
     expect(c4First.effectiveOffsetMs).toBeCloseTo(c4Second.onsetMs - 15, 1);
-    // Second C4 sustains all the way to the Bar 2 pedal lift (*)
-    expect(c4Second.effectiveOffsetMs).toBeCloseTo(liftMs, 1);
+    // Second C4 sustains up to min(liftMs, onsetMs + MAX_PEDAL_SUSTAIN_MS)
+    expect(c4Second.effectiveOffsetMs).toBeCloseTo(
+      Math.min(liftMs, c4Second.onsetMs + MAX_PEDAL_SUSTAIN_MS),
+      1,
+    );
 
     // 3. Removing the ScoreSpanner returns every note immediately to its crisp dry offsetMs
     bundle.score.spanners = [];
@@ -646,9 +653,10 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     engine.dispose();
   });
 
-  it('handles a 260-measure / 2,600-note dense pedaled score in < 50 ms across 200 scheduler ticks and enforces <= 32 active voices', () => {
+  it('handles a 260-measure / 2,600-note dense pedaled score in < 50 ms across 200 scheduler ticks and enforces <= 24 active voices with zero per-voice biquads', () => {
     // Reusable running mock AudioContext with controllable hardware clock
     let ctxTime = 0;
+    let biquadCount = 0;
     const makeParam = (initial = 1) => ({
       value: initial,
       setValueAtTime: () => {},
@@ -671,13 +679,16 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
       resume: () => Promise.resolve(),
       close: () => Promise.resolve(),
       createGain: () => ({ ...makeNode(), gain: makeParam(1) }),
-      createBiquadFilter: () => ({
-        ...makeNode(),
-        type: 'lowpass',
-        frequency: makeParam(1000),
-        Q: makeParam(1),
-        gain: makeParam(0),
-      }),
+      createBiquadFilter: () => {
+        biquadCount++;
+        return {
+          ...makeNode(),
+          type: 'lowpass',
+          frequency: makeParam(1000),
+          Q: makeParam(1),
+          gain: makeParam(0),
+        };
+      },
       createDynamicsCompressor: () => ({
         ...makeNode(),
         threshold: makeParam(-6),
@@ -721,6 +732,7 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
 
     // 1. Direct PianoSynth polyphony cap test: 200 sustained notes under active pedal + 200 future-released notes
     const synth = new PianoSynth(mockCtx);
+    const masterBusBiquads = biquadCount;
     synth.setSustainPedal(127, 0);
     let maxObservedVoices = 0;
     for (let i = 0; i < 200; i++) {
@@ -732,7 +744,9 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
       maxObservedVoices = Math.max(maxObservedVoices, synth.getActiveVoiceCount());
     }
     expect(maxObservedVoices).toBeLessThanOrEqual(MAX_POLYPHONY);
-    expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(32);
+    expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(24);
+    // Zero per-voice BiquadFilterNode allocations across 200 notes (only static master-bus soundboard EQ)
+    expect(biquadCount).toBe(masterBusBiquads);
 
     // Also test PlaybackEngine's exact scheduling pattern: noteOn + future ignoreSustain=true noteOff
     synth.allNotesOff(true);
@@ -742,8 +756,9 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
       const startSec = 10 + i * 0.01;
       synth.noteOn(key, 36 + (i % 60), 90, i % 2 === 0 ? 'RH' : 'LH', startSec, 6.0);
       synth.noteOff(key, startSec + 6.0, true);
-      expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(32);
+      expect(synth.getActiveVoiceCount()).toBeLessThanOrEqual(24);
     }
+    expect(biquadCount).toBe(masterBusBiquads);
     synth.dispose();
 
     // Verify allNotesOff() cancels future gain automation & stops oscillators even when
@@ -786,9 +801,9 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     ctxTime = 2.5;
     stopSynth.allNotesOff(false);
     expect(stopSynth.getActiveVoiceCount()).toBe(0);
-    // Must cancel the future 8.0s gain ramp and re-stop all 3 oscillators near 2.5s (not 8.0s)
+    // Must cancel the future 8.0s gain ramp and re-stop all active voice oscillators (body + shimmer = 2) near 2.5s
     expect(cancelCalls).toBeGreaterThan(cancelsBeforeStop);
-    expect(stopTimes.length).toBeGreaterThanOrEqual(stopsBeforeStop + 3);
+    expect(stopTimes.length).toBeGreaterThanOrEqual(stopsBeforeStop + 2);
     const recentStops = stopTimes.slice(stopsBeforeStop);
     for (const st of recentStops) {
       expect(st).toBeLessThan(3.0);
@@ -906,14 +921,143 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
 
     // Prove O(1) cursor scheduler & O(N log P) loadProject stay well under 50 ms total
     expect(elapsedMs).toBeLessThan(50);
-    // Prove PianoSynth voice count never exceeds MAX_POLYPHONY (32) during dense pedaled playback
-    expect(maxEngineVoices).toBeLessThanOrEqual(32);
+    // Prove PianoSynth voice count never exceeds MAX_POLYPHONY (24) during dense pedaled playback
+    expect(maxEngineVoices).toBeLessThanOrEqual(24);
 
     // Verify O(log N + K) getActiveNotes() returns accurate sounding notes mid-song
     const midSongMs = engine.getScheduledNotes()[1300].onsetMs + 10;
     const activeMid = engine.getActiveNotes(midSongMs);
     expect(activeMid.length).toBeGreaterThan(0);
     expect(activeMid.some((n) => n.id === engine.getScheduledNotes()[1300].id)).toBe(true);
+
+    engine.stop();
+    engine.dispose();
+  });
+
+  it('requests latencyHint:"playback" on AudioContext creation and bypasses PianoSynth scheduling when muted or 100% Original Audio', async () => {
+    // 1. Verify AudioContext constructor receives { latencyHint: 'playback' }
+    const origAudioCtx = globalThis.AudioContext;
+    const ctorCalls: Array<AudioContextOptions | undefined> = [];
+    const makeParam = (initial = 1) => ({
+      value: initial,
+      setValueAtTime: () => {},
+      setTargetAtTime: () => {},
+      linearRampToValueAtTime: () => {},
+      exponentialRampToValueAtTime: () => {},
+      cancelScheduledValues: () => {},
+    });
+    const makeNode = () => ({ connect: () => {}, disconnect: () => {} });
+    let ctxTime = 0;
+    const buildStubCtx = () =>
+      ({
+        state: 'running' as AudioContextState,
+        get currentTime() {
+          return ctxTime;
+        },
+        sampleRate: 48000,
+        destination: makeNode(),
+        resume: () => Promise.resolve(),
+        close: () => Promise.resolve(),
+        createGain: () => ({ ...makeNode(), gain: makeParam(1) }),
+        createBiquadFilter: () => ({
+          ...makeNode(),
+          type: 'lowpass',
+          frequency: makeParam(1000),
+          Q: makeParam(1),
+          gain: makeParam(0),
+        }),
+        createDynamicsCompressor: () => ({
+          ...makeNode(),
+          threshold: makeParam(-10),
+          knee: makeParam(14),
+          ratio: makeParam(3.5),
+          attack: makeParam(0.004),
+          release: makeParam(0.14),
+        }),
+        createStereoPanner: () => ({ ...makeNode(), pan: makeParam(0) }),
+        createDelay: () => ({ ...makeNode(), delayTime: makeParam(0) }),
+        createPeriodicWave: () => ({}),
+        createBuffer: (ch: number, len: number, sr: number) => ({
+          numberOfChannels: ch,
+          length: len,
+          sampleRate: sr,
+          duration: len / sr,
+          getChannelData: () => new Float32Array(len),
+        }),
+        createBufferSource: () => ({
+          ...makeNode(),
+          buffer: null,
+          playbackRate: makeParam(1),
+          loop: false,
+          loopStart: 0,
+          loopEnd: 0,
+          start: () => {},
+          stop: () => {},
+        }),
+        createOscillator: () => ({
+          ...makeNode(),
+          type: 'sine',
+          frequency: makeParam(440),
+          detune: makeParam(0),
+          onended: null as (() => void) | null,
+          setPeriodicWave: () => {},
+          start: () => {},
+          stop: () => {},
+        }),
+      }) as unknown as AudioContext;
+
+    try {
+      class SpyAudioContext {
+        constructor(options?: AudioContextOptions) {
+          ctorCalls.push(options);
+          return buildStubCtx() as unknown as SpyAudioContext;
+        }
+      }
+      (globalThis as unknown as { AudioContext: unknown }).AudioContext = SpyAudioContext;
+      const autoEngine = new PlaybackEngine();
+      expect(ctorCalls[0]).toEqual({ latencyHint: 'playback' });
+      autoEngine.dispose();
+    } finally {
+      (globalThis as unknown as { AudioContext: unknown }).AudioContext = origAudioCtx;
+    }
+
+    // 2. Muted-synth bypass: when FLAC is loaded and abBlend === 0 (100% Original Audio),
+    // scheduler advances cursors without creating any PianoSynth voices, and flipAB() resumes immediately.
+    const mockCtx = buildStubCtx();
+    const engine = new PlaybackEngine(mockCtx);
+    const bundle = getBundledNocturneBundle();
+    engine.loadProject(bundle);
+    const fakeAudioBuffer = mockCtx.createBuffer(2, 48000 * 30, 48000);
+    await engine.loadAudioBuffer(fakeAudioBuffer);
+
+    engine.setAbBlend(0.0);
+    expect(engine.getState().hasOriginalAudio).toBe(true);
+    expect(engine.getEffectiveGains()).toEqual({ originalGain: 1, synthGain: 0 });
+
+    ctxTime = 0;
+    engine.play();
+    for (let step = 1; step <= 8; step++) {
+      ctxTime = step * 0.25;
+      engine.stepSchedulerTick();
+    }
+    // Zero synth voices allocated while in 100% Original Audio mode
+    expect(engine.getPianoSynth().getActiveVoiceCount()).toBe(0);
+
+    // Flipping A/B to 100% Synth mid-playback resumes voice scheduling immediately
+    engine.flipAB();
+    expect(engine.getState().abBlend).toBe(1.0);
+    ctxTime = 2.6;
+    engine.stepSchedulerTick();
+    ctxTime = 3.2;
+    engine.stepSchedulerTick();
+    expect(engine.getPianoSynth().getActiveVoiceCount()).toBeGreaterThan(0);
+
+    // Muting synth master gain silences and bypasses synth scheduling
+    engine.setSynthGain(0);
+    expect(engine.getPianoSynth().getActiveVoiceCount()).toBe(0);
+    ctxTime = 4.0;
+    engine.stepSchedulerTick();
+    expect(engine.getPianoSynth().getActiveVoiceCount()).toBe(0);
 
     engine.stop();
     engine.dispose();

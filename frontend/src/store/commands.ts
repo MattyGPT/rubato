@@ -381,6 +381,9 @@ export function createUpdateMetadataCommand(
 ): StudioCommand {
   const before = structuredClone(bundle.score.metadata);
   const after = { ...before, ...patch };
+  const beforeName = bundle.manifest.name;
+  const trimmedTitle = typeof patch.title === 'string' ? patch.title.trim() : '';
+  const afterName = trimmedTitle ? trimmedTitle : beforeName;
   const changedKeys = Object.keys(patch).join(', ');
 
   return {
@@ -390,9 +393,11 @@ export function createUpdateMetadataCommand(
     timestampIso: new Date().toISOString(),
     apply(b) {
       b.score.metadata = structuredClone(after);
+      b.manifest.name = afterName;
     },
     invert(b) {
       b.score.metadata = structuredClone(before);
+      b.manifest.name = beforeName;
     },
   };
 }

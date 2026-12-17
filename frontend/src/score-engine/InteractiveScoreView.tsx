@@ -178,8 +178,9 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
     const pageBoxRef = useRef<HTMLDivElement | null>(null);
     const playheadDivRef = useRef<HTMLDivElement | null>(null);
     const pageCssSizeRef = useRef<{ width: number; height: number }>({ width: 760, height: 983 });
-    const activeGlowRectRefs = useRef<Array<SVGRectElement | null>>([]);
+    const activeGlowDivRefs = useRef<Array<HTMLDivElement | null>>([]);
     const [overlayHeight, setOverlayHeight] = useState<number>(1294);
+    const [layoutExtracted, setLayoutExtracted] = useState<boolean>(false);
     const [hitBoxes, setHitBoxes] = useState<NoteHitBox[]>([]);
     const [measureBoxes, setMeasureBoxes] = useState<MeasureBox[]>([]);
     const [hoveredMeasureId, setHoveredMeasureId] = useState<string | null>(null);
@@ -196,6 +197,10 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       for (const meas of score.measures) m.set(meas.measureId, meas);
       return m;
     }, [score.measures]);
+
+    useEffect(() => {
+      setLayoutExtracted(false);
+    }, [svgMarkup, zoom]);
 
     useEffect(() => {
       const host = svgHostRef.current;
@@ -298,6 +303,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         });
 
         setHitBoxes(extracted);
+        setLayoutExtracted(true);
       });
 
       return () => cancelAnimationFrame(rafId);
@@ -697,8 +703,8 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       if (lastGlowKeyRef.current !== '') {
         lastGlowKeyRef.current = '';
         for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
-          const rect = activeGlowRectRefs.current[i];
-          if (rect) rect.setAttribute('visibility', 'hidden');
+          const glow = activeGlowDivRefs.current[i];
+          if (glow) glow.style.opacity = '0';
         }
       }
       const el = playheadDivRef.current;
@@ -739,8 +745,8 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
             if (lastGlowKeyRef.current !== '') {
               lastGlowKeyRef.current = '';
               for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
-                const rect = activeGlowRectRefs.current[i];
-                if (rect) rect.setAttribute('visibility', 'hidden');
+                const glow = activeGlowDivRefs.current[i];
+                if (glow) glow.style.opacity = '0';
               }
             }
           }
@@ -760,8 +766,8 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
             if (lastGlowKeyRef.current !== '') {
               lastGlowKeyRef.current = '';
               for (let i = 0; i < MAX_ACTIVE_GLOWS; i++) {
-                const rect = activeGlowRectRefs.current[i];
-                if (rect) rect.setAttribute('visibility', 'hidden');
+                const glow = activeGlowDivRefs.current[i];
+                if (glow) glow.style.opacity = '0';
               }
             }
           }
@@ -773,11 +779,12 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
         const y1 = mBox.y - 8;
         const y2 = mBox.y + mBox.h + 8;
 
+        const cssW = pageCssSizeRef.current.width || 760;
+        const cssH =
+          pageCssSizeRef.current.height || (cssW * data.overlayHeight) / OVERLAY_WIDTH;
+
         wasVisibleRef.current = true;
         if (el) {
-          const cssW = pageCssSizeRef.current.width || 760;
-          const cssH =
-            pageCssSizeRef.current.height || (cssW * data.overlayHeight) / OVERLAY_WIDTH;
           const xPx = (x / OVERLAY_WIDTH) * cssW;
           const y1Px = (y1 / data.overlayHeight) * cssH;
           const hPx = Math.max(8, ((y2 - y1) / data.overlayHeight) * cssH);
@@ -786,33 +793,39 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
           el.style.opacity = '0.96';
         }
 
-        // Update pre-allocated pool of active-note glow rects ONLY when sounding notes change
+        // Update pre-allocated GPU-composited HTML glow divs ONLY when sounding notes change
+        // (ZERO <svg> DOM attribute mutations during playback!)
         if (activeKey !== lastGlowKeyRef.current) {
           lastGlowKeyRef.current = activeKey;
           const pad = 5.5;
+          const scaleX = cssW / OVERLAY_WIDTH;
+          const scaleY = cssH / data.overlayHeight;
           let slot = 0;
           for (let i = 0; i < activeIds.length && slot < MAX_ACTIVE_GLOWS; i++) {
             const hb = data.hitBoxMap.get(activeIds[i]);
             if (!hb) continue;
-            const rect = activeGlowRectRefs.current[slot];
-            if (rect) {
+            const glow = activeGlowDivRefs.current[slot];
+            if (glow) {
               const accent = hb.staff === 1 ? '#3DB8A8' : '#E5A93C';
               const fill =
                 hb.staff === 1 ? 'rgba(61, 184, 168, 0.34)' : 'rgba(229, 169, 60, 0.34)';
-              rect.setAttribute('x', (hb.headX - pad).toFixed(1));
-              rect.setAttribute('y', (hb.headY - pad).toFixed(1));
-              rect.setAttribute('width', (hb.headW + pad * 2).toFixed(1));
-              rect.setAttribute('height', (hb.headH + pad * 2).toFixed(1));
-              rect.setAttribute('fill', fill);
-              rect.setAttribute('stroke', accent);
-              rect.setAttribute('data-note-id', hb.noteId);
-              rect.setAttribute('visibility', 'visible');
+              const gx = (hb.headX - pad) * scaleX;
+              const gy = (hb.headY - pad) * scaleY;
+              const gw = Math.max(10, (hb.headW + pad * 2) * scaleX);
+              const gh = Math.max(10, (hb.headH + pad * 2) * scaleY);
+              glow.style.transform = `translate3d(${gx.toFixed(1)}px, ${gy.toFixed(1)}px, 0)`;
+              glow.style.width = `${gw.toFixed(1)}px`;
+              glow.style.height = `${gh.toFixed(1)}px`;
+              glow.style.backgroundColor = fill;
+              glow.style.borderColor = accent;
+              glow.style.opacity = '1';
+              glow.setAttribute('data-note-id', hb.noteId);
             }
             slot++;
           }
           for (let i = slot; i < MAX_ACTIVE_GLOWS; i++) {
-            const rect = activeGlowRectRefs.current[i];
-            if (rect) rect.setAttribute('visibility', 'hidden');
+            const glow = activeGlowDivRefs.current[i];
+            if (glow) glow.style.opacity = '0';
           }
         }
 
@@ -864,10 +877,20 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
       [hoveredMeasureId, measureBoxes],
     );
 
+    const estimatedPageHeightPx = Math.round((scaledWidthPx * overlayHeight) / OVERLAY_WIDTH);
+
     return (
       <div
         className="flex flex-col items-center shrink-0"
         data-testid={`score-page-${pageNumber}`}
+        style={
+          layoutExtracted
+            ? {
+                contentVisibility: 'auto',
+                containIntrinsicSize: `${scaledWidthPx}px ${estimatedPageHeightPx + 32}px`,
+              }
+            : undefined
+        }
       >
         <div
           ref={pageBoxRef}
@@ -981,7 +1004,26 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
             />
           </div>
 
-          {/* Layer B2: Interactive Studio Overlay (<g class="studio-overlay">) */}
+          {/* Layer B1b: Pre-allocated GPU-Composited Active-Note Glow Pool (zero SVG mutations!) */}
+          <div className="active-playing-notes-pool pointer-events-none absolute inset-0 z-10 overflow-hidden">
+            {GLOW_POOL_INDICES.map((slot) => (
+              <div
+                key={`glow-slot-${slot}`}
+                ref={(node) => {
+                  activeGlowDivRefs.current[slot] = node;
+                }}
+                className="active-playing-note pointer-events-none absolute top-0 left-0 rounded-[6px] border-2"
+                data-testid="active-playing-note"
+                style={{
+                  willChange: 'transform, opacity',
+                  transform: 'translate3d(-9999px, 0, 0)',
+                  opacity: 0,
+                }}
+              />
+            ))}
+          </div>
+
+          {/* Layer B2: Static Interactive Studio Overlay (<g class="studio-overlay">) */}
           <svg
             className="pointer-events-none absolute inset-0 h-full w-full"
             style={{ transform: 'translateZ(0)' }}
@@ -1036,23 +1078,6 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
                     )}
                   </g>
                 ))}
-
-              {/* Pre-allocated Real-Time Sounding Note Glow Pool (zero DOM churn / zero React renders) */}
-              <g className="active-playing-notes-pool">
-                {GLOW_POOL_INDICES.map((slot) => (
-                  <rect
-                    key={`glow-slot-${slot}`}
-                    ref={(el) => {
-                      activeGlowRectRefs.current[slot] = el;
-                    }}
-                    className="active-playing-note"
-                    data-testid="active-playing-note"
-                    rx={7}
-                    strokeWidth={2.2}
-                    visibility="hidden"
-                  />
-                ))}
-              </g>
 
               {/* Confidence Audit Halos (amber ring on borderline detections) */}
               {showConfidenceOverlay &&

@@ -437,4 +437,117 @@ describe('Reversible Studio Command Stack & Fit-to-Pages Solver', () => {
     oneBar.score.measures = oneBar.score.measures.slice(0, 1);
     expect(createDeleteMeasureCommand(oneBar, 1)).toBeNull();
   });
+
+  it('syncs manifest.name and Library projects[] on updateMetadata + undo/redo, and supports renameProject for active and inactive projects', async () => {
+    const activeBundle = getBundledNocturneBundle();
+    const otherBundle = getBundledNocturneBundle();
+    otherBundle.manifest.projectId = 'proj_secondary_test';
+    otherBundle.manifest.name = 'Old Library Piece';
+    otherBundle.score.metadata.title = 'Old Library Piece';
+    otherBundle.score.metadata.composer = 'Original Author';
+
+    useStudioStore.setState({
+      activeProject: activeBundle,
+      projects: [
+        {
+          projectId: activeBundle.manifest.projectId,
+          name: activeBundle.manifest.name,
+          title: activeBundle.score.metadata.title,
+          composer: activeBundle.score.metadata.composer,
+          durationMs: 30000,
+          createdAtIso: activeBundle.manifest.createdAtIso,
+          updatedAtIso: activeBundle.manifest.updatedAtIso,
+          tags: [],
+          hasAudio: true,
+          hasTranscription: true,
+          measureCount: activeBundle.score.measures.length,
+        },
+        {
+          projectId: otherBundle.manifest.projectId,
+          name: otherBundle.manifest.name,
+          title: otherBundle.score.metadata.title,
+          composer: otherBundle.score.metadata.composer,
+          durationMs: 30000,
+          createdAtIso: otherBundle.manifest.createdAtIso,
+          updatedAtIso: otherBundle.manifest.updatedAtIso,
+          tags: [],
+          hasAudio: false,
+          hasTranscription: true,
+          measureCount: otherBundle.score.measures.length,
+        },
+      ],
+      projectCache: {
+        [activeBundle.manifest.projectId]: activeBundle,
+        [otherBundle.manifest.projectId]: otherBundle,
+      },
+      undoStack: [],
+      redoStack: [],
+    });
+
+    const origTitle = activeBundle.score.metadata.title;
+    const origComposer = activeBundle.score.metadata.composer;
+    const origManifestName = activeBundle.manifest.name;
+
+    // 1. updateMetadata updates score.metadata, manifest.name, and projects[] summary
+    useStudioStore.getState().updateMetadata({
+      title: 'Midnight Prelude in D Minor',
+      composer: 'Clara Schumann',
+    });
+
+    let state = useStudioStore.getState();
+    expect(state.activeProject.score.metadata.title).toBe('Midnight Prelude in D Minor');
+    expect(state.activeProject.score.metadata.composer).toBe('Clara Schumann');
+    expect(state.activeProject.manifest.name).toBe('Midnight Prelude in D Minor');
+    const activeSummary = state.projects.find(
+      (p) => p.projectId === activeBundle.manifest.projectId,
+    )!;
+    expect(activeSummary.name).toBe('Midnight Prelude in D Minor');
+    expect(activeSummary.title).toBe('Midnight Prelude in D Minor');
+    expect(activeSummary.composer).toBe('Clara Schumann');
+
+    // 2. Undo restores metadata, manifest.name, AND projects[] summary losslessly
+    useStudioStore.getState().undo();
+    state = useStudioStore.getState();
+    expect(state.activeProject.score.metadata.title).toBe(origTitle);
+    expect(state.activeProject.score.metadata.composer).toBe(origComposer);
+    expect(state.activeProject.manifest.name).toBe(origManifestName);
+    const undoneSummary = state.projects.find(
+      (p) => p.projectId === activeBundle.manifest.projectId,
+    )!;
+    expect(undoneSummary.name).toBe(origManifestName);
+    expect(undoneSummary.title).toBe(origTitle);
+    expect(undoneSummary.composer).toBe(origComposer);
+
+    // 3. Redo re-applies both manifest.name and projects[] summary
+    useStudioStore.getState().redo();
+    state = useStudioStore.getState();
+    expect(state.activeProject.manifest.name).toBe('Midnight Prelude in D Minor');
+    expect(
+      state.projects.find((p) => p.projectId === activeBundle.manifest.projectId)?.title,
+    ).toBe('Midnight Prelude in D Minor');
+
+    // 4. renameProject() on active project delegates cleanly and updates metadata/manifest/list
+    await useStudioStore
+      .getState()
+      .renameProject(activeBundle.manifest.projectId, 'Velvet Nocturne', 'Rubato Artist');
+    state = useStudioStore.getState();
+    expect(state.activeProject.score.metadata.title).toBe('Velvet Nocturne');
+    expect(state.activeProject.score.metadata.composer).toBe('Rubato Artist');
+    expect(state.activeProject.manifest.name).toBe('Velvet Nocturne');
+
+    // 5. renameProject() on a non-active Library project updates cache + projects[] without switching activeProject
+    await useStudioStore
+      .getState()
+      .renameProject('proj_secondary_test', 'Redline Requiem', 'Studio Composer');
+    state = useStudioStore.getState();
+    expect(state.activeProject.manifest.projectId).toBe(activeBundle.manifest.projectId);
+    const secondarySummary = state.projects.find((p) => p.projectId === 'proj_secondary_test')!;
+    expect(secondarySummary.name).toBe('Redline Requiem');
+    expect(secondarySummary.title).toBe('Redline Requiem');
+    expect(secondarySummary.composer).toBe('Studio Composer');
+    expect(state.projectCache['proj_secondary_test']?.manifest.name).toBe('Redline Requiem');
+    expect(state.projectCache['proj_secondary_test']?.score.metadata.composer).toBe(
+      'Studio Composer',
+    );
+  });
 });

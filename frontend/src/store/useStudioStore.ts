@@ -264,6 +264,7 @@ interface StudioState {
   saveActiveProjectToBackend: () => Promise<boolean>;
   selectProject: (projectId: string) => Promise<void>;
   createNewProject: (title: string, composer: string) => Promise<void>;
+  renameProject: (projectId: string, title: string, composer: string | null) => Promise<void>;
   duplicateProject: (projectId: string) => void;
   deleteProject: (projectId: string) => void;
   replaceActiveProject: (bundle: ProjectBundle) => void;
@@ -600,6 +601,7 @@ export const useStudioStore = create<StudioState>()(
           (p) => p.projectId === s.activeProject.manifest.projectId,
         );
         if (proj) {
+          proj.name = s.activeProject.manifest.name;
           proj.title = s.activeProject.score.metadata.title;
           proj.composer = s.activeProject.score.metadata.composer ?? null;
           proj.measureCount = s.activeProject.score.measures.length;
@@ -639,6 +641,9 @@ export const useStudioStore = create<StudioState>()(
           (p) => p.projectId === s.activeProject.manifest.projectId,
         );
         if (proj) {
+          proj.name = s.activeProject.manifest.name;
+          proj.title = s.activeProject.score.metadata.title;
+          proj.composer = s.activeProject.score.metadata.composer ?? null;
           proj.measureCount = s.activeProject.score.measures.length;
         }
         s.toast = {
@@ -672,6 +677,9 @@ export const useStudioStore = create<StudioState>()(
           (p) => p.projectId === s.activeProject.manifest.projectId,
         );
         if (proj) {
+          proj.name = s.activeProject.manifest.name;
+          proj.title = s.activeProject.score.metadata.title;
+          proj.composer = s.activeProject.score.metadata.composer ?? null;
           proj.measureCount = s.activeProject.score.measures.length;
         }
         s.toast = {
@@ -2044,6 +2052,82 @@ export const useStudioStore = create<StudioState>()(
         s.mode = 'score';
       });
       state.pushToast('success', `Created project "${title}"`);
+    },
+
+    renameProject: async (projectId, title, composer) => {
+      const cleanTitle = title.trim();
+      if (!cleanTitle) return;
+      const cleanComposer = composer && composer.trim() ? composer.trim() : null;
+      const state = get();
+
+      if (projectId === state.activeProject.manifest.projectId) {
+        state.updateMetadata({ title: cleanTitle, composer: cleanComposer });
+        if (state.backendConnected) {
+          await get().saveActiveProjectToBackend();
+        }
+        get().pushToast(
+          'success',
+          `Updated "${cleanTitle}"`,
+          cleanComposer ? `Composer: ${cleanComposer}` : undefined,
+        );
+        return;
+      }
+
+      if (state.backendConnected) {
+        try {
+          const target = await getProjectApi(projectId);
+          target.manifest.name = cleanTitle;
+          target.score.metadata.title = cleanTitle;
+          target.score.metadata.composer = cleanComposer;
+          const updated = await updateProjectApi(projectId, {
+            name: cleanTitle,
+            audioMeta: target.audioMeta,
+            performance: target.performance ?? null,
+            musicality: target.musicality ?? null,
+            score: target.score,
+            pinnedOverrides: target.pinnedOverrides,
+          });
+          set((s) => {
+            s.projectCache[projectId] = updated;
+            const summary = s.projects.find((p) => p.projectId === projectId);
+            if (summary) {
+              summary.name = cleanTitle;
+              summary.title = cleanTitle;
+              summary.composer = cleanComposer;
+              summary.updatedAtIso = updated.manifest.updatedAtIso;
+            }
+          });
+          get().pushToast(
+            'success',
+            `Updated "${cleanTitle}"`,
+            cleanComposer ? `Composer: ${cleanComposer}` : undefined,
+          );
+          return;
+        } catch (err) {
+          get().pushToast('error', `Failed to rename project`, String(err));
+          return;
+        }
+      }
+
+      set((s) => {
+        const cached = s.projectCache[projectId];
+        if (cached) {
+          cached.manifest.name = cleanTitle;
+          cached.score.metadata.title = cleanTitle;
+          cached.score.metadata.composer = cleanComposer;
+        }
+        const summary = s.projects.find((p) => p.projectId === projectId);
+        if (summary) {
+          summary.name = cleanTitle;
+          summary.title = cleanTitle;
+          summary.composer = cleanComposer;
+        }
+      });
+      get().pushToast(
+        'success',
+        `Updated "${cleanTitle}"`,
+        cleanComposer ? `Composer: ${cleanComposer}` : undefined,
+      );
     },
 
     duplicateProject: (projectId) => {

@@ -400,6 +400,8 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
   // Offscreen static background canvas cache so 60fps playback only blits bgCanvas + active keys + playhead (~0.1 ms)
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgDirtyRef = useRef(true);
+  const lastDrawnPlayXRef = useRef<number>(Number.NaN);
+  const lastActiveKeysSigRef = useRef<string>('');
 
   const rebuildStaticBackground = useCallback((dpr: number) => {
     if (typeof document === 'undefined') return null;
@@ -773,127 +775,155 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
     return bg;
   }, []);
 
-  const drawFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  const drawFrame = useCallback(
+    (force = true) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    const p = renderParamsRef.current;
-    const vp = p.viewport;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const targetW = Math.floor(vp.width * dpr);
-    const targetH = Math.floor(vp.height * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-      bgDirtyRef.current = true;
-    }
+      const p = renderParamsRef.current;
+      const vp = p.viewport;
+      const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
+      const playX = msToX(playheadMs, vp);
 
-    let bg = bgCanvasRef.current;
-    if (bgDirtyRef.current || !bg || bg.width !== targetW || bg.height !== targetH) {
-      bg = rebuildStaticBackground(dpr);
-    }
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-
-    // 1. O(1) GPU blit of cached static grid + spectrogram + notes + velocity lane (~0.1 ms)
-    if (bg) {
-      ctx.drawImage(bg, 0, 0, vp.width, vp.height);
-    } else {
-      ctx.fillStyle = '#101217';
-      ctx.fillRect(0, 0, vp.width, vp.height);
-    }
-
-    const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
-    const gridTop = vp.rulerHeight;
-    const gridBottom = vp.height - vp.laneHeight;
-    const gridHeight = Math.max(0, gridBottom - gridTop);
-    const gridLeft = vp.keyboardWidth;
-
-    // 2. Highlight ONLY actively sounding keys on the 44px piano gutter via O(log N + K) search
-    if (p.isPlaying || playheadMs > 0) {
-      const { sorted, prefixMaxOffset } = p.noteSearchIndex;
-      if (sorted.length > 0) {
-        let lo = 0;
-        let hi = sorted.length - 1;
-        let upperIdx = -1;
-        while (lo <= hi) {
-          const mid = (lo + hi) >>> 1;
-          if (sorted[mid].onsetMs <= playheadMs) {
-            upperIdx = mid;
-            lo = mid + 1;
-          } else {
-            hi = mid - 1;
-          }
-        }
-        if (upperIdx >= 0) {
-          const activePitchHands = new Map<number, Hand>();
-          for (let i = upperIdx; i >= 0; i--) {
-            if (prefixMaxOffset[i] < playheadMs) break;
-            const n = sorted[i];
-            if (n.offsetMs >= playheadMs) {
-              activePitchHands.set(n.pitchMidi, n.hand);
+      // Compute actively sounding piano keys in O(log N + K) before deciding whether to blit
+      let activePitchHands: Map<number, Hand> | null = null;
+      let activeKeysSig = '';
+      if (p.isPlaying || playheadMs > 0) {
+        const { sorted, prefixMaxOffset } = p.noteSearchIndex;
+        if (sorted.length > 0) {
+          let lo = 0;
+          let hi = sorted.length - 1;
+          let upperIdx = -1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >>> 1;
+            if (sorted[mid].onsetMs <= playheadMs) {
+              upperIdx = mid;
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
             }
           }
-          if (activePitchHands.size > 0) {
-            const visibleBottomMidi = Math.max(MIN_MIDI, yToMidi(gridBottom, vp) - 1);
-            const visibleTopMidi = Math.min(MAX_MIDI, vp.topMidi + 1);
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(0, gridTop, gridLeft, gridHeight);
-            ctx.clip();
-            for (const [midi, hand] of activePitchHands.entries()) {
-              if (midi < visibleBottomMidi || midi > visibleTopMidi) continue;
-              const y = midiToY(midi, vp);
-              const black = isBlackKey(midi);
-              const keyW = black ? gridLeft * 0.64 : gridLeft - 1;
-              ctx.fillStyle = hand === 'RH' ? '#E5A93C' : '#5B8DEF';
-              if (black) {
-                ctx.fillRect(0, y + 0.5, keyW, vp.rowHeight - 1);
-              } else {
-                ctx.fillRect(0, y, keyW, vp.rowHeight - 0.5);
-              }
-              const pc = ((midi % 12) + 12) % 12;
-              if (pc === 0 && vp.rowHeight >= 7) {
-                ctx.fillStyle = '#101217';
-                ctx.font = '600 8px "JetBrains Mono", monospace';
-                ctx.fillText(midiToNoteName(midi), gridLeft - 18, y + vp.rowHeight - 1.5);
+          if (upperIdx >= 0) {
+            for (let i = upperIdx; i >= 0; i--) {
+              if (prefixMaxOffset[i] < playheadMs) break;
+              const n = sorted[i];
+              if (n.offsetMs >= playheadMs) {
+                if (!activePitchHands) activePitchHands = new Map<number, Hand>();
+                activePitchHands.set(n.pitchMidi, n.hand);
               }
             }
-            ctx.restore();
+            if (activePitchHands && activePitchHands.size > 0) {
+              const parts: string[] = [];
+              for (const [m, h] of activePitchHands.entries()) {
+                parts.push(`${m}:${h}`);
+              }
+              activeKeysSig = parts.join(',');
+            }
           }
         }
       }
-    }
 
-    // 3. Playhead vertical cursor + top triangular handle
-    const playX = msToX(playheadMs, vp);
-    if (playX >= gridLeft && playX <= vp.width) {
-      ctx.strokeStyle = '#E5A93C';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(playX, 0);
-      ctx.lineTo(playX, vp.height);
-      ctx.stroke();
+      // Skip redundant playback canvas blits if playhead moved < 0.5 px and active keys are unchanged
+      if (
+        !force &&
+        !bgDirtyRef.current &&
+        Math.abs(playX - lastDrawnPlayXRef.current) < 0.5 &&
+        activeKeysSig === lastActiveKeysSigRef.current
+      ) {
+        return;
+      }
 
-      ctx.fillStyle = '#E5A93C';
-      ctx.beginPath();
-      ctx.moveTo(playX - 5, 0);
-      ctx.lineTo(playX + 5, 0);
-      ctx.lineTo(playX, 8);
-      ctx.closePath();
-      ctx.fill();
-    }
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      const targetW = Math.floor(vp.width * dpr);
+      const targetH = Math.floor(vp.height * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        bgDirtyRef.current = true;
+      }
 
-    ctx.restore();
-  }, [rebuildStaticBackground]);
+      let bg = bgCanvasRef.current;
+      if (bgDirtyRef.current || !bg || bg.width !== targetW || bg.height !== targetH) {
+        bg = rebuildStaticBackground(dpr);
+      }
+
+      lastDrawnPlayXRef.current = playX;
+      lastActiveKeysSigRef.current = activeKeysSig;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      // 1. O(1) GPU blit of cached static grid + spectrogram + notes + velocity lane (~0.1 ms)
+      if (bg) {
+        ctx.drawImage(bg, 0, 0, vp.width, vp.height);
+      } else {
+        ctx.fillStyle = '#101217';
+        ctx.fillRect(0, 0, vp.width, vp.height);
+      }
+
+      const gridTop = vp.rulerHeight;
+      const gridBottom = vp.height - vp.laneHeight;
+      const gridHeight = Math.max(0, gridBottom - gridTop);
+      const gridLeft = vp.keyboardWidth;
+
+      // 2. Highlight ONLY actively sounding keys on the 44px piano gutter
+      if (activePitchHands && activePitchHands.size > 0) {
+        const visibleBottomMidi = Math.max(MIN_MIDI, yToMidi(gridBottom, vp) - 1);
+        const visibleTopMidi = Math.min(MAX_MIDI, vp.topMidi + 1);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, gridTop, gridLeft, gridHeight);
+        ctx.clip();
+        for (const [midi, hand] of activePitchHands.entries()) {
+          if (midi < visibleBottomMidi || midi > visibleTopMidi) continue;
+          const y = midiToY(midi, vp);
+          const black = isBlackKey(midi);
+          const keyW = black ? gridLeft * 0.64 : gridLeft - 1;
+          ctx.fillStyle = hand === 'RH' ? '#E5A93C' : '#5B8DEF';
+          if (black) {
+            ctx.fillRect(0, y + 0.5, keyW, vp.rowHeight - 1);
+          } else {
+            ctx.fillRect(0, y, keyW, vp.rowHeight - 0.5);
+          }
+          const pc = ((midi % 12) + 12) % 12;
+          if (pc === 0 && vp.rowHeight >= 7) {
+            ctx.fillStyle = '#101217';
+            ctx.font = '600 8px "JetBrains Mono", monospace';
+            ctx.fillText(midiToNoteName(midi), gridLeft - 18, y + vp.rowHeight - 1.5);
+          }
+        }
+        ctx.restore();
+      }
+
+      // 3. Playhead vertical cursor + top triangular handle
+      if (playX >= gridLeft && playX <= vp.width) {
+        ctx.strokeStyle = '#E5A93C';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(playX, 0);
+        ctx.lineTo(playX, vp.height);
+        ctx.stroke();
+
+        ctx.fillStyle = '#E5A93C';
+        ctx.beginPath();
+        ctx.moveTo(playX - 5, 0);
+        ctx.lineTo(playX + 5, 0);
+        ctx.lineTo(playX, 8);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.restore();
+    },
+    [rebuildStaticBackground],
+  );
 
   // Mark static offscreen background dirty ONLY when static data/viewport/selection changes
   useEffect(() => {
     bgDirtyRef.current = true;
-    drawFrame();
+    drawFrame(true);
   }, [
     drawFrame,
     viewport,
@@ -914,10 +944,10 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
 
   // Redraw playhead/key overlay when static currentTimeMs changes (without rebuilding static bg!)
   useEffect(() => {
-    drawFrame();
+    drawFrame(true);
   }, [drawFrame, currentTimeMs]);
 
-  // 60 fps rAF animation loop while playing + gentle auto-scroll follow
+  // 60 fps rAF animation loop while playing + gentle auto-scroll follow (skips sub-pixel no-op frames)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -932,7 +962,7 @@ export const PianoRollCanvas: React.FC<PianoRollCanvasProps> = ({
           setInternalScrollMs(nextScroll);
         }
       }
-      drawFrame();
+      drawFrame(false);
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);

@@ -234,7 +234,7 @@ test.describe('Rubato Studio E2E — Tri-Linked Engraving, Direct Editing, Expor
     await page.getByTestId('calibrate-room-button').click();
     await expect(page.getByTestId('export-toast')).toContainText('calibration complete');
 
-    // 5. Library mode: search + create new score
+    // 5. Library mode: search + create new score + quick-edit title/composer from Top Bar & Library
     await page.getByTestId('mode-tab-library').click();
     await expect(page.getByTestId('library-view')).toBeVisible();
     await page.getByTestId('library-search-input').fill('Nocturne');
@@ -242,6 +242,29 @@ test.describe('Rubato Studio E2E — Tri-Linked Engraving, Direct Editing, Expor
     await page.getByTestId('new-project-title-input').fill('Evening Etude');
     await page.getByTestId('create-project-submit').click();
     await expect(page.getByTestId('score-page-1')).toBeVisible();
+
+    // 5b. Top Bar quick-edit Song Title & Composer popover
+    await page.getByTestId('edit-song-info-btn').click();
+    await expect(page.getByTestId('edit-song-info-popover')).toBeVisible();
+    await page.getByTestId('edit-song-title-input').fill('Evening Etude Revised');
+    await page.getByTestId('edit-song-composer-input').fill('F. Chopin');
+    await page.getByTestId('edit-song-info-save-btn').click();
+    await expect(page.getByTestId('edit-song-info-popover')).toBeHidden();
+    await expect(page.getByTestId('project-selector')).toContainText('Evening Etude Revised');
+
+    // 5c. Library card inline Title & Composer edit
+    await page.getByTestId('mode-tab-library').click();
+    await expect(page.getByTestId('library-view')).toBeVisible();
+    await page.getByTestId('library-search-input').fill('Evening Etude Revised');
+    const firstEditBtn = page.locator('[data-testid^="library-edit-"]').first();
+    await expect(firstEditBtn).toBeVisible();
+    await firstEditBtn.click();
+    const inlineTitleInput = page.locator('[data-testid^="library-edit-title-"]').first();
+    await expect(inlineTitleInput).toBeVisible();
+    await inlineTitleInput.fill('Evening Etude Final');
+    await page.locator('[data-testid^="library-edit-save-"]').first().click();
+    await page.getByTestId('library-search-input').fill('Evening Etude Final');
+    await expect(page.getByTestId('library-view')).toContainText('Evening Etude Final');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

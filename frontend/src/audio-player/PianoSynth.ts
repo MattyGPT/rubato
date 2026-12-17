@@ -21,27 +21,25 @@ interface ActiveVoice {
   stolen: boolean;
   cleanedUp: boolean;
   oscA: OscillatorNode;
-  oscB: OscillatorNode;
-  oscSub?: OscillatorNode;
+  oscB?: OscillatorNode;
   detuneSpreadCents: number;
   ampGain: GainNode;
-  filter: BiquadFilterNode;
+  brightGain?: GainNode;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
-export const MAX_POLYPHONY = 32;
+export const MAX_POLYPHONY = 24;
 const VOICE_STEAL_FADE_SEC = 0.025;
 const SUSTAIN_THRESHOLD = 64;
-const HAMMER_NOISE_VOICE_LIMIT = 10;
-const SUB_OSC_VOICE_LIMIT = 16;
+const BRIGHT_OSC_VOICE_LIMIT = 14;
 
 /**
- * High-musicality pure Web Audio polyphonic grand piano synthesizer:
- * - Pitch-zoned custom PeriodicWave harmonic spectra + slightly detuned unison string pair
- * - Soft velocity-scaled hammer strike transient (bandpass-filtered noise)
- * - Velocity-mapped low-pass brightness envelope + natural register-dependent decay
- * - Warm stereo soundboard body EQ + lightweight procedural room ambience + master limiter
- * - True CC64 sustain pedal damper retention
+ * High-musicality, ultra-low-CPU pure SIMD Web Audio polyphonic grand piano synthesizer:
+ * - Zero per-voice automated BiquadFilterNode (eliminates Chromium Blink scalar trig overhead)
+ * - Pitch-zoned custom PeriodicWave body oscillator + optional fast-decaying bright shimmer oscillator
+ *   (pure SIMD GainNode timbral evolution: bright hammer strike -> warm sustained body)
+ * - Warm stereo soundboard body EQ + lightweight dual-tap early-reflection delay + master limiter on master bus
+ * - True CC64 sustain pedal damper retention + strict 24-voice polyphony cap with 25ms soft stealing
  * - Independent RH / LH gain, solo, and mute buses
  * - Exact A4 micro-tuning lock via 1200 * log2(a4Hz / 440) cents applied live & to new voices
  */
@@ -51,8 +49,8 @@ export class PianoSynth {
   private outputNode: GainNode | null = null;
   private rhGainNode: GainNode | null = null;
   private lhGainNode: GainNode | null = null;
-  private noiseBuffer: AudioBuffer | null = null;
   private zoneWaves: PeriodicWave[] = [];
+  private brightWaves: PeriodicWave[] = [];
 
   private voices = new Map<string, ActiveVoice>();
   private referenceA4Hz: number = DEFAULT_A4_HZ;
@@ -95,7 +93,11 @@ export class PianoSynth {
       if (!AudioCtx) {
         return null;
       }
-      this.ctx = new AudioCtx();
+      try {
+        this.ctx = new AudioCtx({ latencyHint: 'playback' });
+      } catch {
+        this.ctx = new AudioCtx();
+      }
       this.ownsContext = true;
       this.initAudioGraph();
     }
@@ -201,43 +203,51 @@ export class PianoSynth {
       this.outputNode.connect(ctx.destination);
     }
 
-    this.noiseBuffer = this.createHammerNoiseBuffer(ctx);
     this.zoneWaves = this.createPianoPeriodicWaves(ctx);
+    this.brightWaves = this.createBrightPeriodicWaves(ctx);
     this.applyHandMixGains();
   }
 
-  private createHammerNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    const length = Math.max(256, Math.floor(ctx.sampleRate * 0.04));
-    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    // Deterministic seeded PRNG for consistent crisp felt-hammer attack
-    let seed = 0x1337c0de;
-    for (let i = 0; i < length; i++) {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      const white = (seed / 0xffffffff) * 2 - 1;
-      const env = Math.exp((-i / length) * 7.5);
-      data[i] = white * env;
-    }
-    return buffer;
-  }
-
   /**
-   * Four acoustic piano harmonic zones:
-   * 0: Sub-bass (strong 2nd-7th harmonics, subtle fundamental like real short-scaled bass strings)
+   * Four acoustic piano body harmonic zones (warm sustained string timbre):
+   * 0: Sub-bass (strong 2nd-6th harmonics like short-scaled bass strings)
    * 1: Warm bass / tenor
    * 2: Singing midrange
-   * 3: Bell-like treble (pure fundamental + gentle 2nd/3rd)
+   * 3: Bell-like treble
    */
   private createPianoPeriodicWaves(ctx: AudioContext): PeriodicWave[] {
     const profiles: number[][] = [
       // Zone 0: A0..C2
-      [0, 0.55, 0.88, 0.72, 0.56, 0.42, 0.30, 0.22, 0.16, 0.12, 0.08, 0.05, 0.03],
+      [0, 0.58, 0.85, 0.62, 0.44, 0.28, 0.17, 0.10, 0.05],
       // Zone 1: C#2..B3
-      [0, 0.88, 0.76, 0.48, 0.30, 0.20, 0.13, 0.08, 0.05, 0.03, 0.02],
+      [0, 0.90, 0.68, 0.36, 0.19, 0.10, 0.05, 0.025],
       // Zone 2: C4..B5
-      [0, 1.0, 0.54, 0.28, 0.16, 0.09, 0.045, 0.025, 0.012],
+      [0, 1.0, 0.44, 0.19, 0.085, 0.04, 0.018],
       // Zone 3: C6..C8
-      [0, 1.0, 0.26, 0.09, 0.03, 0.01],
+      [0, 1.0, 0.22, 0.06, 0.018],
+    ];
+
+    return profiles.map((harmonics) => {
+      const real = new Float32Array(harmonics.length);
+      const imag = new Float32Array(harmonics);
+      return ctx.createPeriodicWave(real, imag, { disableNormalization: false });
+    });
+  }
+
+  /**
+   * Brighter upper-harmonic spectra for the optional fast-decaying attack shimmer oscillator.
+   * Replaces per-voice automated BiquadFilterNode with pure SIMD GainNode cross-fading.
+   */
+  private createBrightPeriodicWaves(ctx: AudioContext): PeriodicWave[] {
+    const profiles: number[][] = [
+      // Zone 0: A0..C2
+      [0, 0.20, 0.45, 0.72, 0.88, 0.78, 0.62, 0.46, 0.34, 0.24, 0.16, 0.10, 0.06],
+      // Zone 1: C#2..B3
+      [0, 0.35, 0.65, 0.82, 0.64, 0.46, 0.32, 0.20, 0.12, 0.07, 0.04],
+      // Zone 2: C4..B5
+      [0, 0.45, 0.85, 0.68, 0.44, 0.26, 0.14, 0.07, 0.03],
+      // Zone 3: C6..C8
+      [0, 0.65, 0.62, 0.30, 0.12, 0.04],
     ];
 
     return profiles.map((harmonics) => {
@@ -253,6 +263,14 @@ export class PianoSynth {
     if (pitchMidi <= 59) return this.zoneWaves[1];
     if (pitchMidi <= 83) return this.zoneWaves[2];
     return this.zoneWaves[3];
+  }
+
+  private getBrightWaveForPitch(pitchMidi: number): PeriodicWave | null {
+    if (this.brightWaves.length < 4) return null;
+    if (pitchMidi <= 36) return this.brightWaves[0];
+    if (pitchMidi <= 59) return this.brightWaves[1];
+    if (pitchMidi <= 83) return this.brightWaves[2];
+    return this.brightWaves[3];
   }
 
   public getOutputNode(): GainNode | null {
@@ -293,13 +311,12 @@ export class PianoSynth {
           now,
           0.012,
         );
-        voice.oscB.detune.setTargetAtTime(
-          this.centsOffset + voice.detuneSpreadCents,
-          now,
-          0.012,
-        );
-        if (voice.oscSub) {
-          voice.oscSub.detune.setTargetAtTime(this.centsOffset, now, 0.012);
+        if (voice.oscB) {
+          voice.oscB.detune.setTargetAtTime(
+            this.centsOffset + voice.detuneSpreadCents,
+            now,
+            0.012,
+          );
         }
       } catch {
         // Ignore voices already stopped
@@ -440,7 +457,7 @@ export class PianoSynth {
       this.stealVoice(voiceKey, existing, startSec, VOICE_STEAL_FADE_SEC);
     }
 
-    // Enforce strict MAX_POLYPHONY (48) cap via soft voice stealing:
+    // Enforce strict MAX_POLYPHONY (24) cap via soft voice stealing:
     // prefer already-released / sustained voices first, then oldest active voice,
     // fading out over 25 ms and immediately freeing the slot so dense pedaled passages
     // never accumulate unbounded Web Audio nodes.
@@ -470,141 +487,94 @@ export class PianoSynth {
     }
 
     // Compute exact frequency at A4=440 and apply A4 micro-tuning via detune cents
-    // so live A4 changes smoothly glide all sounding strings without pitch glitches!
     const baseFreq = midiToFrequencyHz(clampedMidi, DEFAULT_A4_HZ);
-    // Slight realistic multi-string unison shimmer (narrower in bass, warmer in midrange)
     const detuneSpreadCents = clampedMidi < 40 ? 0.55 : clampedMidi < 76 ? 1.35 : 1.8;
+    const includeBrightOsc = this.voices.size < BRIGHT_OSC_VOICE_LIMIT;
+    const targetBus = hand === 'RH' ? this.rhGainNode : this.lhGainNode;
 
+    // 1. Warm Body Oscillator (pure SIMD PeriodicWave -> GainNode -> hand bus; ZERO per-voice BiquadFilter!)
     const oscA = ctx.createOscillator();
-    const oscB = ctx.createOscillator();
-    const wave = this.getWaveForPitch(clampedMidi);
-    if (wave) {
-      oscA.setPeriodicWave(wave);
-      oscB.setPeriodicWave(wave);
+    const bodyWave = this.getWaveForPitch(clampedMidi);
+    if (bodyWave) {
+      oscA.setPeriodicWave(bodyWave);
     } else {
       oscA.type = 'triangle';
-      oscB.type = 'sine';
     }
-
     oscA.frequency.setValueAtTime(baseFreq, startSec);
-    oscB.frequency.setValueAtTime(baseFreq, startSec);
-    oscA.detune.setValueAtTime(this.centsOffset - detuneSpreadCents, startSec);
-    oscB.detune.setValueAtTime(this.centsOffset + detuneSpreadCents, startSec);
-
-    const currentVoiceCount = this.voices.size;
-    const includeSubOsc = currentVoiceCount < SUB_OSC_VOICE_LIMIT;
-    const includeHammerNoise = currentVoiceCount < HAMMER_NOISE_VOICE_LIMIT;
-
-    // Subtle warm pure fundamental sine reinforcement (folded when >= 16 voices active to keep node budget lean)
-    let oscSub: OscillatorNode | undefined;
-    let subGain: GainNode | undefined;
-    if (includeSubOsc) {
-      oscSub = ctx.createOscillator();
-      oscSub.type = 'sine';
-      oscSub.frequency.setValueAtTime(baseFreq, startSec);
-      oscSub.detune.setValueAtTime(this.centsOffset, startSec);
-      subGain = ctx.createGain();
-      subGain.gain.value = clampedMidi < 48 ? 0.28 : 0.18;
-    }
-
-    const oscAGain = ctx.createGain();
-    const oscBGain = ctx.createGain();
-    oscAGain.gain.value = includeSubOsc ? 0.44 : 0.52;
-    oscBGain.gain.value = includeSubOsc ? 0.42 : 0.5;
-
-    // Velocity-mapped low-pass filter (bright hammer attack -> warm sustained string)
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.Q.value = 0.75;
-    const peakCutoff = Math.min(
-      14000,
-      Math.max(baseFreq * 2.2, 520 + Math.pow(velNorm, 1.35) * 6800 + (clampedMidi - 48) * 38),
-    );
-    const sustainCutoff = Math.min(peakCutoff * 0.65, Math.max(baseFreq * 1.5, 420 + velNorm * 1650));
-    const filterDecaySec = Math.max(0.25, 1.6 - ((clampedMidi - 21) / 87) * 1.15);
-
-    filter.frequency.setValueAtTime(peakCutoff, startSec);
-    filter.frequency.exponentialRampToValueAtTime(
-      Math.max(120, sustainCutoff),
-      startSec + filterDecaySec,
+    oscA.detune.setValueAtTime(
+      includeBrightOsc ? this.centsOffset - detuneSpreadCents : this.centsOffset,
+      startSec,
     );
 
-    // Piano amplitude envelope: crisp hammer attack + full, punchy two-stage string decay
+    // Piano amplitude envelope: crisp hammer attack + natural two-stage string decay
     const ampGain = ctx.createGain();
     const peakGain =
       (0.14 + Math.pow(velNorm, 1.25) * 0.54) *
       (clampedMidi < 44 ? 1.12 : clampedMidi > 80 ? 0.88 : 1.0);
     const attackSec = 0.003 + (1 - velNorm) * 0.006;
-    // Bass rings ~5.6s, treble rings ~1.1s; when sustained by pedal, extend lush string ring until damper drop
-    const baseRingDecaySec = Math.max(0.95, 5.6 - ((clampedMidi - 21) / 87) * 4.5);
+    // Crisp, clean acoustic fade across registers (2.8s bass down to 0.7s treble)
+    const baseRingDecaySec = Math.max(0.7, 2.8 - ((clampedMidi - 21) / 87) * 2.1);
     const hasPedalTail =
       typeof pedaledDurationSec === 'number' &&
       Number.isFinite(pedaledDurationSec) &&
       pedaledDurationSec > 0.15;
     const ringDecaySec = hasPedalTail
-      ? Math.max(baseRingDecaySec, Math.min(7.2, pedaledDurationSec + 0.85))
+      ? Math.max(baseRingDecaySec, Math.min(3.2, pedaledDurationSec + 0.35))
       : baseRingDecaySec;
 
+    const bodyPeak = includeBrightOsc ? peakGain * 0.82 : peakGain;
     ampGain.gain.setValueAtTime(0.0001, startSec);
-    ampGain.gain.linearRampToValueAtTime(peakGain, startSec + attackSec);
-    // Natural pluck-to-singing drop
-    const singingStartSec = startSec + attackSec + Math.min(0.22, ringDecaySec * 0.14);
+    ampGain.gain.linearRampToValueAtTime(bodyPeak, startSec + attackSec);
+    const singingStartSec = startSec + attackSec + Math.min(0.18, ringDecaySec * 0.14);
     ampGain.gain.exponentialRampToValueAtTime(
-      Math.max(0.0002, peakGain * 0.56),
+      Math.max(0.0002, bodyPeak * 0.44),
       singingStartSec,
     );
     if (hasPedalTail && startSec + pedaledDurationSec > singingStartSec + 0.05) {
-      // Warm sustained piano string resonance while dampers are lifted
+      // Fade sustained pedal tails smoothly down to 5% so held chords never muddy the next phrase
       ampGain.gain.exponentialRampToValueAtTime(
-        Math.max(0.0002, peakGain * 0.14),
+        Math.max(0.0002, bodyPeak * 0.05),
         startSec + pedaledDurationSec,
       );
     }
     ampGain.gain.exponentialRampToValueAtTime(0.0001, startSec + ringDecaySec);
 
-    // Connect oscillators -> filter -> ampGain -> hand bus
-    oscA.connect(oscAGain);
-    oscB.connect(oscBGain);
-    oscAGain.connect(filter);
-    oscBGain.connect(filter);
-    if (oscSub && subGain) {
-      oscSub.connect(subGain);
-      subGain.connect(filter);
-    }
-    filter.connect(ampGain);
-
-    const targetBus = hand === 'RH' ? this.rhGainNode : this.lhGainNode;
+    oscA.connect(ampGain);
     ampGain.connect(targetBus);
 
-    // Soft hammer felt transient burst (skipped under dense >= 10-voice load to prevent audio xruns)
-    if (this.noiseBuffer && includeHammerNoise) {
-      const hammerSrc = ctx.createBufferSource();
-      hammerSrc.buffer = this.noiseBuffer;
-
-      const hammerFilter = ctx.createBiquadFilter();
-      hammerFilter.type = 'bandpass';
-      hammerFilter.frequency.value = Math.min(5200, Math.max(900, baseFreq * 3.6 + 1100));
-      hammerFilter.Q.value = 1.4;
-
-      const hammerGain = ctx.createGain();
-      hammerGain.gain.setValueAtTime(peakGain * (0.14 + velNorm * 0.22), startSec);
-      hammerGain.gain.exponentialRampToValueAtTime(0.0001, startSec + 0.028);
-
-      hammerSrc.connect(hammerFilter);
-      hammerFilter.connect(hammerGain);
-      hammerGain.connect(targetBus);
-      hammerSrc.start(startSec);
-      hammerSrc.stop(startSec + 0.036);
-    }
-
-    oscA.start(startSec);
-    oscB.start(startSec);
-    oscSub?.start(startSec);
-
     const naturalStopSec = startSec + ringDecaySec + 0.08;
+    oscA.start(startSec);
     oscA.stop(naturalStopSec);
-    oscB.stop(naturalStopSec);
-    oscSub?.stop(naturalStopSec);
+
+    // 2. Optional fast-decaying brightness/shimmer oscillator (pure SIMD GainNode decay,
+    //    creating bright hammer strike -> warm sustained body evolution with 0 automated filters!)
+    let oscB: OscillatorNode | undefined;
+    let brightGain: GainNode | undefined;
+    if (includeBrightOsc) {
+      oscB = ctx.createOscillator();
+      const brightWave = this.getBrightWaveForPitch(clampedMidi);
+      if (brightWave) {
+        oscB.setPeriodicWave(brightWave);
+      } else {
+        oscB.type = 'triangle';
+      }
+      oscB.frequency.setValueAtTime(baseFreq, startSec);
+      oscB.detune.setValueAtTime(this.centsOffset + detuneSpreadCents, startSec);
+
+      brightGain = ctx.createGain();
+      const brightPeak = Math.max(0.0002, peakGain * (0.14 + Math.pow(velNorm, 1.4) * 0.34));
+      const brightDecaySec = Math.max(0.18, Math.min(0.45, 0.45 - ((clampedMidi - 21) / 87) * 0.27));
+      const brightStopSec = Math.min(naturalStopSec, startSec + attackSec + brightDecaySec + 0.04);
+
+      brightGain.gain.setValueAtTime(0.0001, startSec);
+      brightGain.gain.linearRampToValueAtTime(brightPeak, startSec + attackSec);
+      brightGain.gain.exponentialRampToValueAtTime(0.0001, startSec + attackSec + brightDecaySec);
+
+      oscB.connect(brightGain);
+      brightGain.connect(targetBus);
+      oscB.start(startSec);
+      oscB.stop(brightStopSec);
+    }
 
     const voice: ActiveVoice = {
       voiceKey,
@@ -618,10 +588,9 @@ export class PianoSynth {
       cleanedUp: false,
       oscA,
       oscB,
-      oscSub,
       detuneSpreadCents,
       ampGain,
-      filter,
+      brightGain,
       cleanupTimer: null,
     };
 
@@ -692,17 +661,19 @@ export class PianoSynth {
       return;
     }
 
-    // Dampers drop slightly slower in the low bass than in treble
-    const damperSec =
-      releaseDurationSec ?? (voice.pitchMidi < 44 ? 0.14 : voice.pitchMidi < 72 ? 0.095 : 0.065);
-    const stopSec = releaseTimeSec + damperSec + 0.025;
+    // Crisp 85 ms damper drop on noteOff / pedal lift so phrases never bleed into the next measure
+    const damperSec = releaseDurationSec ?? 0.085;
+    const stopSec = releaseTimeSec + damperSec + 0.02;
 
     try {
       voice.ampGain.gain.cancelScheduledValues(releaseTimeSec);
-      voice.ampGain.gain.setTargetAtTime(0.0001, releaseTimeSec, damperSec / 3.2);
+      voice.ampGain.gain.setTargetAtTime(0.0001, releaseTimeSec, damperSec / 3.5);
       voice.oscA.stop(stopSec);
-      voice.oscB.stop(stopSec);
-      voice.oscSub?.stop(stopSec);
+      if (voice.brightGain) {
+        voice.brightGain.gain.cancelScheduledValues(releaseTimeSec);
+        voice.brightGain.gain.setTargetAtTime(0.0001, releaseTimeSec, damperSec / 3.5);
+      }
+      voice.oscB?.stop(stopSec);
     } catch {
       // Already stopped
     }
@@ -750,8 +721,11 @@ export class PianoSynth {
       voice.ampGain.gain.cancelScheduledValues(fadeStart);
       voice.ampGain.gain.setTargetAtTime(0.0001, fadeStart, fadeSec / 3.2);
       voice.oscA.stop(stopSec);
-      voice.oscB.stop(stopSec);
-      voice.oscSub?.stop(stopSec);
+      if (voice.brightGain) {
+        voice.brightGain.gain.cancelScheduledValues(fadeStart);
+        voice.brightGain.gain.setTargetAtTime(0.0001, fadeStart, fadeSec / 3.2);
+      }
+      voice.oscB?.stop(stopSec);
     } catch {
       // Already stopped
     }
@@ -772,9 +746,8 @@ export class PianoSynth {
     try {
       voice.oscA.onended = null;
       voice.oscA.disconnect();
-      voice.oscB.disconnect();
-      voice.oscSub?.disconnect();
-      voice.filter.disconnect();
+      voice.oscB?.disconnect();
+      voice.brightGain?.disconnect();
       voice.ampGain.disconnect();
     } catch {
       // Safe cleanup

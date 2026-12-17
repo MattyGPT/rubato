@@ -25,7 +25,7 @@ export interface PedalSpanMs {
   endMs: number;
 }
 
-export const MAX_PEDAL_SUSTAIN_MS = 6500;
+export const MAX_PEDAL_SUSTAIN_MS = 2600;
 const RE_STRIKE_GAP_MS = 15;
 const CC64_DOWN_THRESHOLD = 64;
 
@@ -36,7 +36,7 @@ const CC64_DOWN_THRESHOLD = 64;
  * If the key release (`offsetMs`) occurs while a sustain pedal span is depressed
  * (`span.startMs <= offsetMs && offsetMs < span.endMs`), the dampers stay lifted
  * until `span.endMs` (clamped just before `nextSamePitchOnsetMs - 15` on key re-strike,
- * and capped at `onsetMs + 6500` natural piano string decay).
+ * and capped at `onsetMs + 2600` so pedaled harmonies fade cleanly without mud).
  */
 export function computePedalSustainedOffsetMs(
   onsetMs: number,
@@ -140,8 +140,8 @@ export interface PlaybackState {
 
 export type PlaybackStateListener = (state: PlaybackState) => void;
 
-const SCHEDULER_INTERVAL_MS = 25;
-const LOOKAHEAD_SEC = 0.35;
+const SCHEDULER_INTERVAL_MS = 45;
+const LOOKAHEAD_SEC = 0.5;
 
 /**
  * Single-AudioContext master clock synchronizing Layer 0 Original Audio (TimeStretchPlayer)
@@ -221,9 +221,14 @@ export class PlaybackEngine {
       (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return null;
     try {
-      return new AudioCtx();
+      // Use 'playback' buffer sizing (40-80ms on Linux PipeWire) to prevent 2.6ms interactive xruns
+      return new AudioCtx({ latencyHint: 'playback' });
     } catch {
-      return null;
+      try {
+        return new AudioCtx();
+      } catch {
+        return null;
+      }
     }
   }
 
@@ -808,6 +813,11 @@ export class PlaybackEngine {
     this.emitState();
   }
 
+  private isSynthAudible(): boolean {
+    const { synthGain } = this.getEffectiveGains();
+    return synthGain >= 0.005 && this.synthMasterGain >= 0.005;
+  }
+
   /**
    * Constant-power A/B crossfader:
    * 0.0 = 100% Original Mic, 1.0 = 100% Grand Piano Synth.
@@ -815,8 +825,23 @@ export class PlaybackEngine {
   public setAbBlend(blend: number): void {
     const clamped = Number.isFinite(blend) ? Math.max(0, Math.min(1, blend)) : 1;
     if (Math.abs(clamped - this.abBlend) < 1e-6) return;
+    const wasAudible = this.isSynthAudible();
     this.abBlend = clamped;
     this.applyCrossfadeGains();
+    const nowAudible = this.isSynthAudible();
+
+    if (this.isPlaying) {
+      if (wasAudible && !nowAudible) {
+        this.synth.allNotesOff(false);
+        this.scheduledVoiceKeys.clear();
+      } else if (!wasAudible && nowAudible) {
+        const currentMs = this.getCurrentTimeMs();
+        this.lastScheduledMs = currentMs - 1;
+        this.scheduledVoiceKeys.clear();
+        this.resetCursorsForMs(this.lastScheduledMs);
+        this.runSchedulerTick();
+      }
+    }
     this.emitState();
   }
 
@@ -835,8 +860,23 @@ export class PlaybackEngine {
   public setSynthGain(gain: number): void {
     const clamped = Number.isFinite(gain) ? Math.max(0, Math.min(2.5, gain)) : 1.0;
     if (Math.abs(clamped - this.synthMasterGain) < 1e-6) return;
+    const wasAudible = this.isSynthAudible();
     this.synthMasterGain = clamped;
     this.synth.setMasterGain(clamped);
+    const nowAudible = this.isSynthAudible();
+
+    if (this.isPlaying) {
+      if (wasAudible && !nowAudible) {
+        this.synth.allNotesOff(false);
+        this.scheduledVoiceKeys.clear();
+      } else if (!wasAudible && nowAudible) {
+        const currentMs = this.getCurrentTimeMs();
+        this.lastScheduledMs = currentMs - 1;
+        this.scheduledVoiceKeys.clear();
+        this.resetCursorsForMs(this.lastScheduledMs);
+        this.runSchedulerTick();
+      }
+    }
     this.emitState();
   }
 
@@ -1154,8 +1194,18 @@ export class PlaybackEngine {
       this.nextPedalCursor++;
     }
 
-    // Schedule PianoSynth note-on & sample-accurate pedal-sustained note-off in O(1) amortized time
+    // Bypass PianoSynth completely when synth is silent (e.g. 100% Original Audio / Mic mode -> 0.0% synth CPU!)
+    const synthSilent = !this.isSynthAudible();
     const notes = this.scheduledNotes;
+    if (synthSilent) {
+      while (this.nextNoteCursor < notes.length && notes[this.nextNoteCursor].onsetMs <= effectiveEndMs) {
+        this.nextNoteCursor++;
+      }
+      this.lastScheduledMs = Math.max(this.lastScheduledMs, effectiveEndMs);
+      return;
+    }
+
+    // Schedule PianoSynth note-on & sample-accurate pedal-sustained note-off in O(1) amortized time
     while (this.nextNoteCursor < notes.length) {
       const note = notes[this.nextNoteCursor];
       if (note.onsetMs <= this.lastScheduledMs) {

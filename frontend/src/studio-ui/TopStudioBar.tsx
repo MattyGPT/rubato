@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Download,
@@ -10,6 +10,7 @@ import {
   Mic,
   Moon,
   Music2,
+  Pencil,
   Printer,
   Save,
   Settings,
@@ -51,8 +52,34 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
   const isSaving = useStudioStore((s) => s.isSaving);
   const hasUnsavedChanges = useStudioStore((s) => s.hasUnsavedChanges);
   const saveActiveProjectToBackend = useStudioStore((s) => s.saveActiveProjectToBackend);
+  const renameProject = useStudioStore((s) => s.renameProject);
   const pushToast = useStudioStore((s) => s.pushToast);
   const selectProject = useStudioStore((s) => s.selectProject);
+
+  const [editInfoOpen, setEditInfoOpen] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [composerDraft, setComposerDraft] = useState('');
+  const editPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!editInfoOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (editPopoverRef.current && !editPopoverRef.current.contains(e.target as Node)) {
+        setEditInfoOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setEditInfoOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [editInfoOpen]);
 
   const paperSurface = useStudioStore((s) => s.paperSurface);
   const setPaperSurface = useStudioStore((s) => s.setPaperSurface);
@@ -127,28 +154,107 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({
           })}
         </nav>
 
-        {/* Project Selector */}
-        <div className="hidden xl:flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1">
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              backendConnected ? 'bg-[#3DB8A8]' : 'bg-[#E5A93C]'
-            }`}
-            title={backendConnected ? 'Connected to local Python engine' : 'Local Studio Fixture'}
-          />
-          <FileText className="h-3.5 w-3.5 text-[#7D8599]" />
-          <select
-            aria-label="Active Project"
-            data-testid="project-selector"
-            value={activeProject.manifest.projectId}
-            onChange={(e) => void selectProject(e.target.value)}
-            className="max-w-[132px] truncate bg-transparent text-xs font-medium text-[#E8EAF0] focus:outline-none cursor-pointer"
-          >
-            {projects.map((p) => (
-              <option key={p.projectId} value={p.projectId} className="bg-[#171A21] text-[#E8EAF0]">
-                {p.title}
-              </option>
-            ))}
-          </select>
+        {/* Project Selector + Quick Title & Composer Edit Popover */}
+        <div ref={editPopoverRef} className="relative hidden md:flex items-center">
+          <div className="flex items-center gap-1.5 rounded-md border border-[#2A2F3D] bg-[#101217] px-2 py-1">
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                backendConnected ? 'bg-[#3DB8A8]' : 'bg-[#E5A93C]'
+              }`}
+              title={backendConnected ? 'Connected to local Python engine' : 'Local Studio Fixture'}
+            />
+            <FileText className="h-3.5 w-3.5 shrink-0 text-[#7D8599]" />
+            <select
+              aria-label="Active Project"
+              data-testid="project-selector"
+              value={activeProject.manifest.projectId}
+              onChange={(e) => void selectProject(e.target.value)}
+              className="max-w-[116px] xl:max-w-[132px] truncate bg-transparent text-xs font-medium text-[#E8EAF0] focus:outline-none cursor-pointer"
+            >
+              {projects.map((p) => (
+                <option key={p.projectId} value={p.projectId} className="bg-[#171A21] text-[#E8EAF0]">
+                  {p.title}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              data-testid="edit-song-info-btn"
+              title="Edit Song Title & Composer"
+              aria-label="Edit Song Title & Composer"
+              onClick={() => {
+                if (!editInfoOpen) {
+                  setTitleDraft(activeProject.score.metadata.title || activeProject.manifest.name);
+                  setComposerDraft(activeProject.score.metadata.composer ?? '');
+                }
+                setEditInfoOpen((v) => !v);
+              }}
+              className="ml-0.5 rounded p-0.5 text-[#8E96AA] hover:bg-[#212530] hover:text-[#E5A93C] transition-colors cursor-pointer"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+          </div>
+
+          {editInfoOpen && (
+            <form
+              data-testid="edit-song-info-popover"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!titleDraft.trim()) return;
+                await renameProject(
+                  activeProject.manifest.projectId,
+                  titleDraft.trim(),
+                  composerDraft.trim() || null,
+                );
+                setEditInfoOpen(false);
+              }}
+              className="absolute top-full left-0 z-50 mt-1.5 w-72 space-y-2.5 rounded-lg border border-[#3A4154] bg-[#171A21] p-3 shadow-2xl"
+            >
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[#E5A93C]">
+                Edit Song Info
+              </div>
+              <label className="block space-y-1">
+                <span className="text-[10px] text-[#8E96AA]">Song Title</span>
+                <input
+                  autoFocus
+                  type="text"
+                  required
+                  data-testid="edit-song-title-input"
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-xs text-[#FCFBF7] focus:border-[#E5A93C] focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[10px] text-[#8E96AA]">Composer</span>
+                <input
+                  type="text"
+                  data-testid="edit-song-composer-input"
+                  value={composerDraft}
+                  onChange={(e) => setComposerDraft(e.target.value)}
+                  placeholder="Composer or Artist"
+                  className="w-full rounded border border-[#2A2F3D] bg-[#101217] px-2 py-1 text-xs text-[#FCFBF7] placeholder:text-[#5B6378] focus:border-[#E5A93C] focus:outline-none"
+                />
+              </label>
+              <div className="flex items-center justify-end gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setEditInfoOpen(false)}
+                  className="rounded border border-[#2A2F3D] bg-[#212530] px-2.5 py-1 text-[11px] text-[#C8CDD9] hover:text-[#FCFBF7] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  data-testid="edit-song-info-save-btn"
+                  disabled={!titleDraft.trim()}
+                  className="rounded bg-[#E5A93C] px-3 py-1 text-[11px] font-semibold text-[#101217] hover:bg-[#EEB752] disabled:opacity-45 cursor-pointer"
+                >
+                  Save
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       </div>
 

@@ -313,6 +313,7 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   // Offscreen static background canvas cache so 60fps playback only blits bgCanvas + playhead (~0.1 ms)
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgDirtyRef = useRef(true);
+  const lastDrawnPlayXRef = useRef<number>(Number.NaN);
 
   const rebuildStaticBackground = useCallback((w: number, h: number, dpr: number) => {
     if (typeof document === 'undefined') return null;
@@ -490,71 +491,86 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     return bg;
   }, []);
 
-  const drawFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  const drawFrame = useCallback(
+    (force = true) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    const p = renderRef.current;
-    const w = p.canvasWidth;
-    const h = p.height;
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const targetW = Math.floor(w * dpr);
-    const targetH = Math.floor(h * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-      bgDirtyRef.current = true;
-    }
+      const p = renderRef.current;
+      const w = p.canvasWidth;
+      const h = p.height;
+      const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
+      const playX = p.msToX(playheadMs);
 
-    let bg = bgCanvasRef.current;
-    if (bgDirtyRef.current || !bg || bg.width !== targetW || bg.height !== targetH) {
-      bg = rebuildStaticBackground(w, h, dpr);
-    }
+      // Skip redundant playback canvas blits when playhead moved < 0.5 px and bg is clean
+      if (
+        !force &&
+        !bgDirtyRef.current &&
+        Math.abs(playX - lastDrawnPlayXRef.current) < 0.5
+      ) {
+        return;
+      }
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      const targetW = Math.floor(w * dpr);
+      const targetH = Math.floor(h * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        bgDirtyRef.current = true;
+      }
 
-    // 1. O(1) GPU blit of cached static waveform + ruler + beat grid (~0.08 ms)
-    if (bg) {
-      ctx.drawImage(bg, 0, 0, w, h);
-    } else {
-      ctx.fillStyle = '#12151C';
-      ctx.fillRect(0, 0, w, h);
-    }
+      let bg = bgCanvasRef.current;
+      if (bgDirtyRef.current || !bg || bg.width !== targetW || bg.height !== targetH) {
+        bg = rebuildStaticBackground(w, h, dpr);
+      }
 
-    // 2. Subtle played-region tint + 60fps Playhead Line + Scrubber Cap
-    const playheadMs = p.getPlayheadMs ? p.getPlayheadMs() : p.currentTimeMs;
-    const playX = p.msToX(playheadMs);
-    if (playX > 0) {
-      ctx.fillStyle = 'rgba(229, 169, 60, 0.11)';
-      ctx.fillRect(0, RULER_HEIGHT, Math.min(w, playX), Math.max(0, h - RULER_HEIGHT));
-    }
-    if (playX >= 0 && playX <= w) {
-      ctx.strokeStyle = '#E5A93C';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.moveTo(playX, 0);
-      ctx.lineTo(playX, h);
-      ctx.stroke();
+      lastDrawnPlayXRef.current = playX;
 
-      ctx.fillStyle = '#E5A93C';
-      ctx.beginPath();
-      ctx.moveTo(playX - 5, 0);
-      ctx.lineTo(playX + 5, 0);
-      ctx.lineTo(playX, 7);
-      ctx.closePath();
-      ctx.fill();
-    }
+      ctx.save();
+      ctx.scale(dpr, dpr);
 
-    ctx.restore();
-  }, [rebuildStaticBackground]);
+      // 1. O(1) GPU blit of cached static waveform + ruler + beat grid (~0.08 ms)
+      if (bg) {
+        ctx.drawImage(bg, 0, 0, w, h);
+      } else {
+        ctx.fillStyle = '#12151C';
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // 2. Subtle played-region tint + 60fps Playhead Line + Scrubber Cap
+      if (playX > 0) {
+        ctx.fillStyle = 'rgba(229, 169, 60, 0.11)';
+        ctx.fillRect(0, RULER_HEIGHT, Math.min(w, playX), Math.max(0, h - RULER_HEIGHT));
+      }
+      if (playX >= 0 && playX <= w) {
+        ctx.strokeStyle = '#E5A93C';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(playX, 0);
+        ctx.lineTo(playX, h);
+        ctx.stroke();
+
+        ctx.fillStyle = '#E5A93C';
+        ctx.beginPath();
+        ctx.moveTo(playX - 5, 0);
+        ctx.lineTo(playX + 5, 0);
+        ctx.lineTo(playX, 7);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.restore();
+    },
+    [rebuildStaticBackground],
+  );
 
   // Mark static offscreen background dirty ONLY when static data/viewport/controls change
   useEffect(() => {
     bgDirtyRef.current = true;
-    drawFrame();
+    drawFrame(true);
   }, [
     drawFrame,
     canvasWidth,
@@ -572,15 +588,15 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
 
   // Redraw playhead overlay when static currentTimeMs changes (without rebuilding static bg!)
   useEffect(() => {
-    drawFrame();
+    drawFrame(true);
   }, [drawFrame, currentTimeMs]);
 
-  // Smooth 60 fps rAF loop during playback
+  // Smooth 60 fps rAF loop during playback (skips sub-pixel no-op frames)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
     const tick = () => {
-      drawFrame();
+      drawFrame(false);
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);

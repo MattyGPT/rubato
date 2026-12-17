@@ -81,8 +81,9 @@ const TransportTimecodeDisplay: React.FC<{
     let rafId = 0;
     let lastDrawAt = -100;
 
-    const updateReadout = (now: number) => {
-      if (now - lastDrawAt >= 66) {
+    const updateReadout = () => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastDrawAt >= 60) {
         lastDrawAt = now;
         const ms = getPlayheadMs();
         const tc = formatTimecode(ms);
