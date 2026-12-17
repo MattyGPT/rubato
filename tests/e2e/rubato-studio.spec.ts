@@ -227,6 +227,19 @@ test.describe('Rubato Studio E2E — Tri-Linked Engraving, Direct Editing, Expor
       await page.screenshot({ path: engraveShot, fullPage: false });
     }
 
+    // 3b. Wave 18 Print Score Dialog via Ctrl+P (Destination, Pages, Copies, Duplex, Save as PDF)
+    await page.keyboard.press('Control+p');
+    await expect(page.getByTestId('print-score-modal')).toBeVisible();
+    await expect(page.getByTestId('print-destination-select')).toContainText('Save as Vector PDF');
+    await page.getByTestId('print-pages-custom-btn').click();
+    await expect(page.getByTestId('print-page-range-input')).toBeVisible();
+    await expect(page.getByTestId('print-copies-input')).toBeVisible();
+    await expect(page.getByTestId('print-duplex-select')).toBeVisible();
+    await expect(page.getByTestId('print-save-pdf-btn')).toBeVisible();
+    await expect(page.getByTestId('print-submit-btn')).toBeVisible();
+    await page.getByTestId('print-modal-close-btn').click();
+    await expect(page.getByTestId('print-score-modal')).toBeHidden();
+
     // 4. Studio mode: mic selector + room calibration
     await page.getByTestId('mode-tab-studio').click();
     await expect(page.getByTestId('studio-record-view')).toBeVisible();

@@ -140,10 +140,29 @@ body,
 }
 
 @media print {
-  body {
+  html,
+  body,
+  #root,
+  main {
+    height: auto !important;
+    overflow: visible !important;
     background: #ffffff !important;
   }
-  .no-print {
+  .no-print,
+  .playback-playhead,
+  [data-testid="score-playhead"],
+  .active-note-glow,
+  .active-playing-notes-pool,
+  .active-playing-note,
+  .studio-overlay {
     display: none !important;
+  }
+  .rubato-score-page {
+    break-after: page;
+    page-break-after: always;
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 auto !important;
+    content-visibility: visible !important;
   }
 }

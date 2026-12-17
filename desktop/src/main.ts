@@ -19,7 +19,7 @@
  *     `--smoke-test` (`RUBATO_DESKTOP_SMOKE=1`) verification mode.
  */
 
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
@@ -43,6 +43,9 @@ import {
 import type {
   BridgeInfo,
   OpenFilePayload,
+  PrinterInfo,
+  PrintPdfDocumentOptions,
+  PrintPdfDocumentResult,
   PrintToPdfOptions,
   PrintToPdfResult,
   RubatoMenuAction,
@@ -834,11 +837,7 @@ function buildAppMenu(): Menu {
         {
           label: "Print…",
           accelerator: "CmdOrCtrl+P",
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.print({ silent: false, printBackground: true });
-            }
-          },
+          click: () => sendMenuAction("print"),
         },
         { type: "separator" },
         isMac ? { role: "close" } : { role: "quit" },
@@ -933,6 +932,105 @@ function buildAppMenu(): Menu {
   ];
 
   return Menu.buildFromTemplate(template);
+}
+
+const PAGE_RANGE_RE = /^\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/;
+
+function parseLpstatOutput(output: string): PrinterInfo[] {
+  let defaultName = "";
+  const printers: PrinterInfo[] = [];
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const defaultMatch = /^system default destination:\s*(\S+)/i.exec(line);
+    if (defaultMatch) {
+      defaultName = defaultMatch[1];
+      continue;
+    }
+
+    const printerMatch = /^printer\s+(\S+)\s+(.*)$/i.exec(line);
+    if (printerMatch) {
+      const name = printerMatch[1];
+      const desc = printerMatch[2].trim();
+      printers.push({
+        name,
+        displayName: name.replace(/_/g, " "),
+        description: desc,
+        status: desc.toLowerCase().includes("disabled") ? 1 : 0,
+        isDefault: false,
+      });
+    }
+  }
+
+  if (defaultName) {
+    for (const p of printers) {
+      if (p.name === defaultName) {
+        p.isDefault = true;
+      }
+    }
+  }
+  return printers;
+}
+
+function discoverPrintersViaLpstat(): Promise<PrinterInfo[]> {
+  if (process.platform === "win32") {
+    return Promise.resolve([]);
+  }
+  return new Promise((resolve) => {
+    execFile("lpstat", ["-p", "-d"], { timeout: 5000 }, (_err, stdout) => {
+      // lpstat may exit non-zero when no default destination is configured while still
+      // listing all installed printers on stdout; always parse stdout cleanly.
+      const text = typeof stdout === "string" ? stdout : "";
+      resolve(text ? parseLpstatOutput(text) : []);
+    });
+  });
+}
+
+async function discoverPrinters(): Promise<PrinterInfo[]> {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      const electronPrinters = await mainWindow.webContents.getPrintersAsync();
+      if (Array.isArray(electronPrinters) && electronPrinters.length > 0) {
+        return electronPrinters.map((p) => ({
+          name: p.name,
+          displayName: p.displayName || p.name,
+          description: p.description || "",
+          status: typeof p.status === "number" ? p.status : 0,
+          isDefault: Boolean(p.isDefault),
+        }));
+      }
+    } catch {
+      // Fall through to lpstat fallback on Linux/macOS
+    }
+  }
+
+  if (process.platform !== "win32") {
+    return discoverPrintersViaLpstat();
+  }
+  return [];
+}
+
+function runLpCommand(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const outChunks: string[] = [];
+    const errChunks: string[] = [];
+    const child = spawn("lp", args, { stdio: ["ignore", "pipe", "pipe"] });
+
+    child.stdout?.on("data", (buf: Buffer) => outChunks.push(buf.toString("utf-8")));
+    child.stderr?.on("data", (buf: Buffer) => errChunks.push(buf.toString("utf-8")));
+    child.on("error", (err) => {
+      resolve({ ok: false, stdout: "", stderr: err.message });
+    });
+    child.on("exit", (code) => {
+      resolve({
+        ok: code === 0,
+        stdout: outChunks.join("").trim(),
+        stderr: errChunks.join("").trim(),
+      });
+    });
+  });
 }
 
 function getBridgeInfoPayload(): BridgeInfo {
@@ -1072,6 +1170,139 @@ function registerIpcHandlers(): void {
         savedPath: res.filePath,
         byteLength: pdfBuf.byteLength,
       };
+    },
+  );
+
+  ipcMain.handle("rubato:get-printers", async (): Promise<PrinterInfo[]> => {
+    return discoverPrinters();
+  });
+
+  ipcMain.handle(
+    "rubato:print-pdf-document",
+    async (_evt, opts: PrintPdfDocumentOptions): Promise<PrintPdfDocumentResult> => {
+      if (process.platform === "win32") {
+        return {
+          ok: false,
+          error:
+            "Direct CUPS PDF spooling is unavailable on Windows; use System Print Dialog or Save as PDF.",
+        };
+      }
+
+      if (!opts || typeof opts.base64Data !== "string" || !opts.base64Data.trim()) {
+        return { ok: false, error: "PDF payload is empty." };
+      }
+
+      const pdfBuf = Buffer.from(opts.base64Data, "base64");
+      if (pdfBuf.byteLength < 5 || !pdfBuf.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
+        return { ok: false, error: "Invalid PDF document payload." };
+      }
+
+      const rawCopies =
+        typeof opts.copies === "number" && Number.isFinite(opts.copies)
+          ? Math.round(opts.copies)
+          : 1;
+      const copies = Math.max(1, Math.min(99, rawCopies));
+
+      let cleanPageRange = "";
+      if (typeof opts.pageRange === "string" && opts.pageRange.trim()) {
+        const trimmedRange = opts.pageRange.trim();
+        if (!PAGE_RANGE_RE.test(trimmedRange)) {
+          return {
+            ok: false,
+            error: "Invalid page range format (expected e.g. '1-4, 6').",
+          };
+        }
+        cleanPageRange = trimmedRange.replace(/\s+/g, "");
+      }
+
+      const requestedPrinter =
+        typeof opts.printerName === "string" ? opts.printerName.trim() : "";
+      if (requestedPrinter) {
+        const availablePrinters = await discoverPrinters();
+        const found = availablePrinters.some((p) => p.name === requestedPrinter);
+        if (!found) {
+          return {
+            ok: false,
+            error: `Printer "${requestedPrinter}" was not found on this system.`,
+          };
+        }
+      }
+
+      const safeTitle = (typeof opts.title === "string" ? opts.title : "Rubato Score")
+        .replace(/[\r\n\0]/g, " ")
+        .trim()
+        .slice(0, 120);
+
+      const tmpPdfPath = path.join(os.tmpdir(), `rubato-print-${crypto.randomUUID()}.pdf`);
+      try {
+        await fs.writeFile(tmpPdfPath, pdfBuf, { mode: 0o600 });
+
+        const lpArgs: string[] = [];
+        if (requestedPrinter) {
+          lpArgs.push("-d", requestedPrinter);
+        }
+        lpArgs.push("-n", String(copies));
+        if (safeTitle) {
+          lpArgs.push("-t", safeTitle);
+        }
+        if (cleanPageRange) {
+          lpArgs.push("-P", cleanPageRange);
+        }
+        if (opts.duplex === "long-edge") {
+          lpArgs.push("-o", "sides=two-sided-long-edge");
+        } else if (opts.duplex === "short-edge") {
+          lpArgs.push("-o", "sides=two-sided-short-edge");
+        } else if (opts.duplex === "none") {
+          lpArgs.push("-o", "sides=one-sided");
+        }
+        lpArgs.push("--", tmpPdfPath);
+
+        const res = await runLpCommand(lpArgs);
+        if (!res.ok) {
+          return {
+            ok: false,
+            printerName: requestedPrinter || undefined,
+            error: res.stderr || "CUPS lp command failed to queue print job.",
+          };
+        }
+        return {
+          ok: true,
+          jobInfo: res.stdout || "Print job queued",
+          printerName: requestedPrinter || undefined,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          printerName: requestedPrinter || undefined,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        await fs.unlink(tmpPdfPath).catch(() => {});
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "rubato:print-native",
+    async (): Promise<{ ok: boolean; error?: string }> => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { ok: false, error: "No active Rubato window for printing." };
+      }
+      return new Promise((resolve) => {
+        mainWindow!.webContents.print(
+          { silent: false, printBackground: true },
+          (success, failureReason) => {
+            if (success) {
+              resolve({ ok: true });
+            } else {
+              resolve({
+                ok: false,
+                error: failureReason || "Print canceled or failed.",
+              });
+            }
+          },
+        );
+      });
     },
   );
 
@@ -1241,6 +1472,9 @@ async function runSmokeVerification(): Promise<void> {
         tokenMatches: b?.getAuthToken?.() === ${JSON.stringify(sidecar.authToken)},
         methods: {
           printToPDF: typeof b?.printToPDF === 'function',
+          getPrinters: typeof b?.getPrinters === 'function',
+          printPdfDocument: typeof b?.printPdfDocument === 'function',
+          printNative: typeof b?.printNative === 'function',
           saveBinaryFile: typeof b?.saveBinaryFile === 'function',
           openFileDialog: typeof b?.openFileDialog === 'function',
           onMenuAction: typeof b?.onMenuAction === 'function',

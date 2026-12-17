@@ -7,7 +7,6 @@ import {
   fetchProjectPeaksApi,
   getPlatformBridge,
   getSystemDependenciesApi,
-  isDesktopApp,
   saveBlobViaBridgeOrBrowser,
   type DependencyStatus,
 } from '@/data/apiClient';
@@ -26,6 +25,7 @@ import { WaveformCanvas } from '@/waveform';
 import { CanvasToolbar } from './CanvasToolbar';
 import { ExportHubModal } from './ExportHubModal';
 import { LibraryView } from './LibraryView';
+import { PrintScoreModal } from './PrintScoreModal';
 import { RightInspector } from './RightInspector';
 import { SettingsModal } from './SettingsModal';
 import { SetupWizardModal, SKIP_DEP_PROMPT_KEY } from './SetupWizardModal';
@@ -125,6 +125,7 @@ export const RubatoStudioApp: React.FC = () => {
   const fetchProjectsFromBackend = useStudioStore((s) => s.fetchProjectsFromBackend);
 
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [printModalOpen, setPrintModalOpen] = useState(false);
   const [realPeaks, setRealPeaks] = useState<Float32Array | null>(null);
   const [initialDepSnapshot, setInitialDepSnapshot] = useState<DependencyStatus[] | undefined>(
     undefined,
@@ -450,8 +451,19 @@ export const RubatoStudioApp: React.FC = () => {
         return;
       }
 
+      // Print Score Dialog (Ctrl/Cmd + P)
+      if (mod && !e.altKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setPrintModalOpen(true);
+        return;
+      }
+
       // Close open modals on Escape first
       if (e.key === 'Escape') {
+        if (printModalOpen) {
+          setPrintModalOpen(false);
+          return;
+        }
         if (shortcutsModalOpen) {
           setShortcutsModalOpen(false);
           return;
@@ -616,6 +628,7 @@ export const RubatoStudioApp: React.FC = () => {
     selectedNoteId,
     selectedDetail,
     noteInputMode,
+    printModalOpen,
     shortcutsModalOpen,
     snapshotsModalOpen,
     exportHubOpen,
@@ -701,12 +714,7 @@ export const RubatoStudioApp: React.FC = () => {
   ]);
 
   const handlePrintPreview = useCallback(() => {
-    const bridge = getPlatformBridge();
-    if (isDesktopApp() && typeof bridge?.printToPDF === 'function') {
-      void bridge.printToPDF();
-      return;
-    }
-    window.print();
+    setPrintModalOpen(true);
   }, []);
 
   // Electron Desktop Native OS Menu & File-Open Bridge Subscription
@@ -1021,6 +1029,16 @@ export const RubatoStudioApp: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Wave 18 Real Print Score Dialog (Direct Vector PDF Printing + Save as PDF) */}
+      <PrintScoreModal
+        open={printModalOpen}
+        svgPages={verovio.pages}
+        pageSetup={activeProject.score.pageSetup}
+        metadata={activeProject.score.metadata}
+        onClose={() => setPrintModalOpen(false)}
+        onNotify={pushToast}
+      />
 
       {/* M4 Unified Export & Import Hub Modal */}
       <ExportHubModal
