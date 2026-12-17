@@ -37,13 +37,18 @@ describe('Verovio 6.x WASM Engraving & Single-Engine Vector PDF Pipeline', () =>
     expect(result.pageCount).toBeGreaterThanOrEqual(2);
     expect(result.renderTimeMs).toBeLessThan(100);
 
-    // Confirm real SMuFL vector glyphs and canonical note IDs exist across engraved SVG pages
+    // Confirm real SMuFL vector glyphs, canonical note IDs, and real Page 1/N..N/N footers exist across engraved SVG pages
     const combinedSvg = result.pages.join('\n');
     expect(combinedSvg).toContain('<defs>');
     expect(combinedSvg).toContain('<path ');
     expect(combinedSvg).toContain('class="note"');
     expect(combinedSvg).toContain('id="n_0001"');
     expect(combinedSvg).toContain('Nocturne in C Minor');
+    expect(combinedSvg).not.toContain('__P__');
+    expect(combinedSvg).not.toContain('__N__');
+    for (let p = 1; p <= result.pageCount; p++) {
+      expect(result.pages[p - 1]).toContain(`Page ${p} / ${result.pageCount}`);
+    }
 
     // Verify SMuFL font switching (Bravura & Petaluma) produces valid distinct SVG glyphs
     const bravuraResult = await engraveMei(compiled.meiXml, {
@@ -82,9 +87,10 @@ describe('Verovio 6.x WASM Engraving & Single-Engine Vector PDF Pipeline', () =>
     expect(letterPdf.widthPt).toBeCloseTo(612, 0);
     expect(letterPdf.heightPt).toBeCloseTo(792, 0);
 
-    // Confirm embedded TrueType font descriptors & MediaBox exist inside PDF binary
+    // Confirm embedded TrueType font descriptors, exact multi-page /Type /Page count & MediaBox exist inside PDF binary
     const pdfLatin = new TextDecoder('latin1').decode(letterPdf.bytes);
-    expect(pdfLatin).toContain('/Type /Page');
+    const pdfPageMatches = pdfLatin.match(/\/Type \/Page\b(?!s)/g) ?? [];
+    expect(pdfPageMatches.length).toBe(letterPdf.pageCount);
     expect(pdfLatin).toContain('/FontDescriptor');
     expect(pdfLatin).toContain('/MediaBox [0 0 612 792]');
 

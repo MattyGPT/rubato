@@ -881,7 +881,7 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
 
     return (
       <div
-        className="flex flex-col items-center shrink-0"
+        className="rubato-score-page-wrapper flex flex-col items-center shrink-0"
         data-testid={`score-page-${pageNumber}`}
         style={
           layoutExtracted
@@ -1216,8 +1216,8 @@ const SingleScorePage: React.FC<SingleScorePageProps> = React.memo(
           </svg>
         </div>
 
-        {/* Subtle Folio Caption Below Page */}
-        <div className="mt-2.5 flex items-center gap-3 text-[11px] text-[#7D8599] font-mono-tabular">
+        {/* Subtle Folio Caption Below Page (UI-only, excluded from print) */}
+        <div className="no-print mt-2.5 flex items-center gap-3 text-[11px] text-[#7D8599] font-mono-tabular">
           <span>
             Page {pageNumber} / {totalPages}
           </span>
@@ -1345,7 +1345,7 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = React.m
   return (
     <div
       ref={containerRef}
-      className="relative flex flex-col items-center gap-8 px-6 py-6"
+      className="rubato-print-unclip relative flex flex-col items-center gap-8 px-6 py-6"
       data-testid="interactive-score-canvas"
     >
       {pageGroups.map((group, gIdx) => (
@@ -1353,8 +1353,8 @@ export const InteractiveScoreView: React.FC<InteractiveScoreViewProps> = React.m
           key={`group-${gIdx}`}
           className={
             facingPages
-              ? 'flex flex-wrap items-start justify-center gap-5'
-              : 'flex flex-col items-center'
+              ? 'rubato-score-page-group rubato-print-unclip flex flex-wrap items-start justify-center gap-5'
+              : 'rubato-score-page-group rubato-print-unclip flex flex-col items-center'
           }
         >
           {group.map(({ svg, idx }) => (

@@ -809,7 +809,7 @@ export const RubatoStudioApp: React.FC = () => {
   const totalDurationMs = activeTake?.durationMs ?? timeMap.getDurationMs();
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#101217] text-[#E8EAF0]">
+    <div className="rubato-print-unclip flex h-screen w-screen flex-col overflow-hidden bg-[#101217] text-[#E8EAF0]">
       <TopStudioBar
         isExportingPdf={isExportingPdf}
         canExportPdf={verovio.pages.length > 0}
@@ -829,7 +829,7 @@ export const RubatoStudioApp: React.FC = () => {
       )}
 
       {showScoreWorkspace && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="rubato-print-unclip flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* M2/M3 Studio Transport Bar in Score & Edit Mode */}
           {mode === 'score' && (
             <TransportBar
@@ -843,9 +843,9 @@ export const RubatoStudioApp: React.FC = () => {
             />
           )}
 
-          <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="rubato-print-unclip flex min-h-0 flex-1 overflow-hidden">
             {/* Primary Tri-Linked Canvas Column */}
-            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            <div className="rubato-print-unclip flex min-w-0 flex-1 flex-col overflow-hidden">
               <CanvasToolbar
                 pageCount={verovio.pageCount}
                 renderTimeMs={verovio.renderTimeMs}
@@ -920,7 +920,7 @@ export const RubatoStudioApp: React.FC = () => {
               )}
 
               {/* Primary Engraved Sheet Music Viewport */}
-              <main className="min-h-0 flex-1 overflow-auto bg-[#0D0F14]">
+              <main className="rubato-print-unclip min-h-0 flex-1 overflow-auto bg-[#0D0F14]">
                 <InteractiveScoreView
                   score={activeProject.score}
                   pages={verovio.pages}

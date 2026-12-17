@@ -519,7 +519,7 @@ function buildHeaderXml(score: ScoreDocument): { pgHead: string; pgFoot: string 
   footParts.push(
     `<rend halign="center" valign="bottom" fontsize="85%">${escapeXml(copyrightLine + provenanceSuffix)}</rend>`,
   );
-  footParts.push(`<rend halign="right" valign="bottom" fontsize="90%">Page <rend type="page-num"/></rend>`);
+  footParts.push('<rend halign="right" valign="bottom" fontsize="90%">Page __P__ / __N__</rend>');
 
   const pgFoot = `<pgFoot func="all">${footParts.join('')}</pgFoot>`;
   return { pgHead, pgFoot };
