@@ -38,7 +38,7 @@ const SUSTAIN_THRESHOLD = 64;
 const BRIGHT_OSC_VOICE_LIMIT = 14;
 const DUCK_CHORD_WINDOW_SEC = 0.04;
 const DUCK_GLIDE_TIME_CONSTANT_SEC = 0.065;
-const DUCK_FLOOR = 0.12;
+const DUCK_FLOOR = 0.1;
 
 /**
  * High-musicality, ultra-low-CPU pure SIMD Web Audio polyphonic grand piano synthesizer:
@@ -404,7 +404,7 @@ export class PianoSynth {
   }
 
   /**
-   * Current recency wave-ducking gain multiplier (0.12..1.0) for an active voice, or null if inactive.
+   * Current recency wave-ducking gain multiplier (0.10..1.0) for an active voice, or null if inactive.
    */
   public getVoiceDuckLevel(voiceKey: string): number | null {
     return this.voices.get(voiceKey)?.duckLevel ?? null;
@@ -517,14 +517,21 @@ export class PianoSynth {
       if (!isPedaledOrSustained && !isStillSounding) continue;
 
       const isBassAnchor = prevVoice.pitchMidi < 48;
-      const factor = isBassAnchor
-        ? isPedaledOrSustained
-          ? 0.84
-          : 0.9
-        : isPedaledOrSustained
-          ? 0.76
-          : 0.85;
-      const nextDuck = Math.max(DUCK_FLOOR, prevVoice.duckLevel * factor);
+      const isFirstStep = prevVoice.duckLevel >= 0.99;
+      let nextDuck: number;
+      if (isPedaledOrSustained) {
+        // 100% -> 72% -> 56.2% -> 43.8% -> ... -> 10% (treble/mid)
+        // 100% -> 80% -> 65.6% -> 53.8% -> ... -> 10% (bass anchor < 48)
+        if (isBassAnchor) {
+          nextDuck = isFirstStep ? 0.8 : prevVoice.duckLevel * 0.82;
+        } else {
+          nextDuck = isFirstStep ? 0.72 : prevVoice.duckLevel * 0.78;
+        }
+      } else {
+        const heldFactor = isBassAnchor ? 0.88 : 0.82;
+        nextDuck = prevVoice.duckLevel * heldFactor;
+      }
+      nextDuck = Math.max(DUCK_FLOOR, nextDuck);
       prevVoice.duckLevel = nextDuck;
       prevVoice.lastDuckedAtSec = startSec;
       try {

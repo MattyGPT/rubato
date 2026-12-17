@@ -1128,16 +1128,16 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     expect(synth.getVoiceDuckLevel('chord1_mid')).toBe(1.0);
     expect(synth.getVoiceDuckLevel('chord1_top')).toBe(1.0);
 
-    // 2. Subsequent note arriving >40ms later smoothly ducks older voices (0.76 treble/mid, 0.84 bass)
+    // 2. Subsequent note arriving >40ms later steps older voices to 0.72 (treble/mid) / 0.80 (bass)
     //    while the newest note stays at 1.0
     ctxTime = 1.4;
     synth.noteOn('melody_1', 72, 88, 'RH', 1.4, 2.0);
     expect(synth.getVoiceDuckLevel('melody_1')).toBe(1.0);
-    expect(synth.getVoiceDuckLevel('chord1_mid')).toBeCloseTo(0.76, 6);
-    expect(synth.getVoiceDuckLevel('chord1_top')).toBeCloseTo(0.76, 6);
-    expect(synth.getVoiceDuckLevel('chord1_bass')).toBeCloseTo(0.84, 6);
+    expect(synth.getVoiceDuckLevel('chord1_mid')).toBeCloseTo(0.72, 6);
+    expect(synth.getVoiceDuckLevel('chord1_top')).toBeCloseTo(0.72, 6);
+    expect(synth.getVoiceDuckLevel('chord1_bass')).toBeCloseTo(0.8, 6);
     // Verify 65ms smooth wave glide time constant was scheduled
-    expect(duckTargets.some((d) => Math.abs(d.target - 0.76) < 1e-6 && d.timeConstant === 0.065)).toBe(
+    expect(duckTargets.some((d) => Math.abs(d.target - 0.72) < 1e-6 && d.timeConstant === 0.065)).toBe(
       true,
     );
 
@@ -1149,18 +1149,18 @@ describe('PianoSynth, TimeStretchPlayer & PlaybackEngine headless behavior', () 
     expect(synth.getVoiceDuckLevel('chord2_a')).toBe(1.0);
     expect(synth.getVoiceDuckLevel('chord2_b')).toBe(1.0);
     expect(synth.getVoiceDuckLevel('chord2_c')).toBe(1.0);
-    expect(synth.getVoiceDuckLevel('melody_1')).toBeCloseTo(0.76, 6);
-    expect(synth.getVoiceDuckLevel('chord1_mid')).toBeCloseTo(0.76 * 0.76, 6);
-    expect(synth.getVoiceDuckLevel('chord1_bass')).toBeCloseTo(0.84 * 0.84, 6);
+    expect(synth.getVoiceDuckLevel('melody_1')).toBeCloseTo(0.72, 6);
+    expect(synth.getVoiceDuckLevel('chord1_mid')).toBeCloseTo(0.72 * 0.78, 6);
+    expect(synth.getVoiceDuckLevel('chord1_bass')).toBeCloseTo(0.8 * 0.82, 6);
 
-    // 4. Many sequential notes monotonically duck older voices down to the 0.12 floor (never below)
+    // 4. Many sequential notes monotonically duck older voices down to the 0.10 floor (never below)
     for (let i = 0; i < 12; i++) {
       const t = 2.2 + i * 0.15;
       ctxTime = t;
       synth.noteOn(`run_${i}`, 60 + (i % 12), 85, 'RH', t, 1.5);
     }
     const oldestMidDuck = synth.getVoiceDuckLevel('chord1_mid');
-    expect(oldestMidDuck).toBeCloseTo(0.12, 6);
+    expect(oldestMidDuck).toBeCloseTo(0.1, 6);
     expect(synth.getVoiceDuckLevel('run_11')).toBe(1.0);
 
     synth.dispose();
